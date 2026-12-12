@@ -306,7 +306,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo peer                                   # cross-compiled Linux peer
 ```
 
-Design: [SPEC.md](SPEC.md) and the decisions in [docs/adr](docs/adr). Project layout:
+Design: [SPEC.md](SPEC.md). Project layout:
 
 ```text
 crates/jumelle/        library: scan, plan, transfer, protocol, peer, transports
@@ -319,7 +319,7 @@ crates/twinsync-*/     prototypes of the full SPEC engine (state, simulation)
 ## 🤝 Get involved
 
 - 🚀 **Try it:** follow the [quick start](#-quick-start); `jumelle doctor` tells you what is missing.
-- 📚 **Learn how it works:** the [design spec](SPEC.md) and the [decision records](docs/adr).
+- 📚 **Learn how it works:** the [design spec](SPEC.md).
 - 🐛 **Report a problem:** [open an issue](https://github.com/TheotimeC/Jumelle/issues) with the output of `jumelle doctor`.
 - 🔧 **Contribute:** read [CONTRIBUTING.md](CONTRIBUTING.md) and the rules in [AGENTS.md](AGENTS.md).
 - ⭐ **Useful to you?** A star helps other WSL users find it.
