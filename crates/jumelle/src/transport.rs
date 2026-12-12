@@ -1,0 +1,571 @@
+//! Launching the peer inside WSL and connecting to it.
+
+use crate::peer::Duplex;
+use crate::{
+    Session, SyncOptions, SyncReport,
+    tree::lock,
+    wire::{authenticate, invalid, random},
+};
+use std::{
+    io::{self, Read, Write},
+    net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream},
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// How the controller reaches the peer. Both launch the same `jumelle-peer` binary in the
+/// selected WSL distribution through `wsl.exe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Transport {
+    /// Data flows through the stdin/stdout pipes of `wsl.exe`. Recommended: fastest setup
+    /// and works everywhere WSL works.
+    #[default]
+    WslStdio,
+    /// The pipes only bootstrap a random key and port; data then flows over an
+    /// authenticated loopback TCP connection. Needs WSL localhost forwarding.
+    LocalTcp,
+}
+
+/// A Windows folder and a Linux folder kept in sync through a WSL distribution.
+///
+/// ```no_run
+/// use jumelle::{FolderPair, SyncOptions, Transport};
+///
+/// let pair = FolderPair {
+///     windows_root: r"C:\work\notes".into(),
+///     distribution: "Ubuntu".into(),
+///     linux_root: "~/notes".into(),
+///     peer: "~/.local/bin/jumelle-peer".into(),
+/// };
+/// let report = pair.sync_with(Transport::WslStdio, &SyncOptions::default().ignore(["target/"]))?;
+/// println!("{report}");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct FolderPair {
+    /// The Windows folder, as an absolute path. Created by the first sync if missing.
+    pub windows_root: PathBuf,
+    /// The WSL distribution name, as listed by `wsl --list`. Empty: the default
+    /// distribution.
+    pub distribution: String,
+    /// The Linux folder: an absolute path, or `~/...` for the distribution user's home.
+    /// Created by the first sync if missing.
+    pub linux_root: String,
+    /// Linux path of the trusted `jumelle-peer` binary, outside both folders: absolute, or
+    /// `~/...` (for example `~/.local/bin/jumelle-peer`, where `jumelle install-peer`
+    /// puts it).
+    pub peer: String,
+}
+
+impl FolderPair {
+    /// Syncs once with default options.
+    pub fn sync(&self, transport: Transport) -> io::Result<SyncReport> {
+        self.sync_with(transport, &SyncOptions::default())
+    }
+
+    /// Syncs once with the given options.
+    pub fn sync_with(&self, transport: Transport, options: &SyncOptions) -> io::Result<SyncReport> {
+        self.connect(transport, options.clone())?.sync()
+    }
+
+    /// Starts the peer and returns a [`Session`] for repeated syncs. Each later sync skips
+    /// the process start (about 100-200 ms) and re-reads only changed files.
+    pub fn connect(&self, transport: Transport, options: SyncOptions) -> io::Result<Session> {
+        self.validate()?;
+        let (input, output, link): (Box<dyn Read + Send>, Box<dyn Write + Send>, Link) =
+            match transport {
+                Transport::WslStdio => {
+                    let (link, stdin, stdout) = self.spawn("stdio")?;
+                    let activity = Activity::new();
+                    link.watch(activity.clone(), options.idle_timeout);
+                    (
+                        Box::new(Watched::new(stdout, activity.clone())),
+                        Box::new(Watched::new(stdin, activity)),
+                        link,
+                    )
+                }
+                Transport::LocalTcp => {
+                    let (link, stream, (input, output)) = self.spawn_tcp(options.idle_timeout)?;
+                    // The WSL relay does not always forward a dead peer's reset: close the
+                    // socket ourselves when the process ends.
+                    link.close_on_exit(stream);
+                    // Socket timeouts alone are not enough: the WSL localhost relay can
+                    // stall both directions of a connection indefinitely (observed under
+                    // load). The watchdog stops the peer, which closes the socket.
+                    let activity = Activity::new();
+                    link.watch(activity.clone(), options.idle_timeout);
+                    (
+                        Box::new(Watched::new(input, activity.clone())),
+                        Box::new(Watched::new(output, activity)),
+                        link,
+                    )
+                }
+            };
+        let mut session = Session::open(&self.windows_root, input, output, options, Some(link))?;
+        if transport == Transport::LocalTcp {
+            session.duplex = Duplex::Half;
+        }
+        Ok(session)
+    }
+
+    /// Starts `jumelle-peer <mode> <linux_root>` inside WSL.
+    fn spawn(&self, mode: &str) -> io::Result<(Link, ChildStdin, ChildStdout)> {
+        let mut command = Command::new("wsl.exe");
+        if !self.distribution.is_empty() {
+            command.args(["--distribution", &self.distribution]);
+        }
+        command.arg("--exec");
+        match self.peer.strip_prefix("~/") {
+            // `--exec` does not expand `~`: let a shell prefix $HOME, passing every value
+            // as a positional argument (nothing is interpolated into the script).
+            Some(relative) => command.args(["/bin/sh", "-c", r#"exec "$HOME/$0" "$@""#, relative]),
+            None => command.arg(&self.peer),
+        };
+        let mut child = command
+            .arg(mode)
+            .arg(&self.linux_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "wsl.exe not found: install WSL (wsl --install) and try again",
+                ),
+                _ => e,
+            })?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(io::Error::other("missing pipes to wsl.exe"));
+        };
+        Ok((Link::new(child, stderr), stdin, stdout))
+    }
+
+    /// Starts a TCP peer and connects to it. The WSL localhost relay usually exposes the
+    /// peer's port within about a second, but now and then never does (measured: about one
+    /// start in twenty, under load); such a peer is replaced by a fresh one.
+    fn spawn_tcp(&self, idle: Option<Duration>) -> io::Result<(Link, TcpStream, Streams)> {
+        // Measured: the port shows up after 0.6 or 1.1 s (the relay polls); the last
+        // start gets a long budget in case the machine is just very slow.
+        let budgets = [4, 4, 20].map(Duration::from_secs);
+        let mut last = None;
+        for budget in budgets {
+            let (link, stdin, stdout) = self.spawn("tcp")?;
+            match tcp(stdin, stdout, budget, idle) {
+                Ok((stream, streams)) => return Ok((link, stream, streams)),
+                Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
+                    link.kill();
+                    last = Some(e);
+                }
+                Err(e) => return Err(link.explain(e)),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("no TCP peer started")))
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if self.distribution.starts_with('-') {
+            return Err(invalid(
+                "distribution must be a WSL distribution name (see wsl --list)",
+            ));
+        }
+        if !self.windows_root.is_absolute() {
+            return Err(invalid(format!(
+                "windows_root {} must be an absolute path",
+                self.windows_root.display()
+            )));
+        }
+        let root = &self.linux_root;
+        if !(root.starts_with('/') || root == "~" || root.starts_with("~/")) {
+            return Err(invalid(format!(
+                "linux_root {root:?} must be absolute (/home/me/project) or start with ~/"
+            )));
+        }
+        if !(self.peer.starts_with('/') || self.peer.starts_with("~/")) {
+            return Err(invalid(format!(
+                "peer {:?} must be the absolute (or ~/...) Linux path of jumelle-peer",
+                self.peer
+            )));
+        }
+        Ok(())
+    }
+}
+
+type Streams = (Box<dyn Read + Send>, Box<dyn Write + Send>);
+
+fn tcp(
+    mut stdin: std::process::ChildStdin,
+    mut stdout: std::process::ChildStdout,
+    connect: Duration,
+    idle: Option<Duration>,
+) -> io::Result<(TcpStream, Streams)> {
+    let key: [u8; 32] = random()?;
+    stdin.write_all(&key)?;
+    stdin.flush()?;
+    drop(stdin);
+    let mut port = [0; 2];
+    stdout.read_exact(&mut port)?;
+    let timeout = Duration::from_secs(30);
+    let mut stream = connect_loopback(u16::from_be_bytes(port), connect)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_nodelay(true)?;
+    authenticate(&mut stream, &key, false)?;
+    stream.set_read_timeout(idle)?;
+    stream.set_write_timeout(idle)?;
+    Ok((
+        stream.try_clone()?,
+        (Box::new(stream.try_clone()?), Box::new(TcpWriter(stream))),
+    ))
+}
+
+/// Shuts the write half down on drop, so the peer sees end of stream even though the
+/// read half (a clone of the same socket) is still open.
+struct TcpWriter(TcpStream);
+
+impl Write for TcpWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Drop for TcpWriter {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Write);
+    }
+}
+
+fn connect_loopback(port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into();
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(50);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "the peer's loopback port is unreachable from Windows: \
+                 is WSL localhost forwarding enabled? (Transport::WslStdio does not need it)",
+            ));
+        }
+        // Under load the WSL localhost relay can leave a single SYN unanswered
+        // while a fresh attempt succeeds, so no attempt may consume the budget.
+        let attempt = remaining.min(Duration::from_secs(2));
+        match TcpStream::connect_timeout(&address, attempt) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                // The Linux listener can exist before WSL exposes its port to Windows.
+                // Measured: retrying every 20 ms makes the WSL relay miss the port about
+                // one time in six for the whole 30 s budget, and still one in fifteen at
+                // a fixed 50 ms. Back off instead.
+                std::thread::sleep(pause.min(remaining));
+                pause = (pause * 2).min(Duration::from_millis(800));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Tracks whether a read or write has been blocked, and since when.
+struct Activity {
+    blocked: Mutex<[Option<Instant>; 2]>,
+}
+
+impl Activity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            blocked: Mutex::new([None, None]),
+        })
+    }
+
+    fn stalled_for(&self) -> Option<Duration> {
+        let now = Instant::now();
+        lock(&self.blocked)
+            .iter()
+            .flatten()
+            .map(|since| now.duration_since(*since))
+            .min()
+    }
+}
+
+/// A pipe end whose blocking calls are visible to the watchdog. Reads use slot 0,
+/// writes slot 1.
+struct Watched<T> {
+    inner: T,
+    activity: Arc<Activity>,
+}
+
+impl<T> Watched<T> {
+    fn new(inner: T, activity: Arc<Activity>) -> Self {
+        Self { inner, activity }
+    }
+
+    fn around<R>(&mut self, slot: usize, f: impl FnOnce(&mut T) -> R) -> R {
+        lock(&self.activity.blocked)[slot] = Some(Instant::now());
+        let r = f(&mut self.inner);
+        lock(&self.activity.blocked)[slot] = None;
+        r
+    }
+}
+
+impl<T: Read> Read for Watched<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.around(0, |r| r.read(buf))
+    }
+}
+
+impl<T: Write> Write for Watched<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.around(1, |w| w.write(buf))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.around(1, |w| w.flush())
+    }
+}
+
+/// The running `wsl.exe` process: its stderr, the watchdog and shutdown.
+pub(crate) struct Link {
+    child: Arc<Mutex<Child>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    timed_out: Arc<AtomicBool>,
+    timeout: Mutex<Option<Duration>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// Keep at most this much of the peer's stderr for error messages.
+const STDERR_TAIL: usize = 16 << 10;
+
+impl Link {
+    fn new(child: Child, mut stderr: std::process::ChildStderr) -> Self {
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let sink = tail.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                let mut tail = lock(&sink);
+                tail.extend_from_slice(&buffer[..n]);
+                if tail.len() > STDERR_TAIL {
+                    let excess = tail.len() - STDERR_TAIL;
+                    tail.drain(..excess);
+                }
+            }
+        });
+        Self {
+            child: Arc::new(Mutex::new(child)),
+            stderr: tail,
+            timed_out: Arc::new(AtomicBool::new(false)),
+            timeout: Mutex::new(None),
+            stop: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    /// Kills the peer when a read or write stays blocked longer than `timeout`.
+    fn watch(&self, activity: Arc<Activity>, timeout: Option<Duration>) {
+        *lock(&self.timeout) = timeout;
+        let Some(timeout) = timeout else { return };
+        let (child, timed_out, stop) = (
+            self.child.clone(),
+            self.timed_out.clone(),
+            self.stop.clone(),
+        );
+        std::thread::spawn(move || {
+            let (flag, wake) = &*stop;
+            let mut stopped = lock(flag);
+            loop {
+                let (guard, _) = wake
+                    .wait_timeout(stopped, Duration::from_millis(500))
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
+                if *stopped {
+                    return;
+                }
+                if activity.stalled_for().is_some_and(|d| d > timeout) {
+                    timed_out.store(true, Ordering::SeqCst);
+                    let _ = lock(&child).kill();
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Shuts `stream` down as soon as the peer process exits.
+    fn close_on_exit(&self, stream: TcpStream) {
+        let (child, stop) = (self.child.clone(), self.stop.clone());
+        std::thread::spawn(move || {
+            let (flag, wake) = &*stop;
+            let mut stopped = lock(flag);
+            while !*stopped {
+                if !matches!(lock(&child).try_wait(), Ok(None)) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+                stopped = wake
+                    .wait_timeout(stopped, Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        });
+    }
+
+    /// Adds what the peer printed (and a timeout diagnosis) to a connection error.
+    pub(crate) fn explain(&self, e: io::Error) -> io::Error {
+        // A socket timeout (TCP) and the watchdog fire after the same idle time.
+        let socket_timeout = matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        );
+        let watched = *lock(&self.timeout);
+        if self.timed_out.load(Ordering::SeqCst) || (socket_timeout && watched.is_some()) {
+            let after = watched.unwrap_or_default();
+            let hint = if socket_timeout {
+                " (over TCP this is usually the WSL localhost relay stalling; the stdio transport avoids it)"
+            } else {
+                ""
+            };
+            let said = decode_stderr(&lock(&self.stderr));
+            let said = if said.is_empty() {
+                String::new()
+            } else {
+                format!("; peer output: {said}")
+            };
+            return io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the peer made no progress for {after:?} and was stopped{hint}{said}"),
+            );
+        }
+        // Give the stderr reader a moment to collect the peer's last words.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if matches!(lock(&self.child).try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let said = decode_stderr(&lock(&self.stderr));
+        if said.is_empty() {
+            return e;
+        }
+        let hint = if said.contains("not found") || said.contains("No such file") {
+            " (is jumelle-peer installed at the configured path? `jumelle install-peer` does it)"
+        } else {
+            ""
+        };
+        io::Error::new(e.kind(), format!("{e}; peer output: {said}{hint}"))
+    }
+
+    /// Stops the peer now.
+    fn kill(self) {
+        {
+            let (flag, wake) = &*self.stop;
+            *lock(flag) = true;
+            wake.notify_all();
+        }
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Waits briefly for the peer to exit after its input closed, then kills it.
+    pub(crate) fn shutdown(self) {
+        {
+            let (flag, wake) = &*self.stop;
+            *lock(flag) = true;
+            wake.notify_all();
+        }
+        let mut child = lock(&self.child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// `wsl.exe` prints its own messages in UTF-16; the peer prints UTF-8.
+fn decode_stderr(bytes: &[u8]) -> String {
+    let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+    let text = if bytes.len() >= 4 && zeros * 2 >= bytes.len() / 2 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn connect_waits_for_a_delayed_loopback_listener() -> io::Result<()> {
+        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        std::thread::scope(|scope| {
+            let listener = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                TcpListener::bind(address)
+            });
+            let socket = connect_loopback(address.port(), Duration::from_secs(5))?;
+            let listener = listener.join().unwrap()?;
+            assert_eq!(socket.peer_addr()?, listener.local_addr()?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stderr_decoding_handles_wsl_utf16_and_peer_utf8() {
+        let utf16: Vec<u8> = "Distribution introuvable.\r\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode_stderr(&utf16), "Distribution introuvable.");
+        assert_eq!(
+            decode_stderr("jumelle-peer: oops\n".as_bytes()),
+            "jumelle-peer: oops"
+        );
+    }
+
+    #[test]
+    fn configuration_is_validated_before_spawning() {
+        let pair = |root: &str, peer: &str, distro: &str| FolderPair {
+            windows_root: std::env::temp_dir(),
+            distribution: distro.into(),
+            linux_root: root.into(),
+            peer: peer.into(),
+        };
+        assert!(pair("relative", "/p", "Ubuntu").validate().is_err());
+        assert!(pair("/abs", "~/bin/jumelle-peer", "").validate().is_ok());
+        assert!(pair("/abs", "jumelle-peer", "").validate().is_err());
+        assert!(pair("/abs", "relative", "Ubuntu").validate().is_err());
+        assert!(pair("/abs", "/p", "--help").validate().is_err());
+        let relative = FolderPair {
+            windows_root: "relative".into(),
+            ..pair("/abs", "/p", "")
+        };
+        assert!(relative.validate().is_err());
+        assert!(pair("~/x", "/p", "Ubuntu").validate().is_ok());
+        assert!(pair("/x", "/p", "Ubuntu").validate().is_ok());
+    }
+}

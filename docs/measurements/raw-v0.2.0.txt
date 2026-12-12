@@ -1,0 +1,62 @@
+## Run A: v0.2.0 (durable, default), first run
+
+canary: cpu 100 ms, io 361 ms; wsl.exe spawn p50 144 ms; 3 runs, median; small = 2000 x 4 KiB, large = 256 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 490 ms | 479 ms | 4084 | 16.7 |
+| small_to_wsl | LocalTcp | 1.36 s | 960 ms | 1468 | 6.0 |
+| small_to_windows | WslStdio | 2.68 s | 2.58 s | 746 | 3.1 |
+| small_to_windows | LocalTcp | 3.70 s | 3.61 s | 540 | 2.2 |
+| large_to_wsl | WslStdio | 3.21 s | 2.07 s | 0 | 83.7 |
+| large_to_wsl | LocalTcp | 2.42 s | 2.34 s | 0 | 110.9 |
+| large_to_windows | WslStdio | 2.18 s | 2.12 s | 0 | 123.1 |
+| large_to_windows | LocalTcp | 2.21 s | 1.74 s | 0 | 121.4 |
+| noop | WslStdio | 222 ms | 166 ms | 18057 | 0.0 |
+| noop | LocalTcp | 777 ms | 764 ms | 5148 | 0.0 |
+| mixed | WslStdio | 2.10 s | 1.84 s | 951 | 3.9 |
+| mixed | LocalTcp | stalled: WSL relay deadlock with full-duplex data (fixed later by half-duplex TCP); run stopped | | | |
+
+## Run B: v0.2.0 (durable, default), after the large-file fdatasync fix
+
+canary: cpu 90 ms, io 344 ms; wsl.exe spawn p50 119 ms; 3 runs, median; small = 2000 x 4 KiB, large = 256 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 582 ms | 508 ms | 3438 | 14.1 |
+| small_to_wsl | LocalTcp | 1.43 s | 937 ms | 1397 | 5.7 |
+| small_to_windows | WslStdio | 3.74 s | 3.74 s | 534 | 2.2 |
+| small_to_windows | LocalTcp | 4.74 s | 4.54 s | 422 | 1.7 |
+| large_to_wsl | WslStdio | 1.73 s | 1.72 s | 1 | 154.9 |
+| large_to_wsl | LocalTcp | 2.63 s | 2.47 s | 0 | 101.9 |
+| large_to_windows | WslStdio | 1.57 s | 1.52 s | 1 | 170.8 |
+| large_to_windows | LocalTcp | 2.21 s | 1.94 s | 0 | 121.6 |
+| noop | WslStdio | 170 ms | 139 ms | 23528 | 0.0 |
+| noop | LocalTcp | 781 ms | 745 ms | 5121 | 0.0 |
+| mixed | WslStdio | 2.27 s | 1.55 s | 881 | 3.6 |
+| mixed | LocalTcp | stalled: same relay deadlock (stopped by the idle watchdog, 10060) | | | |
+
+## Half-duplex TCP check (machine loaded, canary cpu 279 ms), 5 runs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| mixed | LocalTcp | 3.57 s | 2.83 s | 560 | 2.3 |
+
+## Run C: final code, machine under load (CPU ~75 % busy; not comparable)
+
+canary: cpu 260 ms, io 464 ms; wsl.exe spawn p50 189 ms; 3 runs, median; small = 2000 x 4 KiB, large = 256 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 953 ms | 807 ms | 2100 | 8.6 |
+| small_to_wsl | LocalTcp | 1.64 s | 1.18 s | 1219 | 5.0 |
+| small_to_windows | WslStdio | 4.24 s | 3.83 s | 472 | 1.9 |
+| small_to_windows | LocalTcp | 5.02 s | 4.73 s | 399 | 1.6 |
+| large_to_wsl | WslStdio | 2.20 s | 1.97 s | 0 | 122.2 |
+| large_to_wsl | LocalTcp | 3.19 s | 3.16 s | 0 | 84.1 |
+| large_to_windows | WslStdio | 2.59 s | 2.53 s | 0 | 103.7 |
+| large_to_windows | LocalTcp | 2.01 s | 1.95 s | 0 | 133.6 |
+| noop | WslStdio | 275 ms | 256 ms | 14551 | 0.0 |
+| noop | LocalTcp | 1.41 s | 1.39 s | 2841 | 0.0 |
+| mixed | WslStdio | 2.16 s | 2.15 s | 926 | 3.8 |
+| mixed | LocalTcp | 3.22 s | 3.02 s | 622 | 2.5 |

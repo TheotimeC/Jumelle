@@ -1,0 +1,60 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+# Actions are pinned to commit SHAs (Dependabot keeps them current). Only the publish job
+# can write to the repository.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p jumelle-cli --target x86_64-pc-windows-msvc
+      - run: cargo build --locked --release -p jumelle --bin jumelle-peer --target x86_64-unknown-linux-musl
+      - run: cargo build --locked --release -p jumelle --bin jumelle-peer --target aarch64-unknown-linux-musl
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          $v = $env:VERSION
+          New-Item -ItemType Directory dist | Out-Null
+          $pkg = "jumelle-$v-x86_64-windows"
+          New-Item -ItemType Directory $pkg | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/jumelle.exe $pkg/
+          Copy-Item target/x86_64-unknown-linux-musl/release/jumelle-peer $pkg/
+          Copy-Item README.md, LICENSE, CHANGELOG.md $pkg/
+          Compress-Archive $pkg "dist/$pkg.zip"
+          Copy-Item target/x86_64-unknown-linux-musl/release/jumelle-peer "dist/jumelle-peer-$v-x86_64-linux"
+          Copy-Item target/aarch64-unknown-linux-musl/release/jumelle-peer "dist/jumelle-peer-$v-aarch64-linux"
+          Get-ChildItem dist | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name } | Set-Content dist/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: dist/*
+          generate_release_notes: true

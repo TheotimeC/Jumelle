@@ -1,0 +1,672 @@
+# Jumelle — Specification v0.1
+
+> Jumelle ships a Rust library and the `jumelle` command (ADRs 0003 and 0006). The earlier
+> working name `twinsync` remains in prototype crate names and in the target CLI and config
+> examples of §12.
+
+Status: **partially implemented** (Jumelle 0.2). Implemented: the `jumelle` CLI and the
+library; one-shot and repeated sessions over both transports; copy of files present on one
+side; detection and reporting of divergent files (kept in place, never overwritten);
+atomic create-if-absent publication with optional durability (ADR 0005); skip-and-continue
+for hostile or unreadable entries (ADR 0004); gitignore exclusions. Not yet implemented:
+the agreed state, hence propagation of modifications and deletions (§4.2), conflict
+resolution policies and the conflicts store (§4.3, §8.5), tree identity (I7), watchers and
+the daemon. The remaining guarantees and milestones below are design targets. This
+document is the source of truth for scope, guarantees and architecture. When code and
+spec disagree, fix one of them in the same change and say which in the commit message.
+
+---
+
+## 1. Purpose
+
+twinsync keeps two copies of a directory tree in sync, one on Windows (NTFS) and one on
+Linux (ext4, typically inside WSL2 or a container), **fast** and **safely**.
+
+The motivating case: a project lives on `C:\` so Windows tools (editors, `git.exe`,
+Explorer) can use it, while a build or a sandboxed AI coding agent works on a Linux copy,
+because touching files across the WSL2 boundary (9P / virtiofs) costs one round trip per
+metadata operation. Measured on a reference workstation, a 13-step file-heavy benchmark took
+**1 215 381 ms over virtiofs and 5 226 ms on native ext4** (×232). twinsync makes the ext4
+copy usable without giving up the Windows copy.
+
+What makes it different from general-purpose sync tools:
+
+1. **Built for the Windows ↔ Linux boundary**: NTFS semantics (case, 8.3 short names,
+   reserved names, reparse points, antivirus latency) and WSL2 transports are first-class,
+   not afterthoughts.
+2. **The Linux side may be hostile.** The peer can be a sandbox where an untrusted agent
+   writes arbitrary names and contents. Nothing it writes can make twinsync write outside
+   the Windows root, into `.git`, or destroy a Windows file without keeping a copy.
+3. **Nothing is ever destroyed silently.** Every overwritten or deleted version is kept
+   (conflicts store, trash) until retention expires, and every unsynced path is reported
+   with a reason.
+4. **Proven by simulation.** The core is deterministic and I/O-free, and is tested by
+   deterministic simulation with injected faults, not only by example tests.
+
+### Non-goals (v1)
+
+- Syncing more than two endpoints, or Linux ↔ Linux, or macOS.
+- Network sync over the internet (transports are pluggable, but v1 is tuned for local).
+- Syncing `.git` directories file-by-file (tools should exchange git objects, e.g. bundles).
+- A GUI. twinsync exposes a status file and an event stream; UIs consume them.
+- Running as a privileged service. Everything works as a standard (non-admin) user.
+
+---
+
+## 2. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| **alpha** | The Windows endpoint (NTFS root). Runs the controller. Trusted. |
+| **beta** | The Linux endpoint (ext4 root). Runs the peer. **Untrusted.** |
+| **controller** | The `twinsync` process on Windows: owns state, decides, applies on alpha. |
+| **peer** | The `twinsync peer` process on Linux: scans, reads and writes beta on request. Makes no decisions. |
+| **session** | One alpha root + one beta root + configuration + state. |
+| **agreed state** | Per path, the last version both sides were known to hold (content hash + per-side metadata). |
+| **cycle** | Scan (or use change hints) → reconcile → plan → apply → record. |
+| **plan** | The list of actions the core decides for a cycle. |
+| **lot** | A bounded group of actions applied together. |
+| **tree identity** | A random id stored with each root and in the state; proves both roots are the ones the state describes. |
+
+---
+
+## 3. Guarantees (invariants)
+
+These are checked by the simulation harness after every step (§14.3). A change that can
+violate one of them is a bug, whatever its performance benefit.
+
+| Id | Invariant |
+|---|---|
+| **I1 No loss** | Before twinsync replaces or deletes a file, it durably preserves the version it actually displaces. That version remains recoverable across crashes until its retention policy permits removal. If preservation cannot be guaranteed, leave the file in place and report the path as blocked. Changes made solely by external writers are outside this guarantee. |
+| **I2 Convergence** | With no new writes, both trees are equal (modulo exclusions and paths listed as blocked with a reason) after at most two cycles. |
+| **I3 Idempotence** | A cycle that follows a converged cycle applies no action. |
+| **I4 Confinement** | No write ever happens outside the alpha root or the beta root, nor inside a protected path (`.git` by default), whatever the names the beta side contains. |
+| **I5 Visibility** | Every path that is not converged appears in status with a machine-readable reason. |
+| **I6 Bounded deletion** | No lot deletes more than the configured threshold (count and fraction of the tree) without explicit approval. |
+| **I7 Identity** | No reconciliation happens if either root's tree identity differs from the state's. An emptied or re-created root is never read as "everything was deleted". |
+| **I8 Crash safety** | Killing any process at any instant, then restarting, preserves I1 and reaches I2. |
+
+---
+
+## 4. Sync model
+
+### 4.1 Directions and phases
+
+A session is always bidirectional in its state, but the engine exposes **direction
+control** so integrators can choose when each direction runs:
+
+| Mode | Behaviour |
+|---|---|
+| `two-way` | Both directions continuously (default for general use). |
+| `push-only` | Only beta → alpha is applied; alpha changes are detected and queued. |
+| `pull-only` | Only alpha → beta is applied; beta changes are detected and queued. |
+| `paused` | Detection continues, nothing is applied. |
+
+Plus explicit triggers: `flush` (run a cycle now and wait), `checkpoint` (both directions,
+then wait), `pull-now` (alpha → beta now and wait, with a timeout).
+
+**Turn-based integration (reference integration for agents)**: run `push-only` while an
+agent works; call `pull-now` (blocking, bounded) right before each agent turn starts;
+call `flush` when the turn ends. Alpha edits made during a turn reach beta at the next
+turn; the agent never sees files change under it mid-turn. This is a policy built from the
+primitives above, not a special code path.
+
+### 4.2 Reconciliation rules
+
+Three-way comparison of agreed state, alpha scan and beta scan, per path:
+
+| alpha | beta | Action |
+|---|---|---|
+| modified/created | unchanged/absent | copy alpha → beta |
+| unchanged/absent | modified/created | copy beta → alpha |
+| deleted | unchanged | delete on beta (to trash) |
+| unchanged | deleted | delete on alpha (to trash) |
+| deleted | modified | the modification wins (recreate on alpha) |
+| modified | deleted | the modification wins (recreate on beta) |
+| modified | modified, same content hash | converge, no write |
+| modified | modified, different | **conflict** → policy (§4.3) |
+| file | directory (or reverse) | directory wins, file goes to conflicts |
+| any | target blocked (locked, unpublishable, special) | path reported, others continue |
+
+"Modified" is decided by comparing each side to **its own** recorded metadata, never to the
+other side's (no cross-side mtime comparison, ever). Doubtful cases are settled by hash
+(§7.4).
+
+### 4.3 Conflict policy
+
+| Policy | Behaviour |
+|---|---|
+| `alpha-wins` **(default)** | Alpha's version is applied to beta; beta's version is **moved to the conflicts store**. Nothing to do for the user. |
+| `beta-wins` | Symmetric. |
+| `freeze` | Nothing applied for that path; both versions stay in place; path reported until resolved by `twinsync resolve`. |
+
+The default is the simplest one: conflicts resolve themselves, Windows wins, and the losing
+version is kept. Finer control is opt-in:
+
+- **Per-path rules**: an ordered list of gitignore-style patterns, each with a policy; the
+  first match wins, the session default applies otherwise.
+  ```toml
+  [conflicts]
+  default = "alpha-wins"
+  rules = [
+    { pattern = "generated/**", policy = "beta-wins" },   # files the Linux side owns
+    { pattern = "*.lock",       policy = "freeze" },      # decide by hand
+  ]
+  ```
+- **Manual resolution** of frozen paths: `twinsync resolve <path> --keep alpha|beta`.
+- **Restore**: `twinsync restore <conflict-id>` puts a preserved version back (the current
+  one goes to the conflicts store in turn).
+
+There is deliberately no "newest wins" policy: it would require comparing mtimes across
+sides, which the design forbids (clock drift between Windows and the WSL2 VM).
+
+The loser is always preserved (I1). The conflicts store records path, hash, side, time and
+the rule that decided.
+
+---
+
+## 5. Architecture
+
+### 5.1 Workspace layout
+
+```
+crates/
+  twinsync-core/       no I/O, no clock, no threads: paths, rules, state model,
+                       reconcile, planner, protocol messages, error types
+  twinsync-proto/      framing, codec, versioning, flow control (no I/O: works on byte buffers)
+  twinsync-fs/         trait FileSystem + impls: ntfs (cfg windows), posix (cfg unix), mem (sim)
+  twinsync-transport/  trait Transport (bidirectional byte stream) + impls: process stdio,
+                       tcp+token; later vsock
+  twinsync-engine/     session driver: event loop, scheduling, watchers, executors, state store
+  twinsync-sim/        deterministic simulation harness (mem fs, simulated transport,
+                       fault injection, scripted and random actors)
+  twinsync-cli/        the `twinsync` binary (controller CLI and `twinsync peer`)
+  twinsync-bench/      benchmark harness (§13)
+fuzz/                  cargo-fuzz targets (protocol decoder, path parser, state journal)
+docs/                  this spec, ADRs (docs/adr/NNNN-title.md), measurements
+```
+
+The public crate is `jumelle`. Its native Linux helper is `jumelle-peer`.
+The original prototype crates remain internal.
+
+### 5.2 Sans-I/O core
+
+The core is a pure state machine: `fn step(state, event) -> (state, Vec<Command>)`.
+Events are scan results, change hints, action results, timer ticks, user triggers.
+Commands are "scan this", "read this", "write this", "move this to trash", "persist this".
+The engine executes commands through the `FileSystem` and `Transport` traits; the
+simulation executes them against in-memory implementations with a seeded scheduler.
+
+Consequences, all mandatory:
+- No `std::fs`, `std::time`, threads or randomness in `twinsync-core` and `twinsync-proto`.
+- Time and randomness enter as event fields or injected providers.
+- The same core binary logic runs in production and in simulation.
+
+### 5.3 Processes
+
+```
+Windows                                          Linux (WSL2 distro or container)
+twinsync (controller)                            twinsync peer
+  state store, core, alpha executor   <-- one bidirectional byte stream -->   beta executor
+  watcher (ReadDirectoryChangesExW)                                            watcher (inotify)
+  status.json, events.jsonl
+```
+
+- The controller starts the peer through a transport (e.g. `wsl.exe -d <distro> --exec
+  twinsync peer --root <path>`, or `... podman exec -i <container> twinsync peer ...`).
+- One long-lived stream per session. The peer exits when the stream closes.
+- The peer keeps no authoritative state (only caches); losing it loses nothing.
+
+### 5.4 Two ways to run the controller
+
+| Way | Use | Lifetime |
+|---|---|---|
+| **Foreground** — `twinsync run [<session>]` | scripts, CI, integrations that own the lifecycle (e.g. a launcher that starts and stops sync with an agent session) | until Ctrl+C or the parent exits; final flush on exit |
+| **Background** — `twinsync daemon start` | everyday use: sessions keep syncing while the user works | until `twinsync daemon stop` or logoff |
+
+Rules:
+- **One daemon per Windows user**, running as that user, no admin, no Windows service.
+  Optional autostart at logon through a per-user mechanism (later milestone).
+- The CLI talks to the daemon over a **named pipe** whose ACL grants access to the current
+  user only (`\\.\pipe\twinsync-<user SID>`). Commands (`status`, `flush`, `mode`,
+  `resolve`…) go through the daemon when it runs.
+- A session is owned by **exactly one** controller at a time, enforced by an exclusive lock
+  file in the session's state directory. `twinsync run` on a session owned by the daemon
+  refuses with a clear message (or `--take-over` asks the daemon to release it).
+- Both ways run the same engine code; the daemon only adds the IPC server and the session
+  registry.
+- Stopping either way does a final flush and refuses to report success if paths remain
+  unpublished (exit code 1).
+
+---
+
+## 6. Transports
+
+### 6.1 Contract
+
+A transport provides one reliable, ordered, bidirectional byte stream, plus a way to know it
+closed. Everything above (framing, multiplexing, flow control) is the protocol's job.
+
+### 6.2 Implementations
+
+| Transport | v1 | Notes |
+|---|---|---|
+| **Process stdio** | yes | Spawns a command and uses its stdin/stdout. Covers `wsl.exe`, `podman exec -i`, `docker exec -i`, `ssh`, `kubectl exec -i`. |
+| **TCP + token** | yes | Peer listens on 127.0.0.1 with a random port and a random token passed out of band; controller connects. Optional; some environments forbid it. |
+| vsock / Hyper-V sockets | later | Needs admin on Windows (service GUID registration under HKLM). |
+
+### 6.3 Known traps (measured)
+
+- Spawning `wsl.exe` costs about **211 ms**: never spawn per operation.
+- `wsl.exe` stdio reaches about **80 MB/s** in one direction with a concurrent reader.
+- Writing a whole request then reading the reply **deadlocks** once the reply exceeds the
+  pipe buffer (~64 KiB). Always read and write concurrently (two threads or async).
+- `CreateNoWindow = true` on `wsl.exe` (via .NET `Process.Start`) produced exit code 0 and
+  **no output**. Spawn with inherited or explicitly created pipe handles and test it.
+- `\\wsl.localhost` / `\\wsl$` may be disabled by policy: never depend on them.
+- Containers run with `--userns=keep-id:uid=N` must be **recreated** (not restarted) after
+  `wsl --shutdown`, or the uid mapping changes.
+- A host directory deleted and recreated while a container runs leaves the bind mount on the
+  old inode: the container sees an empty tree. Tree identity (I7) catches this.
+- **WSL localhost relay (TCP transport, NAT networking).** A port the peer starts listening
+  on becomes reachable from Windows after 0.6 or 1.1 s (the relay polls). About one start
+  in fifteen it never becomes reachable; retrying the connection faster than every 50 ms
+  makes this worse (one in six). Jumelle gives a start 4 s, then replaces the peer (up to
+  three starts).
+- The same relay **deadlocks when both directions carry bulk data at once**: with 1 000
+  files each way, the controller received 0 bytes, about 3 MB sat unread in the relay's
+  Linux-side socket, and nothing moved until the idle timeout (traced with
+  `JUMELLE_TRACE=1`). The data phase is therefore half-duplex over TCP (peer → controller,
+  then controller → peer); the stdio transport stays full duplex. The controller also runs
+  the same idle watchdog on TCP as on stdio.
+- Docker Desktop can make its internal `docker-desktop` distribution the WSL default;
+  `wsl.exe` without `--distribution` then runs there. `jumelle doctor` and `install-peer`
+  detect it from `$WSL_DISTRO_NAME`.
+
+---
+
+## 7. Detection
+
+### 7.1 Alpha (Windows)
+
+- Change hints: `ReadDirectoryChangesExW` with `FILE_NOTIFY_EXTENDED_INFORMATION`, 1 MiB
+  buffer, dedicated thread. On overflow (or any doubt), rescan the affected subtree.
+- Scan: `NtQueryDirectoryFile` with `FileIdExtdDirectoryInformation` (many entries per call,
+  includes file id and reparse tag), parallel across directories. Never follow reparse
+  points. Prune excluded directories.
+- Placeholder files (cloud files, offline attribute) are `special`, never "absent".
+
+### 7.2 Beta (Linux)
+
+- Change hints: inotify, used as a **monotonic dirty flag** plus per-directory hints;
+  `IN_Q_OVERFLOW`, directory creation and directory moves trigger a subtree rescan.
+  (fanotify needs `CAP_SYS_ADMIN`: not available rootless.)
+- Scan: `getdents64` with large buffers via an fd-relative walk (`openat` with `O_NOFOLLOW |
+  O_DIRECTORY`), `statx` without following links. Prune excluded directories. Names that are
+  not valid UTF-8 are reported as `special` with their raw bytes.
+
+### 7.3 Exclusions
+
+- Syntax: **gitignore**, with its full semantics (negation `!`, anchoring `/`, `**`,
+  directory-only trailing `/`, last match wins). Implement with a proven matcher (e.g. the
+  `ignore` crate's gitignore builder) rather than a hand-written one.
+- Sources, in order: built-in defaults (none except protected paths), the `[ignore]` patterns
+  of `twinsync.toml`, then a **`.twinsyncignore`** file at the alpha root (same syntax).
+- The project's own `.gitignore` files are **not** used by default (they often exclude files
+  people want synced, such as local configuration). Opt-in: `use_gitignore = true`.
+- Protected paths (`.git`, twinsync's own directories) are always excluded and cannot be
+  re-included by a negation.
+- Excluded directories are never entered by scans or watched (pruning is a major
+  performance lever).
+- Matching is case-insensitive on the alpha side (NTFS) and case-sensitive on the beta side;
+  a pattern that matches a path on either side excludes it on both.
+- Changing exclusions never deletes anything: a newly excluded path is simply no longer
+  synced; a newly included one is reconciled like a new file.
+
+### 7.4 Change decision
+
+- Per side, a persistent scan cache: size, mtime (native unit), file id, and content hash.
+- Unchanged metadata → unchanged, **except** the racy rule: an entry whose mtime is not
+  strictly older than the time its cache entry was written is re-hashed.
+- Same size, different mtime → hash before concluding (a `touch` is not a modification).
+- Hash: **BLAKE3** (full 256 bits). Cryptographic, because the beta side may try to forge
+  collisions; computed during the copy in one pass.
+
+---
+
+## 8. Transfer and apply
+
+### 8.1 Transfer
+
+- File contents are streamed in chunks (default 1 MiB) as protocol frames; no archives,
+  no exchange directory, no size threshold.
+- Pipelining: many requests in flight; no per-file round trip on the critical path.
+- On Linux, incoming data may be moved from the pipe to the staging file with `splice(2)`.
+- Optional compression (zstd level 1), adaptive: enabled only when the transport is the
+  measured bottleneck. Off by default for local transports.
+- Optional parallel streams for very large transfers, if one stream saturates (measure first).
+
+### 8.2 Apply on alpha (Windows)
+
+Per file, in a worker pool (default: 8 workers; configurable):
+
+1. Resolve the parent through the **path guard** (§9.2), creating missing directories one
+   by one and re-verifying each.
+2. Write the new content to a staging file **on the same volume** as the target.
+3. Set timestamps/attributes on the open handle (no separate call after close).
+4. Bind the preservation and displacement to the same file version. A separate metadata
+   check followed by a replacing rename has a race. If the target changed since the scan,
+   leave it in place and report the change for reconciliation.
+5. For replacement or deletion, preserve the current version under the durable intent
+   (§11) before removing it. Publish staged data only if the destination still satisfies
+   the operation's precondition. A file created in the gap must survive. If a handle,
+   lock or filesystem cannot support these guarantees, report the path as blocked.
+6. Re-stat; report the result; the core records it.
+
+Measured on the reference workstation: about 0.86 ms per file created by extraction and
+0.56 ms per `MoveFileExW`; 8 workers cut a 7 000-file apply from 9.9 s to 3.2 s (the cost is
+mostly antivirus latency, not disk throughput). **Count operations per file**: every syscall
+removed matters more than any CPU optimisation.
+
+### 8.3 Apply on beta (Linux)
+
+Open the parent with the safe resolver (§9.1) and stage data on the same filesystem.
+Apply the preservation and publication preconditions of §8.2 to replacements and deletions.
+An aside linked before an unconditional replacing rename can refer to an older inode.
+An aside that is still writable through an editor's open descriptor can also change after
+capture. Neither establishes durable preservation of the displaced bytes. Keep expected
+overwritten versions in retention-managed trash and any displaced unexpected version in
+conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot be met.
+
+### 8.4 Ordering inside a cycle
+
+1. Deletions and type changes (file ↔ directory), so case-only renames and type swaps converge.
+2. Directory creations.
+3. File writes, in parallel.
+4. Move detection: a deletion and a creation with the same content hash (or same file id on
+   one side) become one rename. Big win for `git mv`, refactors, branch switches.
+
+### 8.5 Trash, conflicts, retention
+
+- Per side, on the same volume/filesystem as the root, outside the root.
+- Retention: 7 days and 2 GiB per side by default (oldest first). The conflicts store is
+  never purged automatically.
+- `twinsync restore` never overwrites a different existing file.
+
+### 8.6 Mass-deletion guard
+
+A lot that would delete more than `max(N, F% of the tree)` paths (defaults: 1 000 and 20 %)
+is not applied; it is reported and needs `twinsync approve <lot-id>`. Both directions.
+
+---
+
+## 9. Security model
+
+### 9.1 Beta side (untrusted tree, trusted peer binary)
+
+- Every path is resolved with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+  RESOLVE_NO_MAGICLINKS)` when available (Linux ≥ 5.6), otherwise by a component-by-component
+  walk with `O_NOFOLLOW` and `dir_fd`. Never build a full path and open it.
+- Symbolic links, hard links with `nlink > 1`, FIFOs, sockets, devices: `special`, not synced.
+- The peer never executes anything derived from tree content (no git, no shell, no hooks).
+- Recommended deployment: the peer runs in a locked container (no network, read-only root
+  filesystem, all capabilities dropped, only the beta root and its staging mounted).
+
+### 9.2 Alpha side (trusted tree, untrusted names coming from beta)
+
+The path guard, used for every write, rename, trash and conflict placement:
+- Reject: absolute paths, `.`/`..` segments, empty segments, control characters, `<>:"|?*\`,
+  trailing dot or space, reserved device names (`CON`, `NUL`, `COM1`…, with or without
+  extension), names that are not valid UTF-8, segments over 255 UTF-16 units.
+- For each existing directory component from the root: the on-disk name (as listed by its
+  parent) must equal the expected segment ordinally — this defeats 8.3 aliases (`GIT~1`) and
+  case variants (`.GIT`) — and it must not be a reparse point (junction, symlink, mount point).
+- Missing components are created one at a time and verified the same way after creation.
+- Case collisions (two beta names equal under NTFS case folding or NFC normalisation): one
+  wins deterministically, the other is reported `unpublishable`.
+- Protected paths (default: `.git`, the twinsync state directory) are never written, matched
+  case-insensitively and after the on-disk name check above.
+
+### 9.3 Protocol
+
+- Every message from the peer is validated: sizes bounded, paths parsed by the single path
+  parser, hashes checked against content received.
+- Limits (configurable): frame size, path length, entries per scan, file size.
+- The decoder is fuzzed (§14.6).
+
+---
+
+## 10. Protocol
+
+- Frame: `u32 length | u8 type | u32 request_id | payload` (little endian).
+- Payload encoding: a compact, versioned binary format (e.g. postcard or bincode with explicit
+  versioning). No JSON on the hot path.
+- Handshake: `Hello { protocol_version, peer_version, build_hash, capabilities }`. Mismatch →
+  the controller refuses and reports which side to update.
+- Flow control: credit-based per direction (the receiver grants N frames / M bytes).
+- Requests: `TreeId`, `Scan { full | since cache }`, `Hints` (pushed), `Stat [paths]`,
+  `Read { path, offset }` (streamed), `WriteBegin / WriteChunk / WriteCommit { expected }`,
+  `Trash [paths]`, `Restore`, `Purge`, `Status`.
+- Every request has a deadline; on expiry the controller drops the stream and restarts the
+  peer (a per-root lock on the peer side prevents two peers writing the same tree).
+
+---
+
+## 11. State store
+
+- Location: controller side, per session, under the user's local app data.
+- Format: snapshot file + append-only journal; every journal record has a sequence number and
+  a checksum; a torn last record is ignored.
+- **Intent log**: before any action that changes a side, write and fsync an intent; on
+  restart, every unsettled intent is completed or rolled back by re-checking both sides.
+  This is what makes I8 hold.
+- Compaction: write a new snapshot to a temp file, fsync, rename atomically, truncate the
+  journal.
+- Versioned format with explicit migrations; unknown future versions are refused.
+- Tree identity: random 128-bit id written in each root's staging area and in the state.
+
+---
+
+## 12. Interfaces
+
+### 12.1 CLI
+
+```
+twinsync init <alpha> <beta> --transport <spec> [--config twinsync.toml]
+twinsync run [<session>] [--take-over]      foreground session (continuous)
+twinsync daemon start|stop|status           per-user background controller (§5.4)
+twinsync session add|remove|list            sessions managed by the daemon
+twinsync status [<session>] [--json]        through the daemon when it runs
+twinsync flush | checkpoint | pull-now [--timeout 15s]
+twinsync mode two-way|push-only|pull-only|paused
+twinsync conflicts | resolve <path> --keep alpha|beta | restore <id>
+twinsync approve <lot-id>                   mass-deletion guard
+twinsync repair                             full re-reconciliation by hash, never deletes
+twinsync doctor                             diagnostic archive (no file contents)
+twinsync peer --root <path> [--staging <path>]   (run by the transport on Linux)
+```
+
+Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
+
+### 12.2 Config (`twinsync.toml`)
+
+```toml
+[session]
+name = "myproject"
+alpha = 'C:\work\myproject'
+beta = "/home/me/work/myproject"
+mode = "two-way"
+
+[conflicts]
+default = "alpha-wins"
+rules = [
+  { pattern = "generated/**", policy = "beta-wins" },
+]
+
+[transport]
+kind = "process"
+command = ["wsl.exe", "-d", "Ubuntu", "--exec", "twinsync", "peer", "--root", "/home/me/work/myproject"]
+
+[ignore]
+patterns = ["node_modules/", "target/", "dist/", ".venv/", "*.tmp"]   # gitignore syntax
+file = ".twinsyncignore"        # at the alpha root, gitignore syntax
+use_gitignore = false           # honour the project's .gitignore files too
+protected = [".git"]            # always excluded, cannot be negated
+
+[limits]
+max_file_size = "2GiB"
+mass_delete = { count = 1000, fraction = 0.2 }
+
+[performance]
+alpha_workers = 8
+compression = "auto"
+```
+
+### 12.3 Status and events (for UIs and integrations)
+
+- `status.json`, rewritten atomically after each cycle and at least every 5 s: schema
+  version, state (`synced | syncing | pending | conflict | error | offline`), counts,
+  blocked paths with reasons (capped list + total), conflicts with ids, last cycle times,
+  heartbeat.
+- `events.jsonl` (optional, append-only, rotated): one JSON object per notable event
+  (cycle, conflict, blocked path, guard triggered, peer restarted).
+- A UI must treat a heartbeat older than 3× the interval as `offline`.
+
+---
+
+## 13. Performance
+
+### 13.1 Levers, by expected impact
+
+1. **Do less**: exclusions; skip identical content; move detection; persistent scan caches.
+2. **Fewer NTFS operations per file**: metadata on open handles; rename through the handle;
+   one staging write; no redundant stats.
+3. **Parallel alpha apply** (antivirus latency bound).
+4. **No scans in steady state**: change hints, targeted rescans.
+5. **No round trips**: pipelined streaming protocol, large writes (≥ 1 MiB).
+6. Hash once, during copy (BLAKE3).
+7. Compression only when the transport is the bottleneck.
+
+The NTFS + antivirus floor (~0.5–0.9 ms per file written, sequential) does not move with the
+language. A realistic target for a 7 000-file burst is **≈ 3 s end to end** on the reference
+workstation.
+
+### 13.2 Benchmark harness
+
+- Scenarios: initial sync of 50 000 files; 7 000-file burst each direction; 100-file lot;
+  single 5 GiB file; idle CPU over 10 minutes; edit-to-visible latency each direction;
+  rename of a directory with 5 000 files (move detection).
+- Every run records: wall time, operations per file (from an instrumented FileSystem),
+  bytes on the transport, CPU, and a **canary** (fixed CPU task + fixed I/O task) so runs on
+  a shared or loaded machine can be compared. Runs whose canary exceeds 1.5× its baseline are
+  discarded.
+- Results are committed under `docs/measurements/` with the machine description.
+
+---
+
+## 14. Testing strategy (how trust is earned)
+
+All layers are required before a release.
+
+1. **Unit tests** of the core (rules, path parser, planner).
+2. **Property tests** (`proptest`) of reconcile/planner: for any agreed state and scans, the
+   plan satisfies I1–I7.
+3. **Deterministic simulation** (`twinsync-sim`): two in-memory filesystems, a simulated
+   transport, a seeded scheduler, actors that write randomly on both sides (including hostile
+   names), and fault injection at every I/O point (crash, delay, lock, disk full, stream
+   cut, partial write). Invariants checked after every step. Failing seeds are minimised and
+   added to the regression corpus. CI runs a fixed seed set on every change and a large random
+   batch nightly.
+4. **Contract tests** of each FileSystem implementation: the same test suite runs against
+   `mem`, `posix` (ext4) and `ntfs` (Windows CI runner), proving the simulation's model matches
+   reality. On both NTFS and ext4, interleave an editor save with replacement and deletion.
+   Cover in-place writes through an already-open handle, atomic editor renames, and a new
+   destination appearing just before publish. Verify the actual displaced bytes survive
+   restart, or the operation blocks and the editor's version remains in place. Inject
+   preservation failures and verify that the target remains untouched and reported.
+5. **Hostile corpus** (beta side): `GIT~1/hooks/x`, `.GIT/x`, names with newline or control
+   characters, non-UTF-8 names, `Makefile` + `makefile`, `CON.txt`, `a:b`, trailing dots,
+   a symlink to `$HOME`, a directory swapped for a symlink during apply, hard links, FIFOs,
+   paths over 260 characters, a file under an existing alpha junction.
+6. **Fuzzing** (`cargo-fuzz`): protocol decoder, path parser, journal reader.
+7. **Crash loop** on a real Windows + WSL2 machine: random kills of controller, peer,
+   `wsl.exe` and container during edits on both sides; after each restart verify I1 and I2.
+
+---
+
+## 15. Platforms and toolchain
+
+- Rust stable, edition 2024, MSRV pinned in `rust-toolchain.toml`.
+- Targets: `x86_64-pc-windows-msvc` (controller), `x86_64-unknown-linux-musl` (peer, static).
+  ARM64 later.
+- Windows 10 1809+ / Windows 11; features newer than 1809 (POSIX rename semantics, extended
+  directory change info) are detected at runtime with a fallback.
+- Linux kernel ≥ 5.4; `openat2` used when available (≥ 5.6).
+- Suggested crates: `windows-sys`, `rustix`, `blake3`, `ignore` (gitignore matcher), `zstd` (feature-gated), `crossbeam`,
+  `serde` + `postcard`, `toml`, `clap`, `thiserror`, `tracing`, `proptest`.
+
+---
+
+## 16. Roadmap
+
+| Milestone | Content | Exit criterion |
+|---|---|---|
+| M0 Skeleton | workspace, core types, path parser, mem FS, sim harness running a trivial actor | CI green, fuzz targets compile |
+| M1 Core | reconcile, planner, state store with intents, all invariants in sim | 10⁶ sim steps with faults, 0 violations |
+| M2 One-way | beta → alpha apply on real FS through process-stdio transport | contract tests green on ext4 + NTFS; hostile corpus blocked |
+| M3 Two-way | both directions, conflicts, trash, guards, tree identity | crash loop 200 iterations clean |
+| M4 Watchers + daemon | inotify + ReadDirectoryChangesExW, targeted rescans; per-user daemon, named-pipe IPC, session ownership lock | idle CPU < 1 %, latency targets met; CLI works identically with and without the daemon |
+| M5 Performance | parallel apply, move detection, handle-level metadata, splice | 7 000-file burst ≤ 3–4 s on reference machine |
+| M6 Release | docs, status/events schema frozen, install guide, v0.1.0 | external user test |
+
+---
+
+## 17. Decisions and open questions
+
+### 17.1 Decided (2026-12-12)
+
+| # | Question | Decision | Where |
+|---|---|---|---|
+| 1 | Default conflict policy | `alpha-wins` (simplest: automatic, loser kept); per-path rules, `beta-wins` and `freeze` available | §4.3 |
+| 2 | Background process or foreground only | **Both**: `twinsync run` (foreground) and a per-user daemon, same engine, one owner per session | §5.4 |
+| 3 | Exclusion syntax | **gitignore**, full semantics, `.twinsyncignore` + config; project `.gitignore` opt-in | §7.3 |
+| 5 | Library API | **Public Rust library**. Callers select WSL stdio or authenticated loopback TCP per sync of a folder pair. | ADR 0003 |
+
+### 17.2 Open
+
+4. Windows ARM64 and Linux arm64 in v1?
+6. Autostart of the daemon at logon: per-user scheduled task, Run key, or documented only?
+
+---
+
+## Appendix A — Prior art and lessons
+
+- **Mutagen**: general-purpose, MIT, Go. Same three-way model, staging + atomic relocation,
+  per-component case check on write. In a trial on the reference workstation it **propagated
+  an emptied Linux root as a mass deletion to Windows** without halting, and Linux → Windows
+  was ~12× slower than a purpose-built engine (97.4 s for 7 000 files). Lesson: tree identity
+  and a deletion guard are mandatory, and the Windows apply path must be optimised directly.
+- **Unison**: formal specification of a file synchronizer (Pierce & Vouillon). Use it to check
+  the reconciliation table for gaps. GPL: read, don't copy.
+- **git "racy git"** (`Documentation/technical/racy-git.txt`): stat caches miss writes within
+  the timestamp granularity; hence the racy rule (§7.4).
+- **git `core.protectNTFS`**: the list of NTFS-dangerous names git refuses; a good reference
+  for the path guard.
+
+## Appendix B — Reference measurements
+
+Reference workstation: Windows, non-admin, corporate antivirus, WSL 2.7.3, kernel 6.6,
+podman 5.6 rootless.
+
+| Measure | Value |
+|---|---|
+| 13-step benchmark, virtiofs / ext4 | 1 215 381 ms / 5 226 ms |
+| `wsl.exe` spawn | 211 ms (p50) |
+| `wsl.exe` stdio throughput | ~80 MB/s |
+| NTFS file create (extraction) | 0.86–0.94 ms |
+| `MoveFileExW` replace | 0.56 ms |
+| NTFS delete | 0.5 ms |
+| NTFS scan | ~0.014 ms/entry (55 000 entries ≈ 800 ms) |
+| 7 000-file apply, 1 vs 8 workers | 9.9 s vs 3.2 s |
+| ext4 scan, 60 000 files, pruned (Python prototype) | 0.07–0.10 s |
+| ext4 file create | ~0.04 ms |

@@ -1,0 +1,14 @@
+# Build the Linux peer from any OS without a C toolchain: rust-lld links the static musl
+# binary, and blake3's `pure` feature avoids compiling C or assembly.
+#   rustup target add x86_64-unknown-linux-musl
+#   cargo peer            (alias below)
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
+
+[alias]
+peer = "build --release -p jumelle --bin jumelle-peer --target x86_64-unknown-linux-musl"

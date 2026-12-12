@@ -1,0 +1,20 @@
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 10.63 s | 10.03 s | 188 | 0.8 |
+warning: small_to_wsl LocalTcp failed (WSL loopback port unavailable), retrying
+| small_to_wsl | LocalTcp | 12.18 s | 7.32 s | 164 | 0.7 |
+| small_to_windows | WslStdio | 9.03 s | 8.97 s | 221 | 0.9 |
+warning: small_to_windows LocalTcp failed (WSL loopback port unavailable), retrying
+| small_to_windows | LocalTcp | 9.08 s | 8.55 s | 220 | 0.9 |
+| large_to_wsl | WslStdio | 1.72 s | 1.45 s | 1 | 155.7 |
+| large_to_wsl | LocalTcp | 2.18 s | 1.93 s | 0 | 123.0 |
+| large_to_windows | WslStdio | 2.11 s | 2.07 s | 0 | 127.0 |
+| large_to_windows | LocalTcp | 1.96 s | 1.81 s | 1 | 136.8 |
+| noop | WslStdio | 1.18 s | 564 ms | 3403 | 0.0 |
+| noop | LocalTcp | 1.61 s | 1.47 s | 2490 | 0.0 |
+| mixed | WslStdio | 9.64 s | 9.52 s | 208 | 0.9 |
+warning: mixed LocalTcp failed (WSL loopback port unavailable), retrying
+| mixed | LocalTcp | 6.61 s | 6.38 s | 303 | 1.2 |
+error: Le chemin d’accès spécifié est introuvable. (os error 3)
+
+[exited with code 0]

@@ -1,0 +1,38 @@
+[package]
+name = "jumelle"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+description = "Fast, safe file synchronization between a Windows folder and a WSL (Linux) folder"
+repository = "https://github.com/TheotimeC/Jumelle"
+readme = "../../README.md"
+keywords = ["wsl", "sync", "windows", "filesystem", "mirror"]
+categories = ["filesystem", "command-line-utilities"]
+
+[dependencies]
+jumelle-path = { version = "0.2.0", path = "../jumelle-path" }
+cap-std = "3"
+cap-fs-ext = "3"
+# `pure` keeps SIMD (SSE4.1/AVX2 through Rust intrinsics) but needs no C compiler, so the
+# Linux peer cross-compiles from Windows with rust-lld alone.
+blake3 = { version = "1", features = ["pure"] }
+getrandom = "0.3"
+ignore = "0.4"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+tempfile = "3"
