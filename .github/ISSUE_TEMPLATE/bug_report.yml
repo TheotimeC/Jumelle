@@ -1,0 +1,57 @@
+name: Bug report
+description: Jumelle copied, skipped or reported something wrong, or failed.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `jumelle doctor` first: it often names the failing piece and the fix.
+        A security problem (a write outside the root, a followed link, a lost file) goes to a
+        [private advisory](https://github.com/TheotimeC/Jumelle/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what you got.
+      placeholder: |
+        jumelle sync --direction to-windows
+        expected: ...
+        got: ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `jumelle doctor`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report or trace
+      description: The `--json` report, or the output with `JUMELLE_TRACE=1` (and `WSLENV=JUMELLE_TRACE/u` for the peer). Remove private paths if needed.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Jumelle version
+      description: Output of `jumelle --version`.
+      placeholder: jumelle 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Windows, WSL and distribution
+      description: Output of `wsl --version`, and the distribution you sync with.
+      placeholder: Windows 11 26100, WSL 2.6.1, Ubuntu 24.04
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      options:
+        - stdio (default)
+        - tcp

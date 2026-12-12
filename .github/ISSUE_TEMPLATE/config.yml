@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/TheotimeC/Jumelle/security/advisories/new
+    about: Report a vulnerability privately, not in a public issue.
+  - name: Design and invariants
+    url: https://github.com/TheotimeC/Jumelle/blob/main/SPEC.md
+    about: Read the specification before proposing a change to sync semantics.

@@ -1,0 +1,28 @@
+name: Feature request
+description: Propose a new behaviour, option or command.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Jumelle's interfaces (CLI, `jumelle.toml`, `--json`) are stable, and every change
+        must keep the invariants of [SPEC §3](https://github.com/TheotimeC/Jumelle/blob/main/SPEC.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The behaviour, option or command you would like.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety
+      description: Can this lose a file, write outside the root, or trust data from the Linux side? How is that prevented?
