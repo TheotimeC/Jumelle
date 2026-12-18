@@ -483,3 +483,43 @@ fn the_pipe_owner_and_label_are_read_from_sddl() {
     );
     assert_eq!(id(&low), Some((sid.to_owned(), INTEGRITY_LOW)), "{low}");
 }
+
+#[test]
+fn inherit_only_labels_do_not_label_the_pipe() {
+    let sid = "S-1-5-21-1-2-3-1001";
+    let id = |sddl: &str| sddl_identity(sddl).map(|i| (i.user_sid, i.integrity));
+    // A high inherit-only label next to the object's own low label: the object is low.
+    assert_eq!(
+        id(&format!("O:{sid}S:(ML;OICIIO;NW;;;HI)(ML;;NW;;;LW)")),
+        Some((sid.to_owned(), INTEGRITY_LOW))
+    );
+    // Only an inherit-only label: the object has none of its own (implicit medium).
+    assert_eq!(
+        id(&format!("O:{sid}S:(ML;CIIO;NW;;;SI)")),
+        Some((sid.to_owned(), INTEGRITY_MEDIUM))
+    );
+    // `IO` must be a whole flag, and the flags well-formed.
+    assert_eq!(
+        id(&format!("O:{sid}S:(ML;OI;NW;;;HI)")),
+        Some((sid.to_owned(), INTEGRITY_HIGH))
+    );
+    assert_eq!(id(&format!("O:{sid}S:(ML;CIO;NW;;;HI)")), None);
+}
+
+#[test]
+fn a_squatted_pipe_is_neither_a_daemon_nor_no_daemon() {
+    let e = Error::Squatted {
+        endpoint: r"\.\pipe\jumelle-S-1-5-21-1".into(),
+        pid: 42,
+        integrity: INTEGRITY_LOW,
+        reason: "the jumelle pipe is at integrity level 0x1000\u{1b}[2J".into(),
+    };
+    assert!(e.is_squatted() && !e.is_no_daemon());
+    let shown = e.to_string();
+    assert!(
+        shown.contains("pid 42") && shown.contains("0x1000"),
+        "{shown}"
+    );
+    assert!(!shown.chars().any(char::is_control), "{shown:?}");
+    assert!(!Error::Refused("x".into()).is_squatted());
+}

@@ -53,9 +53,19 @@ use windows_sys::Win32::{
     },
 };
 
-/// Failed connections (other than clients that left at once) after which one `accept`
-/// gives up.
+/// Consecutive failures (connections that failed other than by a client leaving at once,
+/// replacement instances that could not be created) after which one `accept` gives up.
 const MAX_ACCEPT_FAILURES: u32 = 64;
+
+/// The pause after the `failures`-th consecutive failure to set up a replacement
+/// instance: 10 ms doubling up to 1 s, cut short by a shutdown.
+fn backoff(failures: u32, shutdown: &Signal) {
+    let ms = 10u64 << failures.saturating_sub(1).min(7);
+    let end = Instant::now() + std::time::Duration::from_millis(ms.min(1000));
+    while Instant::now() < end && !shutdown.is_set() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 
 /// Pipe buffer sizes, each way. Hellos and most replies fit, so a write rarely waits.
 const BUFFER: u32 = 64 << 10;
@@ -446,7 +456,16 @@ impl Listener {
 
     /// Waits for a client on the listening instance; returns it once a new listening
     /// instance replaced it, so the name never lacks one. `None` once `shutdown` is set.
-    pub fn accept(&mut self, shutdown: &Arc<Signal>) -> Result<Option<Pipe>, Error> {
+    ///
+    /// When the replacement instance cannot be created (the instance limit is reached,
+    /// resources run short), the client is disconnected and the same instance listens
+    /// again after a pause: `report` hears of each such failure. Only after
+    /// [`MAX_ACCEPT_FAILURES`] consecutive failures does `accept` give up.
+    pub fn accept(
+        &mut self,
+        shutdown: &Arc<Signal>,
+        report: &mut dyn FnMut(&io::Error),
+    ) -> Result<Option<Pipe>, Error> {
         let mut failures = 0;
         loop {
             if shutdown.is_set() {
@@ -485,9 +504,35 @@ impl Listener {
                     continue;
                 }
             }
-            let fresh = create_instance(&self.name, &self.sd, self.instances, false)?;
+            let fresh = match create_instance(&self.name, &self.sd, self.instances, false) {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    // Keep serving with the instance we have: turn this client away and
+                    // listen on it again, after a pause that grows with the failures.
+                    // SAFETY: `h` is a valid server pipe handle with no operation pending.
+                    unsafe { DisconnectNamedPipe(h) };
+                    failures += 1;
+                    report(&e);
+                    if failures > MAX_ACCEPT_FAILURES {
+                        return Err(Error::Io(e));
+                    }
+                    backoff(failures, shutdown);
+                    continue;
+                }
+            };
             let conn = std::mem::replace(&mut self.next, fresh);
-            return Ok(Some(Pipe::new(conn, Some(shutdown.clone()))?));
+            match Pipe::new(conn, Some(shutdown.clone())) {
+                Ok(pipe) => return Ok(Some(pipe)),
+                // The connected instance is closed with `conn`; `next` listens already.
+                Err(e) => {
+                    failures += 1;
+                    report(&e);
+                    if failures > MAX_ACCEPT_FAILURES {
+                        return Err(Error::Io(e));
+                    }
+                    backoff(failures, shutdown);
+                }
+            }
         }
     }
 

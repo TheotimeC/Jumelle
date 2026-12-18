@@ -98,7 +98,7 @@ fn ipc_error(e: ipc::Error) -> io::Error {
     let kind = match &e {
         ipc::Error::NoDaemon { .. } => io::ErrorKind::NotFound,
         ipc::Error::TimedOut(_) => io::ErrorKind::TimedOut,
-        ipc::Error::Refused(_) => io::ErrorKind::PermissionDenied,
+        ipc::Error::Refused(_) | ipc::Error::Squatted { .. } => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::Other,
     };
     let text = match &e {
@@ -127,9 +127,24 @@ pub fn client(reply_timeout: Duration, skew: bool) -> io::Result<Option<ipc::Cli
     };
     match ipc::Client::connect(&endpoint, options) {
         Ok(c) => Ok(Some(c)),
-        Err(e) if e.is_no_daemon() => Ok(None),
-        Err(e) => Err(ipc_error(e)),
+        Err(e) => without_daemon(e, &mut io::stderr()),
     }
+}
+
+/// What a failed connection means for a command: `Ok(None)` to work locally (no daemon,
+/// or an untrusted process holding its name, after a warning on `warn`), an error
+/// otherwise.
+fn without_daemon<T>(e: ipc::Error, warn: &mut dyn io::Write) -> io::Result<Option<T>> {
+    if e.is_no_daemon() {
+        return Ok(None);
+    }
+    // Nothing was sent to the squatter, and the work does not need a daemon: the pair
+    // lock keeps one owner per pair.
+    if e.is_squatted() {
+        let _ = writeln!(warn, "warning: {e}; working without the daemon");
+        return Ok(None);
+    }
+    Err(ipc_error(e))
 }
 
 /// Sends one request; a transport error is an error, a reply is a reply.
@@ -1204,6 +1219,10 @@ fn serve() -> io::Result<u8> {
     let endpoint = endpoint().map_err(ipc_error)?;
     let server = match ipc::Server::bind(&endpoint, ipc::ServerOptions::default()) {
         Ok(s) => s,
+        Err(e @ ipc::Error::Squatted { .. }) => {
+            log.line("daemon", &format!("cannot listen: {e}"));
+            return Err(ipc_error(e));
+        }
         Err(ipc::Error::AddrInUse { .. }) => {
             log.line("daemon", "another daemon already runs for this user");
             return Err(io::Error::new(

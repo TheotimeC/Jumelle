@@ -526,3 +526,32 @@ fn handler_dispatch() {
         ReplyKind::UnknownSession
     );
 }
+
+#[test]
+fn a_squatted_pipe_means_working_locally_after_a_warning() {
+    let mut warned = Vec::new();
+    let squatted = ipc::Error::Squatted {
+        endpoint: r"\.\pipe\jumelle-test".into(),
+        pid: 4242,
+        integrity: ipc::INTEGRITY_LOW,
+        reason: "the jumelle pipe is at integrity level 0x1000".into(),
+    };
+    let got = without_daemon::<()>(squatted, &mut warned).unwrap();
+    assert!(got.is_none());
+    let text = String::from_utf8(warned).unwrap();
+    assert!(
+        text.starts_with("warning: ")
+            && text.contains("pid 4242")
+            && text.contains("without the daemon"),
+        "{text}"
+    );
+    // No daemon: silently local. Refused: an error.
+    let mut quiet = Vec::new();
+    let none = ipc::Error::NoDaemon {
+        endpoint: "x".into(),
+    };
+    assert!(without_daemon::<()>(none, &mut quiet).unwrap().is_none());
+    assert!(quiet.is_empty());
+    let refused = without_daemon::<()>(ipc::Error::Refused("no".into()), &mut quiet).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+}

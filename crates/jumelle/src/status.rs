@@ -30,7 +30,7 @@ mod eventlog;
 
 pub use alive::process_alive;
 pub use clock::Timestamp;
-pub use eventlog::{EventLogOptions, read_events};
+pub use eventlog::{EventLogOptions, MAX_EVENT_LINE, MAX_EVENTS_READ, read_events};
 
 use crate::{Progress, Side, SkipReason, Skipped, SyncReport, WatchEvent, trace::trace};
 use eventlog::EventLog;

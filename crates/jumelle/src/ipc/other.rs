@@ -56,7 +56,11 @@ impl Listener {
     pub fn bind(_name: &str, _own: &Identity, _instances: u32) -> Result<Listener, Error> {
         Err(Error::Unsupported)
     }
-    pub fn accept(&mut self, _shutdown: &Arc<Signal>) -> Result<Option<Pipe>, Error> {
+    pub fn accept(
+        &mut self,
+        _shutdown: &Arc<Signal>,
+        _report: &mut dyn FnMut(&io::Error),
+    ) -> Result<Option<Pipe>, Error> {
         match *self {}
     }
 }

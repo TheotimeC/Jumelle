@@ -174,19 +174,38 @@ fn cut_torn_tail(file: &mut File) -> io::Result<u64> {
     Ok(keep)
 }
 
+/// Lines longer than this are skipped by [`read_events`] (Jumelle's own lines are a few
+/// KiB at most).
+pub const MAX_EVENT_LINE: u64 = 1 << 20;
+
+/// [`read_events`] reads at most this much of a file (the writer rotates far below it).
+pub const MAX_EVENTS_READ: u64 = 256 << 20;
+
 /// Reads an events file the way every reader should: complete lines only (a last line
 /// without a newline may be cut and is skipped), and lines that are not a JSON object are
-/// skipped too. Returns the events in file order.
+/// skipped too. Returns the events in file order. Bounded: a line over
+/// [`MAX_EVENT_LINE`] bytes is skipped without being kept in memory, and reading stops
+/// after [`MAX_EVENTS_READ`] bytes.
 pub fn read_events(path: &Path) -> io::Result<Vec<serde_json::Value>> {
-    let mut reader = BufReader::new(File::open(path)?);
+    let mut reader = BufReader::new(File::open(path)?.take(MAX_EVENTS_READ));
     let mut events = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        let read = (&mut reader)
+            .take(MAX_EVENT_LINE + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
             break;
         }
         if line.last() != Some(&b'\n') {
+            if line.len() as u64 > MAX_EVENT_LINE {
+                // Too long to be one of ours: skip the rest of it.
+                if reader.skip_until(b'\n')? == 0 {
+                    break;
+                }
+                continue;
+            }
             break;
         }
         if let Ok(value @ serde_json::Value::Object(_)) = serde_json::from_slice(&line) {
@@ -287,5 +306,21 @@ mod tests {
         let path = dir.path().join("e.jsonl");
         std::fs::write(&path, b"{\"n\":1}\nnot json\n[2]\n\n{\"n\":3}\n{\"n\":4}").unwrap();
         assert_eq!(numbers(&path), [1, 3]);
+    }
+
+    #[test]
+    fn overlong_lines_are_skipped_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.jsonl");
+        let mut bytes = line(1, 10);
+        bytes.extend(line(2, MAX_EVENT_LINE as usize + 10));
+        bytes.extend(line(3, 10));
+        // Exactly at the limit, newline included: still read.
+        let fits = MAX_EVENT_LINE as usize - line(4, 0).len();
+        bytes.extend(line(4, fits));
+        // A long last line without a newline ends the reading.
+        bytes.extend(&line(5, MAX_EVENT_LINE as usize)[..MAX_EVENT_LINE as usize + 5]);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(numbers(&path), [1, 3, 4]);
     }
 }
