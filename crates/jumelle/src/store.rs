@@ -918,7 +918,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// `now` in UTC as `YYYYMMDDTHHMMSSZ`. Times before 1970 or after 9999 are clamped.
-fn utc_stamp(now: SystemTime) -> String {
+pub(crate) fn utc_stamp(now: SystemTime) -> String {
     const MAX_SECS: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
     let secs = now
         .duration_since(SystemTime::UNIX_EPOCH)

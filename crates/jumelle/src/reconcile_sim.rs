@@ -19,7 +19,15 @@
 //! compaction), possibly cutting the journal write in progress at any byte; the state is
 //! then read back from the disk, as a restarted controller would, and the next full round
 //! recovers the interrupted lot. A concurrent change lands between the scan and the
-//! apply; the agreed state is sometimes reset (`--reset-state`).
+//! apply; the agreed state is sometimes reset (`--reset-state`); the journal, the snapshot
+//! or the decisions file is sometimes damaged between rounds (a flipped byte, an outside
+//! truncation), and the controller restarts.
+//!
+//! Conflicts follow per-path rules (a random default and up to two gitignore rules, ADR
+//! 0017). What waits for the user is kept as the controller keeps it ([`Decisions`] on the
+//! same disk): the deletions the guard held (a held lot) and the frozen conflicts. Some
+//! rounds approve the held lot (`jumelle approve`), possibly after its paths changed; some
+//! resolve a frozen conflict (`jumelle resolve`), possibly after one side changed it.
 //!
 //! Checked after every round:
 //!
@@ -29,7 +37,16 @@
 //!   except where *hidden* entries (excluded or unsyncable content, which no scan lists)
 //!   keep a folder from being removed: that folder is released from the agreed state
 //!   ([`released_folders`]), as the controller does, and reported;
-//! * **I6**: no side loses more files than the threshold unless approved;
+//! * **I6**: no side loses more files than the threshold unless approved: by the option,
+//!   or as a held deletion approved by its lot whose path both sides still hold as held
+//!   (the intent records `mass_approved` only then);
+//! * **lot ids**: every lot id (intent sequence number) is above every id issued before,
+//!   across crashes, torn writes, damaged journal records, compactions and resets; after
+//!   an outside truncation or a damaged snapshot, above every held lot id;
+//! * **decisions**: held deletions and frozen conflicts name what both sides hold; the
+//!   file read back equals the controller's; a frozen conflict follows its rule; a
+//!   resolve applies the kept version on both sides (the other one kept in its conflicts
+//!   store) or, if either side changed the path since it was reported, changes nothing;
 //! * **0.2 compatibility**: without agreed state, the files decided match `plan()`;
 //! * **journal**: after a completed round the files read back exactly as the state in
 //!   memory; after a crash every agreed entry read back is one the path had before the
@@ -51,6 +68,8 @@
 use crate::{
     Direction, Side, SkipReason, Skipped,
     apply::{Applied, NOT_EMPTY},
+    conflict_rules::Rules,
+    decisions::{Approved, Decisions, FrozenRecord, HeldChange, held_change},
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
     protocol::{DisplaceReply, MoveReply},
@@ -97,6 +116,13 @@ struct Stats {
     lots_recovered: AtomicUsize,
     entries_recovered: AtomicUsize,
     progress_records: AtomicUsize,
+    lots_held: AtomicUsize,
+    approvals: AtomicUsize,
+    approved_deletions: AtomicUsize,
+    frozen: AtomicUsize,
+    resolves: AtomicUsize,
+    resolves_refused: AtomicUsize,
+    damaged: AtomicUsize,
 }
 
 static STATS: Stats = Stats {
@@ -120,6 +146,13 @@ static STATS: Stats = Stats {
     lots_recovered: AtomicUsize::new(0),
     entries_recovered: AtomicUsize::new(0),
     progress_records: AtomicUsize::new(0),
+    lots_held: AtomicUsize::new(0),
+    approvals: AtomicUsize::new(0),
+    approved_deletions: AtomicUsize::new(0),
+    frozen: AtomicUsize::new(0),
+    resolves: AtomicUsize::new(0),
+    resolves_refused: AtomicUsize::new(0),
+    damaged: AtomicUsize::new(0),
 };
 
 /// The tree identities of the simulated roots.
@@ -138,6 +171,15 @@ fn agreed_state(agreed: Option<&Agreed>, path: &str) -> Option<Entry> {
     match agreed.files.get(path) {
         Some(v) => Some(Entry::File(*v)),
         None if agreed.dirs.contains(path) => Some(Entry::Dir),
+        None => None,
+    }
+}
+
+/// What a side's scan shows at `path`.
+fn scanned(files: &Manifest, dirs: &BTreeSet<String>, path: &str) -> Option<Entry> {
+    match files.get(path) {
+        Some(v) => Some(Entry::File(*v)),
+        None if dirs.contains(path) => Some(Entry::Dir),
         None => None,
     }
 }
@@ -486,7 +528,21 @@ struct World {
     open: Vec<OpenLot>,
     /// Progress entries buffered before a write (the controller uses 512).
     progress_batch: usize,
-    policy: Policy,
+    /// The conflict rules of the session.
+    rules: Rc<Rules>,
+    /// What waits for the user, as the controller keeps it in memory.
+    decisions: Decisions,
+    /// The highest lot id issued, and the highest held lot id.
+    max_lot: u64,
+    max_held: u64,
+    /// The decisions file must be rewritten (after a reset), as in the controller.
+    decisions_dirty: bool,
+    /// The last round was a resolve refused because the conflict changed.
+    refused: bool,
+    /// Damage left open lots behind numbers the store skipped: the next round is full,
+    /// so that it recovers them before the store starts again from a snapshot (which
+    /// cannot hold open lots).
+    force_full: bool,
     protection: Rc<Protection>,
     mass: MassDelete,
     next_id: u32,
@@ -511,7 +567,7 @@ fn created(m: &ModelSide, path: &str, dir: bool) -> Hint {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Round {
     direction: Direction,
     allow: bool,
@@ -519,6 +575,10 @@ struct Round {
     concurrent: bool,
     /// A targeted round over the hints (full if the hints overflowed).
     scoped: bool,
+    /// `jumelle approve` of the held lot.
+    approve: bool,
+    /// `jumelle resolve <path> --keep <side>`.
+    resolve: Option<(String, Side)>,
 }
 
 impl Round {
@@ -529,13 +589,21 @@ impl Round {
             crash: false,
             concurrent: false,
             scoped: false,
+            approve: false,
+            resolve: None,
         }
     }
 }
 
 impl World {
     fn new(rng: &mut Rng) -> Self {
-        let policy = [Policy::AlphaWins, Policy::BetaWins, Policy::Freeze][rng.below(3)];
+        const POLICIES: [Policy; 3] = [Policy::AlphaWins, Policy::BetaWins, Policy::Freeze];
+        const PATTERNS: &[&str] = &["a", "b/", "c/**", "/A", "**/b", "*/c"];
+        let policy = POLICIES[rng.below(3)];
+        let patterns: Vec<(&str, Policy)> = (0..rng.below(3))
+            .map(|_| (PATTERNS[rng.below(PATTERNS.len())], POLICIES[rng.below(3)]))
+            .collect();
+        let rules = Rules::new(policy, &patterns).unwrap();
         Self {
             w: ModelSide {
                 insensitive: true,
@@ -551,7 +619,13 @@ impl World {
             },
             open: Vec::new(),
             progress_batch: 1 + rng.below(3),
-            policy,
+            rules: Rc::new(rules),
+            decisions: Decisions::default(),
+            max_lot: 0,
+            max_held: 0,
+            decisions_dirty: false,
+            refused: false,
+            force_full: false,
             protection: Rc::new(Protection::new(&["jumelle.toml"]).unwrap()),
             mass: MassDelete {
                 count: 2 + rng.below(3),
@@ -559,7 +633,7 @@ impl World {
             },
             next_id: 1,
             hints: Pending::default(),
-            log: vec![format!("policy {policy:?}")],
+            log: vec![format!("policy {policy:?}, rules {patterns:?}")],
         }
     }
 
@@ -770,6 +844,24 @@ impl World {
         }
     }
 
+    /// Many files deleted on one side at once (past the mass-deletion threshold, often).
+    fn mass_delete(&mut self, rng: &mut Rng, windows: bool) {
+        let name = if windows { "windows" } else { "wsl" };
+        let m = self.side(windows);
+        let mut files: Vec<String> = m.files.keys().cloned().collect();
+        let n = files.len().min(3 + rng.below(8));
+        let mut gone = Vec::new();
+        for _ in 0..n {
+            let p = files.swap_remove(rng.below(files.len()));
+            m.remove_file(&p);
+            gone.push(p);
+        }
+        for p in &gone {
+            self.hints.file(p);
+        }
+        self.log.push(format!("{name}: rm {gone:?}"));
+    }
+
     /// The same new content written on both sides.
     fn same_edit(&mut self, rng: &mut Rng) {
         let p = random_path(rng);
@@ -785,10 +877,26 @@ impl World {
     }
 
     fn round(&mut self, rng: &mut Rng, round: Round) -> Result<Actions, String> {
-        let scope: Option<Scope> =
-            (round.scoped && !self.hints.everything).then(|| self.hints.scope.clone());
-        // The scan consumes the hints; a crash before the state is saved keeps them.
-        let old_hints = std::mem::take(&mut self.hints);
+        self.refused = false;
+        let resolving = round.resolve.as_ref().map(|(path, keep)| {
+            let record = self.decisions.frozen.get(path).cloned();
+            (path.clone(), *keep, record)
+        });
+        let (scope, old_hints) = match &resolving {
+            // Targeted at the path's folder; the watchers' hints wait for the next round.
+            Some((path, _, _)) => {
+                let mut scope = Scope::default();
+                scope.add_shallow(path.rsplit_once('/').map_or("", |(dir, _)| dir));
+                (Some(scope), Pending::default())
+            }
+            None => {
+                let scope =
+                    (round.scoped && !round.approve && !self.force_full && !self.hints.everything)
+                        .then(|| self.hints.scope.clone());
+                // The scan consumes the hints; a crash before the state is saved keeps them.
+                (scope, std::mem::take(&mut self.hints))
+            }
+        };
         let ((wf, wd), (lf, ld)) = (self.w.view(scope.as_ref()), self.l.view(scope.as_ref()));
         // What the disk holds before the round (after a reset, the state forgotten in
         // memory is still there until the round writes).
@@ -813,9 +921,43 @@ impl World {
                 self.open.iter().map(|l| l.lot).collect::<Vec<_>>()
             ));
             self.open.clear();
+            self.force_full = false;
         }
         let agreed = self.agreed.clone();
         let protection = Rc::clone(&self.protection);
+        let rules = match &resolving {
+            Some((path, keep, _)) => Rc::new((*self.rules).clone().resolve(
+                path,
+                match keep {
+                    Side::Windows => Policy::AlphaWins,
+                    Side::Wsl => Policy::BetaWins,
+                },
+            )),
+            None => Rc::clone(&self.rules),
+        };
+        let only = resolving.as_ref().map(|(path, _, _)| path.as_str());
+        if let Some((path, _, record)) = &resolving {
+            // The controller checks the conflict is still as reported, changing nothing
+            // otherwise.
+            let Some(record) = record else {
+                return Err(format!("resolve of {path}, which is not frozen"));
+            };
+            if !record.still_holds(&wf, &lf, agreed.as_ref()) {
+                count(&STATS.resolves_refused, 1);
+                self.refused = true;
+                self.log.push(format!("resolve {path}: refused (changed)"));
+                return Ok(Actions::default());
+            }
+            count(&STATS.resolves, 1);
+        }
+        let approved: Option<Approved> = if round.approve {
+            self.decisions.held.as_ref().map(|h| h.approved())
+        } else {
+            None
+        };
+        if approved.is_some() {
+            count(&STATS.approvals, 1);
+        }
         let inputs = Inputs {
             agreed: agreed.as_ref(),
             windows: SideView {
@@ -827,7 +969,9 @@ impl World {
                 dirs: &ld,
             },
             direction: round.direction,
-            policy: self.policy,
+            rules: &rules,
+            only,
+            approved: approved.as_ref(),
             protection: &protection,
             scope: scope.as_ref(),
             mass: self.mass,
@@ -880,34 +1024,80 @@ impl World {
                 ));
             }
         }
-        if !round.allow
-            && let Some(agreed) = &agreed
-        {
+        if let Some(agreed) = &agreed {
             let limit = self.mass.threshold(agreed.files.len());
-            for (name, list, copied, mkdirs) in [
+            let now = |path: &str| [scanned(&wf, &wd, path), scanned(&lf, &ld, path)];
+            let mut over = false;
+            let mut exempt_applied = false;
+            for (side, list, copied, mkdirs) in [
                 (
-                    "windows",
+                    Side::Windows,
                     &actions.displace_windows,
                     &actions.pull,
                     &actions.mkdir_windows,
                 ),
                 (
-                    "wsl",
+                    Side::Wsl,
                     &actions.displace_wsl,
                     &actions.push,
                     &actions.mkdir_wsl,
                 ),
             ] {
-                let deleted = list
+                let deletions: Vec<&String> = list
                     .iter()
                     .filter(|d| {
                         !copied.iter().any(|(p, _)| *p == d.path) && !mkdirs.contains(&d.path)
                     })
-                    .count();
-                if deleted > limit {
-                    return Err(format!("I6: {deleted} deletions on {name}, limit {limit}"));
+                    .map(|d| &d.path)
+                    .collect();
+                // Approved: held by the lot, and both sides still hold what was held.
+                let exempt = |path: &String| {
+                    approved
+                        .as_ref()
+                        .is_some_and(|a| a.get(&(side, path.clone())) == Some(&now(path)))
+                };
+                let counted = deletions.iter().filter(|p| !exempt(p)).count();
+                let approved_here = deletions.len() - counted;
+                count(&STATS.approved_deletions, approved_here);
+                if !round.allow && counted > limit {
+                    return Err(format!(
+                        "I6: {counted} unapproved deletions on {side}, limit {limit}"
+                    ));
+                }
+                over |= deletions.len() > limit;
+                exempt_applied |= approved_here > 0 && deletions.len() > limit;
+            }
+            if actions.mass_approved && !(round.allow || approved.is_some()) {
+                return Err("mass_approved without approval".into());
+            }
+            if !round.allow && !actions.mass_approved && exempt_applied {
+                return Err("approved deletions past the threshold, mass_approved false".into());
+            }
+            if round.allow && over && !actions.mass_approved {
+                return Err("deletions past the threshold approved, mass_approved false".into());
+            }
+            // Held deletions name what both sides hold now.
+            for h in &actions.held {
+                if h.states != now(&h.path) {
+                    return Err(format!("held {h:?}: the sides hold {:?}", now(&h.path)));
                 }
             }
+            if round.allow && !actions.held.is_empty() {
+                return Err("deletions held although approved".into());
+            }
+            // Frozen conflicts follow their rule and name both versions.
+            for f in &actions.frozen {
+                let versions = [wf.get(&f.path), lf.get(&f.path)];
+                if versions != [Some(&f.versions[0]), Some(&f.versions[1])]
+                    || rules.decide(&f.path).0 != Policy::Freeze
+                    || f.agreed != agreed_state(Some(agreed), &f.path)
+                {
+                    return Err(format!("frozen {f:?}: sides hold {versions:?}"));
+                }
+            }
+            count(&STATS.frozen, actions.frozen.len());
+        } else if actions.mass_approved || !actions.held.is_empty() || !actions.frozen.is_empty() {
+            return Err("a first sync approved, held or froze something".into());
         }
         if self.agreed.is_none()
             && !(actions.displace_windows.is_empty()
@@ -921,8 +1111,11 @@ impl World {
         // The journal, as the controller writes it: recovery, then the intent before any
         // action. A crash may hit any write or fall between any two actions.
         let total = action_count(&actions);
+        let held = held_change(self.decisions.held.as_ref(), &actions.held, scope.is_none());
         if round.crash {
-            let events = total + 3 + actions.pull.len() / self.progress_batch;
+            // Each action, the recovery, intent and commit writes, the progress batches,
+            // and the decisions file.
+            let events = total + 4 + actions.pull.len() / self.progress_batch;
             let disk = self.store.disk_mut();
             disk.crash_in = Some(rng.below(events + 1));
             disk.tear = rng.next();
@@ -939,10 +1132,12 @@ impl World {
             crash = Some(&STATS.crash_early);
         }
         let mut lot = None;
-        if crash.is_none() && total > 0 {
+        // Held deletions other than the waiting lot's make a new lot, numbered by an
+        // intent written even if nothing else changes.
+        if crash.is_none() && (total > 0 || held == HeldChange::New) {
             let intent = Intent {
                 first,
-                mass_approved: round.allow,
+                mass_approved: actions.mass_approved,
                 summary: Summary::of(&actions),
                 targets: targets.clone(),
             };
@@ -950,7 +1145,16 @@ impl World {
                 .store
                 .begin(agreed.clone().map(saved).as_ref(), &intent, &now)
             {
-                Ok(l) => lot = Some(l),
+                Ok(l) => {
+                    if l <= self.max_lot {
+                        return Err(format!(
+                            "lot id {l} issued again (ids up to {} were issued)",
+                            self.max_lot
+                        ));
+                    }
+                    self.max_lot = l;
+                    lot = Some(l);
+                }
                 Err(_) => crash = Some(&STATS.crash_early),
             }
         }
@@ -1033,6 +1237,39 @@ impl World {
             }
             next = Some(n);
         }
+        if crash.is_none() {
+            // As the controller does after the commit.
+            let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
+                .map(|f| FrozenRecord {
+                    path: f.path.clone(),
+                    versions: f.versions,
+                    agreed: f.agreed,
+                    rule: rules.label(f.rule),
+                })
+                .collect();
+            let mut d = self.decisions.clone();
+            let mut no_lot = false;
+            let new_id = || {
+                no_lot = lot.is_none();
+                lot.unwrap_or(0)
+            };
+            let changed = d.record(held, &actions.held, new_id, 0, frozen, |path| {
+                scope.as_ref().is_none_or(|s| s.covers(path)) && only.is_none_or(|o| o == path)
+            }) || self.decisions_dirty;
+            if no_lot {
+                return Err("a new held lot without an intent".into());
+            }
+            if changed && self.store.save_decisions(&d).is_err() {
+                crash = Some(&STATS.crash_commit);
+            } else {
+                if held == HeldChange::New {
+                    count(&STATS.lots_held, 1);
+                    self.max_held = self.max_held.max(lot.unwrap_or(0));
+                }
+                self.decisions = d;
+                self.decisions_dirty = false;
+            }
+        }
         self.store.disk_mut().crash_in = None;
         self.log.push(format!(
             "round {:?}{} allow={} -> {} actions, lot {lot:?}{}{}",
@@ -1061,7 +1298,7 @@ impl World {
                 count(point, 1);
                 self.hints.merge(&old_hints);
                 // A restarted controller reads the state back from the disk.
-                let (back, open, store, torn) = self.read_back()?;
+                let (back, open, store, torn, decisions) = self.read_back()?;
                 count(&STATS.torn, usize::from(torn));
                 check_read_back(
                     back.as_ref(),
@@ -1078,10 +1315,18 @@ impl World {
                 self.agreed = back;
                 self.open = open;
                 self.store = store;
+                self.decisions = decisions;
+                self.decisions_dirty = false;
             }
             None => {
                 self.agreed = next;
-                let (back, open, store, _) = self.read_back()?;
+                let (back, open, store, _, decisions) = self.read_back()?;
+                if decisions != self.decisions {
+                    return Err(format!(
+                        "decisions: read back {decisions:?}, in memory {:?}",
+                        self.decisions
+                    ));
+                }
                 if back != self.agreed {
                     return Err(format!(
                         "journal: read back {back:?}, in memory {:?}",
@@ -1105,7 +1350,20 @@ impl World {
         self.w.check_no_loss("windows")?;
         self.l.check_no_loss("wsl")?;
         if crash.is_none() && !round.concurrent && round.direction == Direction::Both {
-            self.check_conflict_winners(&actions, &wf, &lf, agreed.is_none())?;
+            self.check_conflict_winners(&rules, &actions, &wf, &lf, agreed.is_none())?;
+        }
+        if let Some((path, keep, Some(record))) = &resolving
+            && crash.is_none()
+            && !round.concurrent
+        {
+            let kept = id_of(&record.versions[usize::from(*keep == Side::Wsl)]);
+            let both = (self.w.files.get(path), self.l.files.get(path));
+            if both != (Some(&kept), Some(&kept)) || self.decisions.frozen.contains_key(path) {
+                return Err(format!(
+                    "resolve {path} keeping {keep}: sides hold {both:?}, frozen {:?}",
+                    self.decisions.frozen.get(path)
+                ));
+            }
         }
         Ok(actions)
     }
@@ -1125,7 +1383,106 @@ impl World {
             return Err("journal: tree identities changed".into());
         }
         let torn = loaded.note.is_some();
-        Ok((loaded.saved.map(|s| s.agreed), loaded.open, store, torn))
+        let (decisions, dirty) = store
+            .load_decisions(loaded.saved.is_some())
+            .map_err(|e| format!("decisions unreadable: {e}"))?;
+        if dirty {
+            // As the controller does when it opens: what no longer applies is dropped.
+            store
+                .save_decisions(&decisions)
+                .map_err(|e| format!("decisions not saved: {e}"))?;
+        }
+        if let Some(h) = &decisions.held
+            && h.id >= store.next_seq()
+        {
+            return Err(format!("held lot {} not below the next lot id", h.id));
+        }
+        Ok((
+            loaded.saved.map(|s| s.agreed),
+            loaded.open,
+            store,
+            torn,
+            decisions,
+        ))
+    }
+
+    /// Damages a file between rounds, then restarts the controller. A flipped byte in
+    /// a journal record's checksum or body keeps the numbers of the complete records
+    /// after it; damage elsewhere (a record's length, the header, the snapshot, an
+    /// outside truncation) may lose numbers, but never those of held lots (the decisions
+    /// file keeps the highest).
+    fn damage(&mut self, rng: &mut Rng) -> Result<(), String> {
+        let kind = rng.below(4);
+        let disk = self.store.disk_mut();
+        let file = match kind {
+            0 | 1 => &mut disk.journal,
+            2 => &mut disk.snapshot,
+            _ => &mut disk.decisions,
+        };
+        let Some(bytes) = file.as_mut().filter(|b| !b.is_empty()) else {
+            return Ok(());
+        };
+        let i = rng.below(bytes.len());
+        if i == 7 && kind != 1 {
+            // A format version byte: a newer format is refused, by design.
+            return Ok(());
+        }
+        // The numbers that must not be issued again: below every record that stays
+        // readable or is walked past.
+        let mut floor = self.max_held;
+        if kind == 1 {
+            bytes.truncate(i);
+        } else {
+            if kind == 0 {
+                let layout = journal_layout(bytes);
+                let seqs = |records: &[(usize, usize, u64)]| {
+                    records.iter().map(|r| r.2).max().unwrap_or(0)
+                };
+                floor = floor.max(
+                    match layout
+                        .iter()
+                        .position(|&(start, end, _)| start <= i && i < end)
+                    {
+                        // In a record's checksum or body: walked past, the records after
+                        // it still count.
+                        Some(h) if i >= layout[h].0 + 4 => {
+                            seqs(&layout[..h]).max(seqs(&layout[h + 1..]))
+                        }
+                        // In its length: what follows cannot be framed.
+                        Some(h) => seqs(&layout[..h]),
+                        // The header: counted as all it could hide.
+                        None => seqs(&layout),
+                    },
+                );
+            }
+            bytes[i] ^= 1 << rng.below(8);
+        }
+        count(&STATS.damaged, 1);
+        self.log.push(format!(
+            "-- damaged the {} at byte {i}",
+            ["journal", "journal (truncated)", "snapshot", "decisions"][kind]
+        ));
+        let (back, open, store, _, decisions) = self.read_back()?;
+        if store.next_seq() <= floor {
+            return Err(format!(
+                "after damage the next lot id {} is not above {floor} (held lots up to {})",
+                store.next_seq(),
+                self.max_held
+            ));
+        }
+        if kind == 3 {
+            // The decisions file no longer protects held lot ids; the journal still does.
+            self.max_held = decisions.last_lot;
+        } else {
+            self.max_lot = floor;
+        }
+        self.force_full = !open.is_empty();
+        self.agreed = back;
+        self.open = open;
+        self.store = store;
+        self.decisions = decisions;
+        self.decisions_dirty = false;
+        Ok(())
     }
 
     /// `--reset-state`: no agreed state in memory; the files are only replaced by the
@@ -1137,12 +1494,18 @@ impl World {
         self.store.compact_at = compact_at;
         self.agreed = None;
         self.open.clear();
+        // As at the opening of a session with `--reset-state`: only the lot numbering of
+        // what waited for the user is kept.
+        let (decisions, dirty) = self.store.load_decisions(false).unwrap();
+        self.decisions = decisions;
+        self.decisions_dirty = dirty;
     }
 
     /// A file conflict decided by the policy leaves the winner on both sides and the
     /// loser in the loser's conflicts store.
     fn check_conflict_winners(
         &self,
+        rules: &Rules,
         a: &Actions,
         wf: &Manifest,
         lf: &Manifest,
@@ -1157,7 +1520,11 @@ impl World {
                 continue;
             }
             // Without agreed state conflicts are left alone, as in 0.2.
-            let policy = if first { Policy::Freeze } else { self.policy };
+            let policy = if first {
+                Policy::Freeze
+            } else {
+                rules.decide(path).0
+            };
             let (winner, loser, loser_side) = match policy {
                 Policy::AlphaWins => (w, l, &self.l),
                 Policy::BetaWins => (l, w, &self.w),
@@ -1418,9 +1785,11 @@ impl World {
     /// Paths both trees may differ on, from a round's report.
     fn excluded(&self, a: &Actions) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = a.skipped.iter().map(|s| s.path.clone()).collect();
-        if self.policy == Policy::Freeze {
-            out.extend(a.conflicts.iter().cloned());
-        }
+        out.extend(
+            (a.conflicts.iter())
+                .filter(|p| self.rules.decide(p).0 == Policy::Freeze)
+                .cloned(),
+        );
         out
     }
 
@@ -1527,9 +1896,32 @@ fn check_read_back(
     Ok(())
 }
 
+/// The records of an intact journal: start, end and sequence number (read here without
+/// the journal's own code: length u32, checksum 32 bytes, body starting with the number).
+fn journal_layout(bytes: &[u8]) -> Vec<(usize, usize, u64)> {
+    let mut out = Vec::new();
+    let mut at = journal::HEADER.len();
+    while let Some(len) = bytes.get(at..at + 4) {
+        let body = at + 36;
+        let end = body + u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        let Some(seq) = bytes.get(body..body + 8).filter(|_| end <= bytes.len()) else {
+            break;
+        };
+        out.push((at, end, u64::from_le_bytes(seq.try_into().unwrap())));
+        at = end;
+    }
+    out
+}
+
 /// What a restarted controller reads: agreed state, open lots, a store to continue with,
 /// and whether something was ignored.
-type ReadBack = (Option<Agreed>, Vec<OpenLot>, StateStore<MemDisk>, bool);
+type ReadBack = (
+    Option<Agreed>,
+    Vec<OpenLot>,
+    StateStore<MemDisk>,
+    bool,
+    Decisions,
+);
 /// What an apply that ran to its end gives: the failed paths and what to report.
 type Executed = (HashSet<String>, Vec<Skipped>);
 
@@ -1659,26 +2051,83 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             if rng.chance(10) {
                 world.same_edit(&mut rng);
             }
+            if rng.chance(12) {
+                let windows = rng.chance(50);
+                world.mass_delete(&mut rng, windows);
+            }
         }
         if rng.chance(2) {
             world.reset_state();
             world.log.push("-- agreed state reset".into());
+        }
+        if rng.chance(3) {
+            world
+                .damage(&mut rng)
+                .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
         }
         let direction = match rng.below(10) {
             0 => Direction::ToWsl,
             1 => Direction::ToWindows,
             _ => Direction::Both,
         };
-        let round = Round {
+        let mut round = Round {
             direction,
             allow: rng.chance(30),
             crash: rng.chance(10),
             concurrent: rng.chance(10),
             scoped: rng.chance(30),
+            approve: false,
+            resolve: None,
         };
+        let frozen: Vec<FrozenRecord> = world.decisions.frozen.values().cloned().collect();
+        let mut changed_first = false;
+        if world.force_full {
+            round.scoped = false;
+        } else if world.decisions.held.is_some() && rng.chance(60) {
+            round.approve = true;
+            round.allow = false;
+            world.log.push(format!(
+                "-- approve {:?}",
+                world.decisions.held.as_ref().map(|h| h.id)
+            ));
+        } else if let Some(record) = rng.pick(&frozen).filter(|_| rng.chance(50)) {
+            let path = record.path;
+            let mut keep = if rng.chance(50) {
+                Side::Windows
+            } else {
+                Side::Wsl
+            };
+            if keep == Side::Wsl && world.protection.covers(&path) {
+                keep = Side::Windows;
+            }
+            if rng.chance(25) {
+                // One side changes it after it was reported: the resolve must refuse.
+                let windows = rng.chance(50);
+                let id = world.fresh();
+                world.side(windows).write(&path, id);
+                world.hints.file(&path);
+                world
+                    .log
+                    .push(format!("{}: write {path}={id}", side_of(windows)));
+                changed_first = true;
+            }
+            world.log.push(format!("-- resolve {path} --keep {keep}"));
+            round = Round {
+                resolve: Some((path, keep)),
+                allow: false,
+                direction: Direction::Both,
+                ..round
+            };
+        }
         world
             .round(&mut rng, round)
             .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
+        if changed_first && !world.refused {
+            return Err(format!(
+                "a resolve applied although the conflict changed\n{}",
+                world.log.join("\n")
+            ));
+        }
         check_quiescent(&world, &mut rng)?;
     }
     Ok(())
@@ -1714,7 +2163,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          {} crashes ({} before the actions, {} during the apply, {} after them), \
          {} torn or damaged journals read back, {} lots recovered ({} entries), \
          {} progress records, {} actions refused under concurrent changes, \
-         {} one-sided checks, {} folders released",
+         {} one-sided checks, {} folders released, {} lots held, {} approvals \
+         ({} deletions approved), {} frozen conflicts, {} resolves ({} refused as changed), \
+         {} files damaged",
         n(&s.rounds),
         n(&s.first_sync_compared),
         n(&s.actions),
@@ -1735,6 +2186,13 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.refused_concurrent),
         n(&s.one_sided_checked),
         n(&s.released),
+        n(&s.lots_held),
+        n(&s.approvals),
+        n(&s.approved_deletions),
+        n(&s.frozen),
+        n(&s.resolves),
+        n(&s.resolves_refused),
+        n(&s.damaged),
     );
 }
 

@@ -77,8 +77,21 @@ pub enum ConflictPolicy {
     BetaWins,
     /// Nothing is written: both versions stay in place and the path is reported in
     /// [`SyncReport::conflicts`](crate::SyncReport::conflicts) until one side changes it
-    /// (the 0.2 behaviour).
+    /// (the 0.2 behaviour). `jumelle resolve` (or [`Session::resolve`](crate::Session::resolve))
+    /// decides it by hand.
     Freeze,
+}
+
+impl ConflictPolicy {
+    /// The name used in `jumelle.toml` and on the command line: `alpha-wins`,
+    /// `beta-wins` or `freeze`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AlphaWins => "alpha-wins",
+            Self::BetaWins => "beta-wins",
+            Self::Freeze => "freeze",
+        }
+    }
 }
 
 /// Progress notifications, delivered from worker threads while a sync runs.
@@ -143,6 +156,7 @@ pub struct SyncOptions {
     pub(crate) state_dir: Option<std::path::PathBuf>,
     pub(crate) reset_state: bool,
     pub(crate) conflicts: ConflictPolicy,
+    pub(crate) conflict_rules: Vec<(String, ConflictPolicy)>,
     pub(crate) allow_mass_delete: bool,
     pub(crate) mass_delete_count: usize,
     pub(crate) mass_delete_fraction: f64,
@@ -174,6 +188,7 @@ impl Default for SyncOptions {
             state_dir: None,
             reset_state: false,
             conflicts: ConflictPolicy::AlphaWins,
+            conflict_rules: Vec::new(),
             allow_mass_delete: false,
             mass_delete_count: 1000,
             mass_delete_fraction: 0.2,
@@ -316,9 +331,30 @@ impl SyncOptions {
         self
     }
 
-    /// How conflicts are decided. Default [`ConflictPolicy::AlphaWins`].
+    /// How conflicts are decided where no [`conflict_rule`](Self::conflict_rule) matches.
+    /// Default [`ConflictPolicy::AlphaWins`].
     pub fn conflicts(mut self, policy: ConflictPolicy) -> Self {
         self.conflicts = policy;
+        self
+    }
+
+    /// Adds a per-path conflict rule (SPEC §4.3): a conflict at a path that `pattern`
+    /// (gitignore syntax, matched case-insensitively; a folder pattern covers what is
+    /// below it) matches is decided by `policy`. Rules are tried in the order they were
+    /// added and the first match wins; [`conflicts`](Self::conflicts) applies otherwise.
+    /// A negated pattern (`!x`) or an invalid one makes the next round fail with
+    /// [`std::io::ErrorKind::InvalidInput`].
+    ///
+    /// ```
+    /// use jumelle::{ConflictPolicy, SyncOptions};
+    ///
+    /// let options = SyncOptions::default()
+    ///     .conflict_rule("generated/**", ConflictPolicy::BetaWins)
+    ///     .conflict_rule("*.lock", ConflictPolicy::Freeze);
+    /// # let _ = options;
+    /// ```
+    pub fn conflict_rule(mut self, pattern: impl Into<String>, policy: ConflictPolicy) -> Self {
+        self.conflict_rules.push((pattern.into(), policy));
         self
     }
 
@@ -383,6 +419,7 @@ impl fmt::Debug for SyncOptions {
             .field("state_dir", &self.state_dir)
             .field("reset_state", &self.reset_state)
             .field("conflicts", &self.conflicts)
+            .field("conflict_rules", &self.conflict_rules)
             .field("allow_mass_delete", &self.allow_mass_delete)
             .field("mass_delete_count", &self.mass_delete_count)
             .field("mass_delete_fraction", &self.mass_delete_fraction)

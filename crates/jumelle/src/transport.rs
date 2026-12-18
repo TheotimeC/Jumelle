@@ -120,6 +120,18 @@ impl FolderPair {
         Ok(session)
     }
 
+    /// What waits for the user on this pair (frozen conflicts, deletions held back by the
+    /// mass-deletion guard), as the last sync or watch round recorded it in
+    /// [`SyncOptions::state_dir`]. Does not start the peer, takes no lock and writes
+    /// nothing, so it works while a `watch` runs. Empty without a state folder.
+    pub fn pending_decisions(&self, options: &SyncOptions) -> io::Result<crate::PendingDecisions> {
+        crate::session::saved_decisions(
+            &self.windows_root,
+            Some((&self.linux_root, &self.distribution)),
+            options,
+        )
+    }
+
     /// Starts `jumelle-peer <mode> <linux_root>` inside WSL.
     fn spawn(&self, mode: &str) -> io::Result<(Link, ChildStdin, ChildStdout)> {
         let mut command = Command::new("wsl.exe");
