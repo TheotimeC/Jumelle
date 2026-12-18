@@ -70,6 +70,21 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   lot no longer stays listed until the next round.
 - `jumelle daemon start` no longer keeps its caller's output pipe open while the daemon
   runs.
+- A frozen conflict is no longer forgotten by a round that could not read its path (a
+  file too large, locked, or reported unreadable by the peer); it is decided again once
+  the path can be read.
+- `jumelle conflicts` lists what a session would load: after a damaged snapshot or an
+  interrupted `--reset-state`, nothing held or frozen (as a session sees it).
+- Held lot ids issued without a state folder no longer restart below an id issued before
+  the folder was dropped.
+- `<pair>.conflicts.jsonl` is written in time linear in the number of conflicts (it was
+  quadratic: tens of thousands of conflicts decided in one round took minutes), and is
+  rotated by size like `events.jsonl` (above 4 MiB, `<pair>.conflicts.1.jsonl` to `.3`
+  kept).
+- The snapshot and the decisions file of a pair are written through temporary files of
+  their own (`<key>.state.tmp-<pid>`, `<key>.decisions.tmp-<pid>`).
+- `jumelle doctor` and IPC messages no longer contain a run of spaces left by a broken
+  line continuation.
 
 - Lot ids (journal sequence numbers) are never reused, even after a damaged journal record,
   a gap or an interrupted first sync; numbers above 2^62 read as damage instead of
@@ -91,6 +106,20 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Security
 
+- Terminal output escapes every Unicode format character (zero-width, invisible, tag
+  characters, the byte-order mark, besides the bidirectional controls), the line and
+  paragraph separators, and a backslash that starts `\u{` (shown `\u{5c}`, so a name
+  cannot spell a fake escape). JSON outputs (`status.json`, `events.jsonl`, `--json`,
+  `<pair>.conflicts.jsonl`) escape the same characters.
+- `jumelle status` escapes the details of a damaged `status.json` it quotes in its error.
+- The daemon IPC reports a pipe name held by an untrusted process (`Squatted`, with its
+  pid and integrity level) instead of a misleading "probably running already"; the CLI
+  warns and works locally. A failure to create the next listening instance no longer
+  stops the daemon. A pipe whose only integrity labels are inherit-only is refused.
+- `jumelle doctor` warns when WSL interop is enabled in the distribution: a process
+  there can start Windows programs as the user, outside every guard. SPEC §9.1 and the
+  README say to disable it where an untrusted agent runs.
+- `read_events` skips lines over 1 MiB and reads at most 256 MiB of a file.
 - Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec
   vulnerability or unsound advisory, a yanked crate, a licence that is not compatible with
   MIT, or a crate from outside crates.io.

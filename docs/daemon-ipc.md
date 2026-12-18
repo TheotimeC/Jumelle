@@ -101,7 +101,12 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
   `%LOCALAPPDATA%\jumelle\daemon`) and waits until it answers (at most 20 s). Exit 0 also
   when one already runs.
 - One daemon per Windows user: the pipe `\\.\pipe\jumelle-<SID>` is created with
-  `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a second `serve` exits with an error.
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a second `serve` exits with an error ("another
+  daemon already runs for this user"). If the name is held by a process that is not a
+  trusted daemon (another user, or a lower-integrity process of this user), `serve`
+  exits with an error naming its pid and integrity level ("... is held by a process
+  jumelle does not trust"), and every command prints a warning and works without the
+  daemon. End that process, then start the daemon again.
 - It runs every registered session on a thread of its own, each holding its pair lock and
   keeping its `status.json` (`command: "daemon"`). A lost peer is reconnected with growing
   delays (from the poll interval to 60 s) and reported (`state: offline`, the log); a

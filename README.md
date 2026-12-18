@@ -56,6 +56,14 @@ is moved to a trash first.
 C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 ```
 
+> [!IMPORTANT]
+> **Security note: turn WSL interop off where an untrusted agent runs.** By default, any
+> process in a WSL distribution can start Windows programs (`cmd.exe`, `powershell.exe`,
+> `jumelle.exe`) as you, which goes around everything Jumelle checks. In that distribution
+> set `[interop]` `enabled=false` in `/etc/wsl.conf` and run `wsl --terminate <distro>`;
+> do not give the agent root there (or run it in a container). `jumelle doctor` warns
+> while interop is on ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
+
 <div align="center">
 
 | | Jumelle |
@@ -566,6 +574,7 @@ figures, caveats and public sources:
 ## 🩺 Troubleshooting
 
 - **`jumelle doctor` first.** It names the failing piece and the fix.
+- **"WSL interop is enabled"** (`jumelle doctor`): see the security note below.
 - **"docker-desktop is Docker Desktop's internal distribution"**: Docker Desktop can
   become the WSL default. Pass `--distro Ubuntu` (or set `distro`) to every command,
   including `install-peer`.

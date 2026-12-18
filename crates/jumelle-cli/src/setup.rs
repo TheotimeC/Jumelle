@@ -248,7 +248,7 @@ fn check_interop(c: &mut Checks, distro: &str, label: &str) {
             "WSL interop is enabled in {label}: any process there can start Windows programs \
              (jumelle.exe, cmd.exe) as you, outside every guard of Jumelle. If an untrusted \
              agent writes in WSL, disable it: `[interop]` `enabled=false` in /etc/wsl.conf, \
-             then {restart} (or run the agent in a container); see SECURITY in the README"
+             then {restart} (or run the agent in a container); see the README's security note"
         )),
         Interop::Temporarily => c.warn(&format!(
             "WSL interop is off in {label} for now, but /etc/wsl.conf does not disable it: it \

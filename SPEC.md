@@ -326,6 +326,16 @@ Rules:
 > version is served `ping` and `stop` only, with a message to restart the daemon. Every
 > read and write has a deadline; at most 16 clients are served at once (more are told
 > busy). With no daemon, the CLI works locally; elsewhere than Windows there never is one.
+> A pipe name held by a process that fails the client checks (another user, or a
+> lower-integrity process of this user that created it first) is reported as squatted
+> (`Error::Squatted`, naming its pid and integrity level): the daemon refuses to start
+> with that message, and the CLI warns and works locally (the pair lock still keeps one
+> owner per pair); nothing is ever sent to an unverified server. When the replacement
+> listening instance cannot be created (instance limit, resources), the server turns that
+> client away and keeps listening after a back-off (10 ms doubling to 1 s); only 64
+> consecutive failures stop it. Connection counters are released by RAII and a panicking
+> log handler cannot stop the accept loop. An inherit-only label ACE does not count as
+> the pipe's label, and a pipe with only such labels is refused.
 
 ---
 
@@ -572,6 +582,17 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
 - The peer never executes anything derived from tree content (no git, no shell, no hooks).
 - Recommended deployment: the peer runs in a locked container (no network, read-only root
   filesystem, all capabilities dropped, only the beta root and its staging mounted).
+- **WSL interop must be off where the agent runs.** With interop enabled (the WSL
+  default), any process in the distribution can start Windows programs (`jumelle.exe`,
+  `cmd.exe`, `powershell.exe`) as the Windows user: such a process is a trusted client of
+  the daemon's pipe and has the user's rights on the Windows side, which bypasses every
+  guard in this section and §9.2. When the Linux side is hostile, disable interop in that
+  distribution (`/etc/wsl.conf`: `[interop]` `enabled=false`, then `wsl --terminate
+  <distro>`), and keep the agent from root there (root can edit `wsl.conf`), or run the
+  agent in a container without interop. `jumelle doctor` reads `/etc/wsl.conf` and the
+  `WSLInterop` registration inside the distribution (system files only, nothing from the
+  tree runs) and warns while interop is on. The distribution reports its own state, so
+  the check is advice: an agent with root there can lie to it.
 
 ### 9.2 Alpha side (trusted tree, untrusted names coming from beta)
 
@@ -590,8 +611,13 @@ The path guard, used for every write, rename, trash and conflict placement:
 - Settings the alpha side reads (the ignore file, the CLI config file) are never created
   from beta: a beta-only file at such a path is reported `Protected` and not copied
   (ADR 0007). Beta must not choose exclusions or the command that starts the peer.
-- Text from beta (names, details, peer stderr) is printed with control and bidirectional
-  formatting characters escaped; it never reaches a terminal raw.
+- Text from beta (names, details, peer stderr) and from files any local process could
+  write (`status.json`, error messages that quote them) is printed with control
+  characters, Unicode format characters (category Cf: bidirectional controls, zero-width
+  and tag characters, the byte-order mark...) and the line and paragraph separators
+  escaped as `\u{..}`; a backslash that starts `\u{` is escaped too (`\u{5c}`), so a name
+  cannot spell a fake escape. JSON outputs escape the same characters as `\uXXXX`. Such
+  text never reaches a terminal raw.
 
 ### 9.3 Protocol
 
