@@ -507,6 +507,12 @@ impl<D: Disk> StateStore<D> {
         self.next_seq
     }
 
+    /// The next write starts again from a snapshot (which drops open lots).
+    #[cfg(test)]
+    pub(crate) fn rebase_pending(&self) -> bool {
+        self.rebase
+    }
+
     /// Makes the next sequence number at least `seq` (never lower: a lot id is never
     /// reused).
     pub(crate) fn raise_next_seq(&mut self, seq: u64) {

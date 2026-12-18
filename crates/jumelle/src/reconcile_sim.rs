@@ -539,9 +539,10 @@ struct World {
     decisions_dirty: bool,
     /// The last round was a resolve refused because the conflict changed.
     refused: bool,
-    /// Damage left open lots behind numbers the store skipped: the next round is full,
-    /// so that it recovers them before the store starts again from a snapshot (which
-    /// cannot hold open lots).
+    /// Open lots, and a store that will start again from a snapshot (after damage made it
+    /// skip numbers), which cannot hold open lots: the next round is full, so that it
+    /// recovers them first. (A targeted round would let the snapshot drop them: the
+    /// known open-lot dropping of compaction, outside this simulation's checks.)
     force_full: bool,
     protection: Rc<Protection>,
     mass: MassDelete,
@@ -1312,6 +1313,7 @@ impl World {
                     "  read back: open lots {:?}",
                     open.iter().map(|l| l.lot).collect::<Vec<_>>()
                 ));
+                self.force_full = !open.is_empty() && store.rebase_pending();
                 self.agreed = back;
                 self.open = open;
                 self.store = store;
@@ -1476,7 +1478,7 @@ impl World {
         } else {
             self.max_lot = floor;
         }
-        self.force_full = !open.is_empty();
+        self.force_full = !open.is_empty() && store.rebase_pending();
         self.agreed = back;
         self.open = open;
         self.store = store;
@@ -2100,9 +2102,9 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             if keep == Side::Wsl && world.protection.covers(&path) {
                 keep = Side::Windows;
             }
-            if rng.chance(25) {
+            let windows = rng.chance(50);
+            if rng.chance(25) && world.side(windows).can_create_file(&path) {
                 // One side changes it after it was reported: the resolve must refuse.
-                let windows = rng.chance(50);
                 let id = world.fresh();
                 world.side(windows).write(&path, id);
                 world.hints.file(&path);
