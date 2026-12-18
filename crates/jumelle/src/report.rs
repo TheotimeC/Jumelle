@@ -200,6 +200,16 @@ pub struct Moved {
     pub side: Side,
 }
 
+/// A change the direction or the mode kept back (SPEC §4.1): it was detected and stays
+/// queued until a round that may write `to` applies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queued {
+    /// Tree-relative path, `/`-separated (a file or a folder).
+    pub path: String,
+    /// The side it would be written to.
+    pub to: Side,
+}
+
 /// Outcome of one sync.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -257,6 +267,11 @@ pub struct SyncReport {
     /// with `jumelle approve <id>` or [`Session::approve`](crate::Session::approve). `None`
     /// in a dry run, or when nothing was held.
     pub held_lot: Option<u64>,
+    /// Changes the direction ([`SyncOptions::direction`](crate::SyncOptions::direction))
+    /// kept back, sorted by side then path: detected and left queued for a round that
+    /// allows them. They do not make a round unconverged: the direction was chosen. For a
+    /// targeted round, within the scanned directories only.
+    pub queued: Vec<Queued>,
     /// Folders a dry run would create or remove (they are not listed).
     pub(crate) planned_folders: usize,
 }
@@ -311,11 +326,20 @@ impl fmt::Display for SyncReport {
         }
         write!(
             f,
-            "{} conflict(s), {} skipped, in {:.2?}",
+            "{} conflict(s), {} skipped, ",
             self.conflicts.len(),
             self.skipped.len(),
-            self.elapsed
-        )
+        )?;
+        if !self.queued.is_empty() {
+            let to_windows = self.queued.iter().filter(|q| q.to == Side::Windows).count();
+            write!(
+                f,
+                "{} change(s) queued for Windows, {} for WSL, ",
+                to_windows,
+                self.queued.len() - to_windows
+            )?;
+        }
+        write!(f, "in {:.2?}", self.elapsed)
     }
 }
 

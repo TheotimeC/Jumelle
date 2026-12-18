@@ -1,0 +1,247 @@
+//! [`run`] driven by a [`Control`]: modes, commands and the final flush, against real
+//! folders and an in-process peer. Change events are off and the poll interval is long,
+//! so only the startup round and the requested ones run: nothing here depends on timing.
+
+#![allow(clippy::field_reassign_with_default)]
+
+use super::*;
+use crate::{ConflictPolicy, SyncOptions, peer::serve};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread::JoinHandle,
+};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Engine {
+    _tmp: tempfile::TempDir,
+    windows: PathBuf,
+    wsl: PathBuf,
+    control: Control,
+    rounds: mpsc::Receiver<(RoundCause, usize)>,
+    thread: Option<JoinHandle<io::Result<Option<SyncReport>>>>,
+}
+
+impl Engine {
+    fn start(mode: Mode, sync: SyncOptions) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let (windows, wsl) = (tmp.path().join("windows"), tmp.path().join("wsl"));
+        fs::create_dir(&windows).unwrap();
+        fs::create_dir(&wsl).unwrap();
+        let control = Control::new(mode);
+        let (tx, rounds) = mpsc::channel();
+        let connect = {
+            let (windows, wsl) = (windows.clone(), wsl.clone());
+            move || {
+                let (from_peer, to_controller) = io::pipe()?;
+                let (from_controller, to_peer) = io::pipe()?;
+                let root = wsl.clone();
+                std::thread::spawn(move || serve(&root, from_controller, to_controller));
+                Session::from_streams(&windows, from_peer, to_peer, sync.clone())
+            }
+        };
+        let mut options = WatchOptions::default();
+        options.events = false;
+        options.poll_interval = Duration::from_secs(3600);
+        options.rescan = None;
+        let handle = control.clone();
+        let thread = std::thread::spawn(move || {
+            run(connect, &options, &handle, move |event| {
+                if let WatchEvent::Round(r) = event {
+                    let _ = tx.send((r.cause, r.queued.len()));
+                }
+            })
+        });
+        let engine = Self {
+            _tmp: tmp,
+            windows,
+            wsl,
+            control,
+            rounds,
+            thread: Some(thread),
+        };
+        engine.round(RoundCause::Startup);
+        engine
+    }
+
+    /// Waits for a round of this cause; returns how many changes stand queued after it.
+    fn round(&self, cause: RoundCause) -> usize {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self
+                .rounds
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok((c, queued)) if c == cause => return queued,
+                Ok(_) => {}
+                Err(_) => panic!("no {cause:?} round"),
+            }
+        }
+    }
+
+    fn request(&self, command: Command) -> SyncReport {
+        self.control
+            .request(command, WAIT)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn join(&mut self) -> io::Result<Option<SyncReport>> {
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.control.stop();
+            let _ = t.join();
+        }
+    }
+}
+
+fn write(root: &Path, path: &str, data: &str) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, data).unwrap();
+}
+
+fn read(root: &Path, path: &str) -> Option<String> {
+    fs::read_to_string(root.join(path)).ok()
+}
+
+fn queued(report: &SyncReport) -> Vec<(Side, &str)> {
+    report
+        .queued
+        .iter()
+        .map(|q| (q.to, q.path.as_str()))
+        .collect()
+}
+
+#[test]
+fn push_only_queues_windows_changes_until_pull_now_or_checkpoint() {
+    let e = Engine::start(Mode::PushOnly, SyncOptions::default());
+    write(&e.windows, "from-windows", "w");
+    write(&e.wsl, "from-wsl", "l");
+
+    let flush = e.request(Command::Flush);
+    assert_eq!(read(&e.windows, "from-wsl").as_deref(), Some("l"));
+    assert_eq!(
+        read(&e.wsl, "from-windows"),
+        None,
+        "push-only never writes WSL"
+    );
+    assert_eq!(queued(&flush), [(Side::Wsl, "from-windows")]);
+    assert!(flush.is_converged(), "queued changes are not a failure");
+
+    // Turn-based integration: pull-now brings Windows' edits over, WSL's new ones wait.
+    write(&e.wsl, "later-wsl", "l2");
+    let pull = e.request(Command::PullNow);
+    assert_eq!(read(&e.wsl, "from-windows").as_deref(), Some("w"));
+    assert_eq!(read(&e.windows, "later-wsl"), None);
+    assert_eq!(queued(&pull), [(Side::Windows, "later-wsl")]);
+
+    let checkpoint = e.request(Command::Checkpoint);
+    assert_eq!(read(&e.windows, "later-wsl").as_deref(), Some("l2"));
+    assert!(checkpoint.queued.is_empty() && checkpoint.is_converged());
+    assert_eq!(
+        e.control.mode(),
+        Mode::PushOnly,
+        "triggers do not change the mode"
+    );
+}
+
+#[test]
+fn paused_applies_nothing_and_a_wider_mode_applies_the_queue_at_once() {
+    let e = Engine::start(Mode::Paused, SyncOptions::default());
+    write(&e.windows, "a", "w");
+    write(&e.wsl, "b", "l");
+    let flush = e.request(Command::Flush);
+    assert_eq!((read(&e.wsl, "a"), read(&e.windows, "b")), (None, None));
+    assert_eq!(queued(&flush), [(Side::Windows, "b"), (Side::Wsl, "a")]);
+    assert_eq!(e.round(RoundCause::Flush), 2, "the round reports the queue");
+
+    // Narrowing (paused -> pull-only applies more: full round) ...
+    assert_eq!(e.control.set_mode(Mode::PullOnly), Mode::Paused);
+    assert_eq!(e.round(RoundCause::Mode), 1);
+    assert_eq!(read(&e.wsl, "a").as_deref(), Some("w"));
+    assert_eq!(read(&e.windows, "b"), None);
+    // ... and two-way applies the rest without any new event.
+    e.control.set_mode(Mode::TwoWay);
+    assert_eq!(e.round(RoundCause::Mode), 0);
+    assert_eq!(read(&e.windows, "b").as_deref(), Some("l"));
+}
+
+#[test]
+fn shutdown_runs_a_final_flush_and_returns_its_report() {
+    let mut e = Engine::start(Mode::TwoWay, SyncOptions::default());
+    write(&e.windows, "last", "x");
+    e.control.shutdown();
+    let report = e.join().unwrap().expect("a final flush report");
+    assert_eq!(report.to_wsl, 1);
+    assert_eq!(read(&e.wsl, "last").as_deref(), Some("x"));
+    assert!(matches!(
+        e.control.request(Command::Flush, WAIT),
+        Err(CommandError::Stopped)
+    ));
+}
+
+#[test]
+fn stop_without_flush_returns_none() {
+    let mut e = Engine::start(Mode::TwoWay, SyncOptions::default());
+    write(&e.windows, "not-flushed", "x");
+    e.control.stop();
+    assert!(e.join().unwrap().is_none());
+    assert_eq!(read(&e.wsl, "not-flushed"), None);
+}
+
+#[test]
+fn resolve_and_approve_run_on_the_session_thread_and_refusals_keep_it_alive() {
+    let sync = SyncOptions::default()
+        .conflicts(ConflictPolicy::Freeze)
+        .mass_delete(1, 0.0);
+    let e = Engine::start(Mode::TwoWay, sync);
+    write(&e.windows, "c", "base");
+    e.request(Command::Flush);
+    write(&e.windows, "c", "alpha");
+    write(&e.wsl, "c", "beta");
+    let flush = e.request(Command::Flush);
+    assert_eq!(flush.conflicts, ["c"]);
+
+    // A refusal is an answer, not a lost connection.
+    let refused = e.control.request(
+        Command::Resolve {
+            path: "nope".into(),
+            keep: Side::Windows,
+        },
+        WAIT,
+    );
+    assert!(
+        matches!(refused, Err(CommandError::Failed(_))),
+        "{refused:?}"
+    );
+    let resolved = e.request(Command::Resolve {
+        path: "c".into(),
+        keep: Side::Wsl,
+    });
+    assert_eq!(resolved.resolved.len(), 1);
+    assert_eq!(read(&e.windows, "c").as_deref(), Some("beta"));
+    assert_eq!(e.round(RoundCause::Resolve), 0);
+
+    // Two deletions with a threshold of one: held, then approved by lot id.
+    write(&e.windows, "d1", "1");
+    write(&e.windows, "d2", "2");
+    e.request(Command::Flush);
+    fs::remove_file(e.wsl.join("d1")).unwrap();
+    fs::remove_file(e.wsl.join("d2")).unwrap();
+    let held = e.request(Command::Flush);
+    let lot = held.held_lot.expect("a held lot");
+    e.control.set_mode(Mode::Paused);
+    let paused = e.control.request(Command::Approve { lot }, WAIT);
+    assert!(matches!(paused, Err(CommandError::Failed(_))), "{paused:?}");
+    e.control.set_mode(Mode::TwoWay);
+    let approved = e.request(Command::Approve { lot });
+    assert_eq!(approved.deleted_windows, 2);
+    assert!(!e.windows.join("d1").exists());
+}

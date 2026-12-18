@@ -99,17 +99,21 @@ mod wire;
 
 pub use decisions::{FrozenConflict, HeldLot, PendingDecisions};
 pub use options::{
-    ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Progress, ProgressFn, Side,
+    ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Mode, Progress, ProgressFn, Side,
     SyncOptions,
 };
 pub use peer::{serve, serve_peer};
 pub use report::{
-    Copied, Deleted, Moved, Resolved, SkipReason, Skipped, SyncReport, human_bytes, printable,
+    Copied, Deleted, Moved, Queued, Resolved, SkipReason, Skipped, SyncReport, human_bytes,
+    printable,
 };
 pub use restore::{Preserved, PreservedId, PreservedStore, RestoreOutcome};
 pub use session::Session;
 pub use transport::{FolderPair, Transport};
-pub use watch::{Round, RoundCause, StopToken, WatchEvent, WatchMode, WatchOptions, watch};
+pub use watch::{
+    Command, CommandError, Control, Round, RoundCause, StopToken, WatchEvent, WatchMode,
+    WatchOptions, run, watch,
+};
 
 /// Version of this crate, also reported by `jumelle-peer --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

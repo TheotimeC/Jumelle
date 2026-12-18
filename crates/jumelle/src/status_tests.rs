@@ -46,6 +46,7 @@ fn synced() -> Status {
         state: State::Synced,
         running: true,
         command: "watch".into(),
+        mode: Some("two-way".into()),
         version: "0.3.0".into(),
         pid: 4242,
         roots: roots(),
@@ -98,6 +99,8 @@ fn troubled() -> Status {
         conflicts: 1,
         blocked: 3,
         held_deletions: 1,
+        queued_to_windows: 0,
+        queued_to_wsl: 2,
     };
     s.current_cycle = Some(CurrentCycle {
         number: 4,
@@ -151,10 +154,25 @@ fn the_state_table_picks_the_first_rule_that_applies() {
         failure,
         conflicts,
         blocked,
+        queued: 0,
     };
     let cases = [
         (f(false, None, 0, 0), State::Synced),
         (f(false, None, 0, 4), State::Pending),
+        (
+            Facts {
+                queued: 3,
+                ..f(false, None, 0, 0)
+            },
+            State::Pending,
+        ),
+        (
+            Facts {
+                queued: 3,
+                ..f(false, None, 2, 0)
+            },
+            State::Conflict,
+        ),
         (f(false, None, 2, 0), State::Conflict),
         (f(false, None, 2, 4), State::Conflict),
         (f(false, Some(Error), 2, 4), State::Error),
@@ -303,6 +321,9 @@ fn event_lines_match_the_golden_file() {
         Event::Error {
             kind: "InvalidData".into(),
             message: "WSL folder: tree identity does not match".into(),
+        },
+        Event::ModeChanged {
+            mode: "push-only".into(),
         },
         Event::SessionStop {
             state: State::Offline,

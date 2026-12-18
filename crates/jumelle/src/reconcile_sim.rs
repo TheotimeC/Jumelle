@@ -2230,3 +2230,274 @@ fn reconcile_sim_long() {
         .unwrap_or(50);
     run_seeds(1_000_000..1_000_000 + n, steps);
 }
+
+// ---------------------------------------------------------------------------------------
+// Direction modes (SPEC §4.1, ADR 0020): `two-way`, `push-only`, `pull-only`, `paused`
+// and the triggers `flush`, `checkpoint`, `pull-now`, as the engine maps them onto the
+// direction of each round. Kept apart from the scenarios above.
+//
+// A session runs a random sequence of modes: outside changes, rounds in the current mode
+// (targeted or full, some crashing), triggers (`flush` in the mode, `checkpoint` in both
+// directions, `pull-now` towards WSL only), and mode switches (a switch to a mode that
+// applies more makes the next round full, as the engine does). Checked:
+//
+// * **mode respected**: a round never plans an action on a side its direction does not
+//   write (paused: no action at all), crash or not;
+// * everything the general scenario checks inside a round (I1, I6, journal, decisions);
+// * **queued, not lost**: from a converged state, changes the mode does not apply are
+//   neither applied nor reverted by any number of rounds in that mode (crashes
+//   included), and a switch to `two-way` mirrors them (I2 within two rounds);
+// * **I2/I3** on a copy after every step, as in the general scenario.
+
+#[derive(Default)]
+struct ModeStats {
+    rounds: AtomicUsize,
+    switches: AtomicUsize,
+    triggers: AtomicUsize,
+    queue_checks: AtomicUsize,
+    queued_paths: AtomicUsize,
+}
+
+static MODE_STATS: ModeStats = ModeStats {
+    rounds: AtomicUsize::new(0),
+    switches: AtomicUsize::new(0),
+    triggers: AtomicUsize::new(0),
+    queue_checks: AtomicUsize::new(0),
+    queued_paths: AtomicUsize::new(0),
+};
+
+/// The direction of each mode (`Mode::direction`).
+const MODES: [Direction; 4] = [
+    Direction::Both,
+    Direction::ToWindows,
+    Direction::ToWsl,
+    Direction::Neither,
+];
+
+/// A round whose direction is `d` plans nothing on a side `d` does not write.
+fn check_mode_respected(d: Direction, a: &Actions) -> Result<(), String> {
+    let windows = a.displace_windows.is_empty()
+        && a.move_windows.is_empty()
+        && a.rmdir_windows.is_empty()
+        && a.mkdir_windows.is_empty()
+        && a.pull.is_empty();
+    let wsl = a.displace_wsl.is_empty()
+        && a.move_wsl.is_empty()
+        && a.rmdir_wsl.is_empty()
+        && a.mkdir_wsl.is_empty()
+        && a.push.is_empty();
+    if (!d.allows(Side::Windows) && !windows) || (!d.allows(Side::Wsl) && !wsl) {
+        return Err(format!(
+            "mode {d:?}: a round writes a side it may not: {a:?}"
+        ));
+    }
+    if a.queued.iter().any(|(side, _)| d.allows(*side)) {
+        return Err(format!(
+            "mode {d:?}: queued for a side it writes: {:?}",
+            a.queued
+        ));
+    }
+    Ok(())
+}
+
+/// Runs a round in direction `d` and checks it respects `d`.
+fn mode_round(
+    world: &mut World,
+    rng: &mut Rng,
+    d: Direction,
+    round: Round,
+) -> Result<Actions, String> {
+    let round = Round {
+        direction: d,
+        ..round
+    };
+    let actions = world.round(rng, round)?;
+    count(&MODE_STATS.rounds, 1);
+    count(&MODE_STATS.queued_paths, actions.queued.len());
+    check_mode_respected(d, &actions)?;
+    Ok(actions)
+}
+
+/// From a converged copy of `world`: changes that the restricted direction `d` does not
+/// apply stay queued (neither applied nor reverted) through rounds in `d`, crashes
+/// included, and two-way rounds then mirror them.
+fn check_queue(world: &World, rng: &mut Rng, d: Direction) -> Result<(), String> {
+    let mut q = world.clone();
+    q.log.push(format!("-- queue check in {d:?}"));
+    let ctx = |q: &World, e: String| format!("{e}\n{}", q.log.join("\n"));
+    for _ in 0..2 {
+        q.round(rng, Round::clean(false)).map_err(|e| ctx(&q, e))?;
+    }
+    let third = q.round(rng, Round::clean(false)).map_err(|e| ctx(&q, e))?;
+    if !q.excluded(&third).is_empty() || !q.agreed_matches_trees() || !q.open.is_empty() {
+        return Ok(());
+    }
+    // The side whose changes `d` keeps queued (paused: either).
+    let windows = match d {
+        Direction::ToWindows => true,
+        Direction::ToWsl => false,
+        _ => rng.chance(50),
+    };
+    for _ in 0..1 + rng.below(4) {
+        q.outside(rng, windows);
+    }
+    let before = (
+        q.w.files.clone(),
+        q.w.dirs.clone(),
+        q.l.files.clone(),
+        q.l.dirs.clone(),
+    );
+    let protection = Rc::clone(&q.protection);
+    let source = |q: &World| {
+        let m = if windows { &q.w } else { &q.l };
+        let files: BTreeMap<String, u32> = (m.files.iter())
+            .filter(|(p, _)| !protection.covers(p))
+            .map(|(p, v)| (p.clone(), *v))
+            .collect();
+        (files, m.dirs.clone())
+    };
+    let changed = source(&q);
+    for _ in 0..1 + rng.below(3) {
+        let round = Round {
+            crash: rng.chance(25),
+            scoped: rng.chance(50),
+            ..Round::clean(false)
+        };
+        let a = mode_round(&mut q, rng, d, round).map_err(|e| ctx(&q, e))?;
+        if d == Direction::Neither {
+            let now = (
+                q.w.files.clone(),
+                q.w.dirs.clone(),
+                q.l.files.clone(),
+                q.l.dirs.clone(),
+            );
+            if now != before {
+                return Err(ctx(&q, "paused: a round changed a tree".into()));
+            }
+        } else if source(&q) != changed {
+            return Err(ctx(
+                &q,
+                format!("mode {d:?}: queued changes were reverted ({a:?})"),
+            ));
+        }
+    }
+    count(&MODE_STATS.queue_checks, 1);
+    // The mode now allows them: two-way rounds converge (I2).
+    q.log.push("-- switch to two-way".into());
+    q.round(rng, Round::clean(true)).map_err(|e| ctx(&q, e))?;
+    let second = q.round(rng, Round::clean(true)).map_err(|e| ctx(&q, e))?;
+    q.equal_except(&q.excluded(&second))
+        .map_err(|e| ctx(&q, format!("queued changes not mirrored: {e}")))
+}
+
+fn run_mode_seed(seed: u64, steps: usize) -> Result<(), String> {
+    let mut rng = Rng::new(seed);
+    let mut world = World::new(&mut rng);
+    let fail = |world: &World, e: String| format!("{e}\n{}", world.log.join("\n"));
+    let mut mode = MODES[rng.below(4)];
+    // A full round is due after a switch to a mode that applies more.
+    let mut widened = false;
+    world.log.push(format!("-- mode {mode:?}"));
+    for _ in 0..steps {
+        if rng.chance(70) {
+            for _ in 0..rng.below(4) {
+                let windows = rng.chance(50);
+                world.outside(&mut rng, windows);
+            }
+        }
+        if rng.chance(15) {
+            let next = MODES[rng.below(4)];
+            widened |= !next.within(mode);
+            world.log.push(format!("-- mode {mode:?} -> {next:?}"));
+            count(&MODE_STATS.switches, 1);
+            mode = next;
+        }
+        // The engine runs the full round a wider mode asks for before any trigger.
+        let (direction, full) = match rng.below(10) {
+            _ if widened => (mode, true),
+            0 => (mode, true),             // flush
+            1 => (Direction::Both, true),  // checkpoint
+            2 => (Direction::ToWsl, true), // pull-now
+            _ => (mode, false),
+        };
+        if full && !widened {
+            count(&MODE_STATS.triggers, 1);
+        }
+        widened = false;
+        let round = Round {
+            allow: rng.chance(20),
+            crash: rng.chance(10),
+            concurrent: rng.chance(10),
+            scoped: !full && rng.chance(40) && !world.force_full,
+            ..Round::clean(false)
+        };
+        // A crashed round is recovered by the next full one (`force_full`).
+        mode_round(&mut world, &mut rng, direction, round).map_err(|e| fail(&world, e))?;
+        check_quiescent(&world, &mut rng)?;
+        if rng.chance(30) {
+            let restricted = MODES[1 + rng.below(3)];
+            check_queue(&world, &mut rng, restricted)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    let failure = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|k| {
+                let seeds = seeds.clone();
+                scope.spawn(move || {
+                    seeds
+                        .filter(|seed| seed % threads == k)
+                        .find_map(|seed| run_mode_seed(seed, steps).err().map(|e| (seed, e)))
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .filter_map(|w| w.join().unwrap())
+            .min_by_key(|(seed, _)| *seed)
+    });
+    if let Some((seed, e)) = failure {
+        panic!("mode simulation failed, JUMELLE_MODES_SEED={seed}\n{e}");
+    }
+    let s = &MODE_STATS;
+    let n = |c: &AtomicUsize| c.load(Relaxed);
+    eprintln!(
+        "mode sim: {} rounds in a mode ({} total with the convergence checks), {} mode \
+         switches, {} triggers, {} queue checks, {} paths queued",
+        n(&s.rounds),
+        n(&STATS.rounds),
+        n(&s.switches),
+        n(&s.triggers),
+        n(&s.queue_checks),
+        n(&s.queued_paths),
+    );
+}
+
+#[test]
+fn reconcile_sim_modes_fixed_seeds() {
+    match std::env::var("JUMELLE_MODES_SEED") {
+        Ok(seed) => {
+            let seed: u64 = seed.parse().unwrap();
+            run_mode_seeds(seed..seed + 1, 40)
+        }
+        Err(_) => run_mode_seeds(0..300, 40),
+    }
+}
+
+#[test]
+#[ignore = "long run; set JUMELLE_MODES_SEEDS"]
+fn reconcile_sim_modes_long() {
+    let n: u64 = std::env::var("JUMELLE_MODES_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5_000);
+    let steps: usize = std::env::var("JUMELLE_MODES_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    run_mode_seeds(2_000_000..2_000_000 + n, steps);
+}

@@ -9,4 +9,5 @@
 {"schema":1,"time":"2026-12-18T09:30:08.250Z","pid":4242,"seq":9,"event":"cycle-end","cycle":1,"outcome":"ok","state":"conflict","duration_ms":812,"cause":"startup","targeted":false,"lot":18,"changes":{"copied_to_windows":3,"copied_to_wsl":0,"bytes_to_windows":900,"bytes_to_wsl":0,"deleted_windows":0,"deleted_wsl":0,"moved_windows":0,"moved_wsl":0,"resolved":1},"conflicts":1,"blocked":1513}
 {"schema":1,"time":"2026-12-18T09:30:09.250Z","pid":4242,"seq":10,"event":"peer-lost","kind":"UnexpectedEof","message":"the WSL side closed the connection"}
 {"schema":1,"time":"2026-12-18T09:30:10.250Z","pid":4242,"seq":11,"event":"error","kind":"InvalidData","message":"WSL folder: tree identity does not match"}
-{"schema":1,"time":"2026-12-18T09:30:11.250Z","pid":4242,"seq":12,"event":"session-stop","state":"offline"}
+{"schema":1,"time":"2026-12-18T09:30:11.250Z","pid":4242,"seq":12,"event":"mode-changed","mode":"push-only"}
+{"schema":1,"time":"2026-12-18T09:30:12.250Z","pid":4242,"seq":13,"event":"session-stop","state":"offline"}
