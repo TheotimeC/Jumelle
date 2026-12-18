@@ -8,7 +8,7 @@ description = "Experiment: sparse-file transfer between NTFS and ext4 over stdio
 
 [dependencies]
 jumelle-path = { path = "../jumelle-path" }
-cap-std = "3"
+cap-std = "4"
 blake3 = { version = "1", features = ["pure"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -16,7 +16,7 @@ fuzzing = []
 
 [dependencies]
 jumelle-path = { version = "0.3.0", path = "../jumelle-path" }
-cap-std = "3"
+cap-std = "4"
 cap-fs-ext = "3"
 # `pure` keeps SIMD (SSE4.1/AVX2 through Rust intrinsics) but needs no C compiler, so the
 # Linux peer cross-compiles from Windows with rust-lld alone.
