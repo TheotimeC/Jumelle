@@ -285,7 +285,18 @@ fn stop(args: &DaemonArgs) -> io::Result<u8> {
             }
         }
     }
-    Ok(reply.exit.code())
+    Ok(stop_exit(&reply))
+}
+
+/// The exit code of a reply that stopped sessions: the worst of their final flushes (0
+/// converged, 1 paths may remain unpublished, 2 a flush failed), or the reply's own.
+pub fn stop_exit(reply: &Reply) -> u8 {
+    let own = reply.exit.code();
+    reply
+        .body_as::<StopBody>()
+        .ok()
+        .and_then(|b| b.sessions.iter().map(|s| s.exit.min(2)).max())
+        .map_or(own, |worst| worst.max(own))
 }
 
 fn status(args: &DaemonArgs) -> io::Result<u8> {
@@ -879,18 +890,19 @@ fn describe_final(result: &io::Result<Option<SyncReport>>) -> String {
     match result {
         Ok(Some(r)) if r.is_converged() => format!("stopped after a final flush: {r}"),
         Ok(Some(r)) => format!("stopped; paths remain unpublished: {r}"),
-        Ok(None) => "stopped".into(),
+        Ok(None) => "stopped; no final flush ran (paths may remain unpublished)".into(),
         Err(e) => format!("stopped without a final flush: {e}"),
     }
 }
 
 /// The exit code of a final flush: 0 converged, 1 paths may remain unpublished (not
-/// converged, or no connection to flush over), 2 a failed flush.
+/// converged, no connection to flush over, or no flush ran: the session was waiting or
+/// restarting), 2 a failed flush.
 pub fn final_exit(result: &io::Result<Option<SyncReport>>) -> u8 {
     match result {
         Ok(Some(r)) if r.is_converged() => 0,
         Ok(Some(_)) => 1,
-        Ok(None) => 0,
+        Ok(None) => 1,
         Err(e) if e.kind() == io::ErrorKind::NotConnected || is_lost_connection(e) => 1,
         Err(_) => 2,
     }
@@ -1266,7 +1278,9 @@ impl Daemon {
                 .map(|s| format!(": {}", s.message))
                 .unwrap_or_default()
         );
-        Reply::new(exit_class(exit.min(1)), kind_of(exit), message).with_body(&StopBody {
+        // The removal succeeded: the reply is at worst pending; the flush's own code (2 a
+        // failed flush) is in the body, and `jumelle session remove` exits with it.
+        Reply::new(exit_class(exit.min(1)), kind_of(exit.min(1)), message).with_body(&StopBody {
             sessions: stopped.into_iter().collect(),
         })
     }
@@ -1299,7 +1313,7 @@ impl Daemon {
         }
         let s = stopped(&hosted.name, &result);
         let message = format!("session {} released: {}", hosted.name, s.message);
-        Reply::new(exit_class(s.exit.min(1)), kind_of(s.exit), message)
+        Reply::new(exit_class(s.exit.min(1)), kind_of(s.exit.min(1)), message)
             .with_body(&StopBody { sessions: vec![s] })
     }
 
@@ -1308,10 +1322,12 @@ impl Daemon {
         let worst = body.sessions.iter().map(|s| s.exit).max().unwrap_or(0);
         let message = match worst {
             0 => "the daemon stopped; every session converged".to_owned(),
-            _ => "the daemon stopped; paths may remain unpublished".to_owned(),
+            1 => "the daemon stopped; paths may remain unpublished".to_owned(),
+            _ => "the daemon stopped; a final flush failed".to_owned(),
         };
         self.host.log.line("daemon", &message);
-        // Never a failure reply: the server only stops after a successful `stop`.
+        // Never a failure reply: the server only stops after a successful `stop`. Each
+        // session's code is in the body; `jumelle daemon stop` exits with the worst.
         Reply::new(exit_class(worst.min(1)), kind_of(worst.min(1)), message).with_body(&body)
     }
 }

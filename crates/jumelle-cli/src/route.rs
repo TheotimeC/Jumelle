@@ -476,8 +476,18 @@ pub fn resolve_via_daemon(
             keep,
         },
     )?;
-    // As here: 0 once resolved, whatever else the round left.
-    report_reply(&reply, out).map(|_| Some(0))
+    // As here: 0 once resolved, whatever else the round left; 1 no answer in time.
+    let code = report_reply(&reply, out)?;
+    Ok(Some(resolve_exit(&reply, code)))
+}
+
+/// The exit code of `jumelle resolve` through the daemon.
+fn resolve_exit(reply: &Reply, code: u8) -> u8 {
+    if reply.kind == ReplyKind::Timeout {
+        code.max(1)
+    } else {
+        0
+    }
 }
 
 /// `jumelle approve` through the daemon; `None`: run it here.
@@ -629,7 +639,7 @@ fn session_remove(name: &str, json: bool) -> io::Result<u8> {
             &serde_json::json!({"name": removed, "removed": true, "final_flush": stopped}),
             &reply.to_string(),
         );
-        return Ok(reply.exit.code());
+        return Ok(daemon::stop_exit(&reply));
     }
     let mut registry = Registry::load_default()?;
     let entry = registry.remove(name)?;
@@ -765,4 +775,18 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
         );
     }
     Ok(if report.is_converged() { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resolve_without_an_answer_in_time_is_not_a_success() {
+        let timeout = Reply::new(ExitClass::Pending, ReplyKind::Timeout, "no answer in time");
+        assert_eq!(resolve_exit(&timeout, timeout.exit.code()), 1);
+        // Resolved: 0, whatever else the round left.
+        let pending = Reply::new(ExitClass::Pending, ReplyKind::Pending, "a: 1 conflict");
+        assert_eq!(resolve_exit(&pending, 1), 0);
+    }
 }

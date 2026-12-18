@@ -48,7 +48,8 @@ daemon, a round that outlives the wait still runs; here it is abandoned and the 
 round recovers it (I8).
 
 `jumelle resolve` and `jumelle approve` work in the session's mode; `approve` is refused
-while it is `paused`.
+while it is `paused`. Exit code of `resolve`: 0 once the conflict is resolved (whatever
+else the round left), 1 no answer in time, 2 refused or failed.
 
 Reference turn-based integration: run `push-only` while an agent works in WSL; call
 `jumelle pull-now` before each turn; `jumelle flush` after it.
@@ -66,11 +67,13 @@ first word that names no registered session is the Windows folder.
   With `--stop-on-eof` the end of standard input stops it the same way: a launcher that
   starts `jumelle run` with a pipe as its input stops it by exiting.
 - Exit code: 0 the final flush converged, 1 paths remain unpublished (or the peer was not
-  reachable for the flush), 2 error (the pair is owned by another process, bad
-  configuration).
+  reachable for the flush: never connected, or the connection was lost), 2 error (the
+  final round failed, the pair is owned by another process, bad configuration).
 - If the daemon runs this pair, `run` refuses with a message naming the session;
   `--take-over` asks the daemon to release it (after its own final flush) and runs it
-  here. The daemon tries again 10 s later and takes the pair back once this run ends.
+  here. The daemon waits until this run owns the pair (its `status.json` names a live
+  process) and then until it ends, and takes the pair back; a run that does not own the
+  pair within 2 minutes (it failed to start, or keeps no status) gives it back sooner.
 - The peer (`wsl.exe`) runs in a hidden console of its own, so Ctrl+C reaches only
   Jumelle, which still has a peer for its final flush.
 
@@ -79,8 +82,14 @@ first word that names no registered session is the Windows folder.
 `jumelle session add NAME [--config FILE]` registers a `jumelle.toml` (default
 `./jumelle.toml`) under a name: letters, digits, `.`, `_`, `-`, at most 64, not starting
 with `-` or `.`, unique ignoring case. The file must name both folders (the daemon has no
-flags and no current folder). `session remove NAME` unregisters it (a running daemon
-stops it first, with a final flush: exit code 1 if paths remain unpublished). `session
+flags and no current folder). Since that file chooses the folders and the program started
+in WSL, it must be somewhere the WSL side cannot change: a config on a share (`\\wsl$`,
+`\\wsl.localhost`, any UNC path) or inside another registered pair's Windows folder
+(unless it is named `jumelle.toml`, which every pair protects) is refused when added and
+before each start (exit code 2, the daemon log); so is a pair whose Windows folder would
+hold another session's config. `session remove NAME` unregisters it (a running daemon
+stops it first, with a final flush: exit code 1 if paths may remain unpublished, 2 if the
+flush failed; the session is removed either way). `session
 list` shows each with its mode, state and what the host does with it.
 
 The registry is `%LOCALAPPDATA%\jumelle\sessions.json`, written atomically:
@@ -114,7 +123,9 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
   reported (`state: error`, the log). A pair another process owns is left alone and tried
   again later (`host: "waiting ..."`).
 - `jumelle daemon stop` stops every session with a final flush in parallel, then the
-  daemon. Exit code 0 all converged, 1 paths may remain unpublished in at least one.
+  daemon. Exit code: the worst session's, 0 all converged, 1 paths may remain unpublished
+  in at least one (not converged, peer not reachable, or no flush ran because the session
+  was waiting or restarting), 2 a final flush failed. The daemon stops in every case.
 - `jumelle daemon status`: exit 0 running, 1 none, 2 a daemon of another version (stop and
   start it again).
 - Log: `%LOCALAPPDATA%\jumelle\daemon\daemon.log`, rotated at 1 MiB, 3 old files kept.
@@ -145,7 +156,7 @@ request:
 | `set-mode` | `{"session", "mode", "previous"}` |
 | `session-list` | `{"sessions": [{"name", "config", "mode", "status_file", "state", "host"}]}`: `state` as in `status.json` (or `null`), `host` one of `starting`, `connecting`, `running`, `reconnecting: ...`, `waiting ...`, `restarting: ...`, `error: ...`, `stopped`. |
 | `session-add` | `{"session": {"name", "config"}}` |
-| `session-remove`, `take-over`, `stop` | `{"sessions": [{"name", "exit", "message", "report"}]}`: each final flush, `exit` 0 converged, 1 paths may remain unpublished, 2 the flush failed; `report` as above or `null`. |
+| `session-remove`, `take-over`, `stop` | `{"sessions": [{"name", "exit", "message", "report"}]}`: each final flush, `exit` 0 converged, 1 paths may remain unpublished (or no flush ran), 2 the flush failed; `report` as above or `null`. The reply's own `exit` is at most 1: the removal, release or stop itself succeeded. |
 
 A request with no `session` names the only session; with several, it is refused
 (`invalid-request`). An unknown name is `unknown-session`.

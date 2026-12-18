@@ -295,3 +295,28 @@ fn a_command_whose_caller_gave_up_is_not_run() {
     let flush = e.request(Command::Flush);
     assert_eq!(flush.to_wsl, 1);
 }
+
+#[test]
+fn a_final_flush_that_failed_is_not_reported_as_a_lost_peer() {
+    for kind in [
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::NotConnected,
+    ] {
+        let e = not_flushed(&io::Error::new(kind, "x"), true);
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{kind:?}");
+    }
+    // A peer that never started (not jumelle-peer, no distribution): not reachable.
+    let e = not_flushed(&io::Error::new(io::ErrorKind::InvalidData, "bytes"), false);
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+    for kind in [
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Other,
+    ] {
+        let e = not_flushed(&io::Error::new(kind, "the round failed"), true);
+        assert_eq!(e.kind(), kind);
+        assert!(e.to_string().contains("the round failed"), "{e}");
+    }
+}

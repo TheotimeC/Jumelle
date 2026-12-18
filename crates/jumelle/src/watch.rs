@@ -549,18 +549,25 @@ pub fn run(
     follow(connect, options, &control.stop, on_event)
 }
 
+/// The error of a final flush that did not complete: `NotConnected` when the peer was not
+/// reachable (never connected, or the connection was lost: paths may remain unpublished,
+/// exit code 1); otherwise, from a session that was running (`established`), the error's
+/// own kind (a failed round: exit code 2).
+fn not_flushed(e: &io::Error, established: bool) -> io::Error {
+    let kind = if established && !crate::status::is_lost_connection(e) {
+        e.kind()
+    } else {
+        io::ErrorKind::NotConnected
+    };
+    io::Error::new(kind, format!("the final flush could not run: {e}"))
+}
+
 fn follow(
     mut connect: impl FnMut() -> io::Result<Session>,
     options: &WatchOptions,
     stop: &StopToken,
     mut on_event: impl FnMut(WatchEvent<'_>),
 ) -> io::Result<Option<SyncReport>> {
-    let not_flushed = |e: &io::Error| {
-        io::Error::new(
-            io::ErrorKind::NotConnected,
-            format!("the final flush could not run: {e}"),
-        )
-    };
     let base = options.poll_interval.max(Duration::from_millis(100));
     let mut backoff = base;
     let mut standing = Standing::default();
@@ -582,7 +589,7 @@ fn follow(
         };
         if stop.is_stopped() {
             return if stop.flush_on_stop() {
-                Err(not_flushed(&error))
+                Err(not_flushed(&error, established))
             } else {
                 Ok(None)
             };
@@ -599,7 +606,7 @@ fn follow(
     }
     if stop.flush_on_stop() {
         let e = io::Error::new(io::ErrorKind::NotConnected, "not connected to the peer");
-        return Err(not_flushed(&e));
+        return Err(not_flushed(&e, false));
     }
     Ok(None)
 }

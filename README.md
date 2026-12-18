@@ -451,7 +451,7 @@ cd C:\work\app; jumelle session add app       # a name for .\jumelle.toml (both 
 jumelle daemon start                            # detached; log in %LOCALAPPDATA%\jumelle\daemon
 jumelle daemon status                           # sessions, their mode and state
 jumelle flush app                               # commands go through the daemon when it runs
-jumelle daemon stop                             # final flush of each session; exit 1 if paths stay unpublished
+jumelle daemon stop                             # final flush of each session; exit 1 if paths stay unpublished, 2 if a flush failed
 ```
 
 - One daemon per Windows user, no admin. It talks to the CLI over a named pipe only your

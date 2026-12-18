@@ -799,3 +799,35 @@ fn a_stale_status_does_not_name_an_owner() {
     };
     assert_eq!(live_owner(&mine, later(1000), Some(true)), None);
 }
+
+#[test]
+fn exit_codes_of_final_flushes_follow_the_documentation() {
+    let failed = || {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the round failed",
+        ))
+    };
+    let unreachable = || Err(io::Error::new(io::ErrorKind::NotConnected, "no peer"));
+    assert_eq!(final_exit(&failed()), 2);
+    assert_eq!(final_exit(&unreachable()), 1);
+    // No flush ran (waiting, restarting): nothing says the pair is in sync.
+    assert_eq!(final_exit(&Ok(None)), 1);
+    assert!(describe_final(&Ok(None)).contains("no final flush"));
+
+    // The reply that stopped them is never a failure; the command exits with the worst.
+    let body = StopBody {
+        sessions: vec![stopped("a", &Ok(None)), stopped("b", &failed())],
+    };
+    let reply = Reply::new(ExitClass::Pending, ReplyKind::Pending, "stopped").with_body(&body);
+    assert!(reply.is_success());
+    assert_eq!(stop_exit(&reply), 2);
+    let body = StopBody {
+        sessions: vec![stopped("a", &unreachable())],
+    };
+    let reply = Reply::new(ExitClass::Pending, ReplyKind::Pending, "stopped").with_body(&body);
+    assert_eq!(stop_exit(&reply), 1);
+    let none = Reply::new(ExitClass::Converged, ReplyKind::Ok, "stopped")
+        .with_body(&StopBody { sessions: vec![] });
+    assert_eq!(stop_exit(&none), 0);
+}
