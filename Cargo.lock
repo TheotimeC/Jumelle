@@ -475,7 +475,7 @@ dependencies = [
  "rustix",
  "serde",
  "tempfile",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -485,7 +485,7 @@ dependencies = [
  "blake3",
  "jumelle",
  "serde_json",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -538,7 +538,7 @@ dependencies = [
  "jumelle-path",
  "rustix",
  "tempfile",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
