@@ -390,7 +390,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let temp = temp_file(path);
     let written = (|| {
         let mut file = File::create(&temp)?;
         file.write_all(bytes)?;
@@ -402,6 +402,15 @@ fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&temp);
     }
     written.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// The temporary file [`replace_file`] writes before renaming it over `path`: the full
+/// name plus `.tmp-<pid>`, so the snapshot (`<key>.state`) and the decisions file
+/// (`<key>.decisions`) of a pair never share one.
+fn temp_file(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".tmp-{}", std::process::id()));
+    PathBuf::from(name)
 }
 
 /// Reads the decisions file of a pair. A missing or damaged file reads as nothing
@@ -992,6 +1001,17 @@ mod tests {
 
     fn file_store(path: &Path) -> io::Result<(StateStore<FileDisk>, Loaded)> {
         StateStore::open(FileDisk::new(path))
+    }
+
+    #[test]
+    fn the_snapshot_and_the_decisions_file_have_their_own_temporary_files() {
+        let state = state_file(Path::new("dir"), b"pair");
+        let decisions = decisions_file(&state);
+        let (a, b) = (temp_file(&state), temp_file(&decisions));
+        assert_ne!(a, b);
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name(&a).starts_with(&name(&state)), "{a:?}");
+        assert!(name(&b).starts_with(&name(&decisions)), "{b:?}");
     }
 
     #[test]

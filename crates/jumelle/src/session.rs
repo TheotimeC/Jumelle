@@ -26,10 +26,7 @@ use crate::{
         Done, View, check_identity, hold_unreadable, peer_displaced, peer_failures, peer_moved,
         planned, settle,
     },
-    state::{
-        FileDisk, PROGRESS_BATCH, Saved, StateStore, TreeId, lock_file, pair_key, read_decisions,
-        state_file,
-    },
+    state::{FileDisk, PROGRESS_BATCH, Saved, StateStore, TreeId, lock_file, pair_key, state_file},
     store::{
         self, Bin, META_DIR, Meta, RestoreError, Restored, list_kept, restore_kept, utc_stamp,
     },
@@ -1763,8 +1760,12 @@ pub(crate) fn saved_decisions(
         return Ok(PendingDecisions::default());
     };
     let (_, key) = folder_key(local_root, pair)?;
-    let mut disk = FileDisk::new(&state_file(dir, &key));
-    Ok(PendingDecisions::from(&read_decisions(&mut disk)?))
+    // What a session opening the pair would load: without a usable agreed state (a
+    // damaged snapshot, an interrupted `--reset-state`), nothing held or frozen applies.
+    // Reading only: opening the store and loading the decisions write nothing.
+    let (mut store, loaded) = StateStore::open(FileDisk::new(&state_file(dir, &key)))?;
+    let (decisions, _) = store.load_decisions(loaded.saved.is_some())?;
+    Ok(PendingDecisions::from(&decisions))
 }
 
 /// The cache file of the Windows folder `root` inside `dir`: named after a hash of the
@@ -1917,6 +1918,48 @@ mod tests {
                 Err(e)
             }
         }
+    }
+
+    #[test]
+    fn listed_decisions_follow_what_a_session_would_load() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (windows, wsl) = (tmp.path().join("w"), tmp.path().join("l"));
+        fs::create_dir(&windows)?;
+        fs::create_dir(&wsl)?;
+        let state = tmp.path().join("state");
+        let options = SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .conflicts(ConflictPolicy::Freeze);
+        fs::write(windows.join("clash"), b"agreed")?;
+        let (mut s, peer) = connect_with(&windows, &wsl, options.clone())?;
+        s.sync()?;
+        fs::write(windows.join("clash"), b"windows edit")?;
+        fs::write(wsl.join("clash"), b"wsl edit")?;
+        assert_eq!(s.sync()?.conflicts, ["clash"]);
+        drop(s);
+        peer.join().unwrap()?;
+        let listed = || saved_decisions(&windows, None, &options);
+        assert_eq!(listed()?.frozen.len(), 1);
+        // The snapshot is damaged: a session would start with no agreed state, where
+        // nothing frozen applies. The listing says the same, and writes nothing.
+        let file = |ext: &str| -> io::Result<PathBuf> {
+            for entry in fs::read_dir(&state)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == ext) {
+                    return Ok(path);
+                }
+            }
+            Err(io::Error::other(format!("no .{ext} file")))
+        };
+        let decisions = fs::read(file("decisions")?)?;
+        fs::write(file("state")?, b"not a snapshot")?;
+        let after = listed()?;
+        assert!(
+            after.frozen.is_empty() && after.held.is_empty(),
+            "{after:?}"
+        );
+        assert_eq!(fs::read(file("decisions")?)?, decisions, "nothing written");
+        Ok(())
     }
 
     #[test]
