@@ -185,6 +185,16 @@ impl Trigger {
         }
     }
 
+    /// The direction of the round a trigger runs here, without a daemon (SPEC §5): `flush`
+    /// in the pair's mode, `checkpoint` both ways, `pull-now` Windows to WSL only.
+    fn local_direction(self, mode: Mode) -> Direction {
+        match self {
+            Trigger::Flush => mode.direction(),
+            Trigger::Checkpoint => Direction::Both,
+            Trigger::PullNow => Direction::ToWsl,
+        }
+    }
+
     fn timeout(self, given: Option<Duration>) -> Duration {
         given
             .unwrap_or(match self {
@@ -225,11 +235,7 @@ pub fn trigger(which: Trigger, args: &TriggerArgs) -> io::Result<u8> {
             report_reply(&reply, out)
         }
         Route::Local(r) => {
-            let direction = match which {
-                Trigger::Flush => r.mode.direction(),
-                Trigger::Checkpoint => Direction::Both,
-                Trigger::PullNow => Direction::ToWsl,
-            };
+            let direction = which.local_direction(r.mode);
             local_round(*r, which.name(), direction, timeout, out)
         }
     }
@@ -250,7 +256,7 @@ fn local_round(
     out: Output,
 ) -> io::Result<u8> {
     let result = bounded(CONNECT_WAIT, timeout, move |connected| {
-        one_round(&r, command, direction, out, connected)
+        one_round(&r, command, direction, out, connected, &engine::wsl)
     });
     match result {
         Bounded::Done(result) => {
@@ -319,6 +325,7 @@ fn one_round(
     direction: Direction,
     out: Output,
     connected: &dyn Fn(),
+    open: engine::Connect<'_>,
 ) -> io::Result<SyncReport> {
     let reporter = engine::reporter(r, command);
     if let Some(reporter) = &reporter {
@@ -330,7 +337,7 @@ fn one_round(
         r,
         engine::options(&options, Some(&show), reporter.as_ref()),
         reporter.as_ref(),
-        &engine::wsl,
+        open,
     )?;
     connected();
     let result = session.sync();
@@ -831,6 +838,11 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
             ),
         ));
     }
+    repair_here(r, &engine::wsl)
+}
+
+/// The round of `jumelle repair`, on the pair opened by `open`.
+pub(crate) fn repair_here(r: Resolved, open: engine::Connect<'_>) -> io::Result<u8> {
     // In the pair's mode, like any round: a one-way mode repairs that way and queues the
     // rest; paused applies nothing, so there is nothing to repair.
     let direction = r.mode.direction();
@@ -856,7 +868,7 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
         .rehash(true)
         .hold_for_approval(true)
         .allow_mass_delete(false);
-    let report = one_round(&r, "repair", direction, out, &|| {})?;
+    let report = one_round(&r, "repair", direction, out, &|| {}, open)?;
     crate::print_report(&report, out);
     if let (Some(lot), false) = (report.held_lot, out.json) {
         println!(
@@ -913,6 +925,27 @@ mod tests {
         // Other errors are left alone.
         let other = busy_here("flush", io::Error::other("peer gone"));
         assert_eq!(other.to_string(), "peer gone");
+    }
+
+    #[test]
+    fn local_triggers_run_in_their_own_direction() {
+        for mode in Mode::ALL {
+            assert_eq!(
+                Trigger::Flush.local_direction(mode),
+                mode.direction(),
+                "{mode}"
+            );
+            assert_eq!(
+                Trigger::Checkpoint.local_direction(mode),
+                Direction::Both,
+                "{mode}"
+            );
+            assert_eq!(
+                Trigger::PullNow.local_direction(mode),
+                Direction::ToWsl,
+                "{mode}"
+            );
+        }
     }
 
     #[test]

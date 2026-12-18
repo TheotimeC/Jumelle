@@ -528,6 +528,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repair_writes_only_the_sides_the_pair_mode_allows() {
+        let p = Pair::new();
+        p.write(Side::Windows, "agreed", "base");
+        p.sync();
+        // New on each side since the last round.
+        p.write(Side::Windows, "from-windows", "w");
+        p.write(Side::Wsl, "from-wsl", "l");
+        let mut r = resolved(&p);
+        r.json = true;
+        // Push-only writes Windows only: the Windows file stays queued, WSL's arrives.
+        r.mode = jumelle::Mode::PushOnly;
+        let open = open(&p);
+        crate::route::repair_here(r, &open).unwrap();
+        assert_eq!(
+            p.read(Side::Wsl, "from-windows"),
+            None,
+            "WSL is not written"
+        );
+        assert_eq!(p.read(Side::Windows, "from-wsl").as_deref(), Some("l"));
+        // Pull-only, the other way round.
+        p.write(Side::Wsl, "from-wsl-2", "l2");
+        let mut r = resolved(&p);
+        r.json = true;
+        r.mode = jumelle::Mode::PullOnly;
+        crate::route::repair_here(r, &open).unwrap();
+        assert_eq!(
+            p.read(Side::Windows, "from-wsl-2"),
+            None,
+            "Windows is not written"
+        );
+        assert_eq!(p.read(Side::Wsl, "from-windows").as_deref(), Some("w"));
+    }
+
     fn status(p: &Pair) -> jumelle::status::Status {
         let dir = p.tmp.path().join("state");
         let file = fs::read_dir(&dir)
