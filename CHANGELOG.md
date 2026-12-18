@@ -5,6 +5,33 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ## [Unreleased]
 
+### Added
+
+- Per-path conflict rules (ADR 0017): `conflicts` in `jumelle.toml` can be a table with a
+  `default` policy and ordered `rules = [{ pattern, policy }]` (gitignore patterns, first
+  match wins). `conflicts = "..."` keeps working; `--conflicts` replaces the default only.
+- `jumelle conflicts [--json]`: lists conflicts frozen by their policy (id, both sizes and
+  hashes, the deciding rule) and deletions held by the mass-deletion guard (lot id,
+  side, count), from the saved state, without WSL; exit code 1 if a conflict is frozen.
+- `jumelle resolve <path> --keep alpha|beta`: resolves a frozen conflict in a round
+  limited to that file; the other version goes to `.jumelle/conflicts/` first. Refused
+  (exit code 2) if either side changed the file since it was reported.
+- `jumelle approve <lot-id>`: applies the deletions the mass-deletion guard held, only
+  where both sides still hold what they held; an id that is not the waiting lot is
+  refused (exit code 2). Held deletions now say which lot to approve, and the report's
+  JSON has `held_lot`.
+- New files in the state folder: `<pair>.decisions` (held lot and frozen conflicts) and
+  `<pair>.conflicts.jsonl` (one line per conflict decided by a policy, with the rule).
+- Fuzz target `decisions_decode`.
+
+### Fixed
+
+- Lot ids (journal sequence numbers) are never reused, even after a damaged journal record,
+  a gap or an interrupted first sync; numbers above 2^62 read as damage instead of
+  risking an overflow.
+- The intent records `mass_approved` only when deletions past the threshold were applied
+  because of an approval, not whenever `--allow-mass-delete` was given.
+
 ### Security
 
 - Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec

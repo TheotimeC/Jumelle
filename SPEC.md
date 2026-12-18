@@ -6,13 +6,15 @@
 
 Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
 detection of ADR 0012 and the `restore` command of ADR 0013; unreleased: the journal and
-intent log of ADR 0016).
+intent log of ADR 0016, per-path conflict rules and the `conflicts`, `resolve` and
+`approve` commands of ADR 0017).
 Implemented: the `jumelle` CLI and the library; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
-ways, a rename or move on one side being a rename on the other (§8.4 step 4); conflict policies `alpha-wins` (default), `beta-wins` and `freeze` (§4.3, global
-only); the trash and conflicts stores with trash pruning (§8.5); tree identity (I7); the
-mass-deletion guard (§8.6, approval by re-running with `--allow-mass-delete`); atomic
+ways, a rename or move on one side being a rename on the other (§8.4 step 4); conflict policies `alpha-wins` (default), `beta-wins` and `freeze` (§4.3), with
+per-path rules and `jumelle resolve` for frozen paths (ADR 0017); the trash and conflicts
+stores with trash pruning (§8.5); tree identity (I7); the mass-deletion guard (§8.6,
+approval of the held lot with `jumelle approve <lot-id>`, or `--allow-mass-delete`); atomic
 create-if-absent publication with optional durability (ADR 0005); skip-and-continue for
 hostile or unreadable entries (ADR 0004); gitignore exclusions; a persistent Windows hash
 cache (ADR 0009); one owner per pair through a lock file (§5); `jumelle restore` to list
@@ -21,8 +23,8 @@ watchers and targeted rounds that propagate edits and deletions too. The state s
 §11 (ADR 0016): a snapshot plus an append-only journal, an intent flushed before any
 round changes a side, entries recorded as the Windows side's actions land, recovery of an
 interrupted round by re-checking both sides, compaction, versioned formats with the 0.3
-snapshot migrated. Not yet implemented: per-path conflict rules, the `resolve` and
-`approve` commands, and the daemon. The remaining guarantees and milestones below are design targets. This
+snapshot migrated. `jumelle conflicts` lists what waits for a decision (ADR 0017). Not yet
+implemented: the daemon. The remaining guarantees and milestones below are design targets. This
 document is the source of truth for scope, guarantees and architecture. When code and
 spec disagree, fix one of them in the same change and say which in the commit message.
 
@@ -175,6 +177,20 @@ sides, which the design forbids (clock drift between Windows and the WSL2 VM).
 
 The loser is always preserved (I1). The conflicts store records path, hash, side, time and
 the rule that decided.
+
+> As built (ADR 0017): `conflicts` in `jumelle.toml` is a policy name (0.3) or the table
+> above; `--conflicts` replaces `default` only. Patterns are gitignore patterns (`ignore`
+> crate), matched case-insensitively against the path and its parents; `!` negations,
+> comments and empty patterns are refused. Rules come only from the Windows-side config
+> (ADR 0007). Frozen conflicts are recorded per pair in `<pair>.decisions` (both versions,
+> the agreed state, the rule) and listed by `jumelle conflicts [--json]` (exit 1 if any)
+> without a peer or the pair lock. `jumelle resolve <path> --keep alpha|beta` runs a
+> targeted round on that one path after checking that both sides still hold the reported
+> versions (each against its own record) and the agreed state did not change; otherwise
+> it changes nothing and fails (exit 2). The record of the deciding rule is kept on the
+> controller, in `<pair>.conflicts.jsonl` (one JSON line per conflict decided by a policy:
+> time, path, loser's side, where it was kept, its size and hash, winner, winner's hash,
+> rule), not in the stores inside the trees, where WSL's copy would be untrusted.
 
 ---
 
@@ -472,6 +488,17 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 A lot that would delete more than `max(N, F% of the tree)` paths (defaults: 1 000 and 20 %)
 is not applied; it is reported and needs `jumelle approve <lot-id>`. Both directions.
 
+> As built (ADR 0017): the held deletions form one lot, kept in `<pair>.decisions` with
+> the state both sides held at each path; its id is the sequence number of the intent of
+> the round that first held that exact set (a round that holds deletions writes an intent
+> even with nothing else to do). The same set held again keeps its id; a different set
+> makes a new lot that supersedes it; a full round holding nothing clears it. `jumelle
+> approve <lot-id>` runs a full round in which a held deletion is exempt from the guard
+> only if both sides still hold what they held then; changed paths are reconciled as
+> usual and, like every other deletion, counted against the threshold. Another id is
+> refused (exit 2). `--allow-mass-delete` still approves a whole run. Lot ids are never
+> reused, even after damage to the journal (see §11).
+
 ---
 
 ## 9. Security model
@@ -568,7 +595,11 @@ The path guard, used for every write, rename, trash and conflict placement:
 > the snapshot includes, which are skipped. A first sync's intent makes the replayed state
 > "none" (an interrupted first sync starts over) and its commit is a snapshot. A snapshot
 > or journal of a newer format is an error (exit code 2); a damaged snapshot reads as no
-> state. Measured cost
+> state. Lot ids (sequence numbers) are never reused (ADR 0017): reading counts the
+> numbers of the valid records past a damaged one or a gap, a store that skipped numbers
+> writes a snapshot before appending, a journal started again without a snapshot goes on
+> after its counted records, `<pair>.decisions` keeps the highest held-lot id, and
+> numbers above 2^62 read as damage. Measured cost
 > ([docs/measurements/2026-12-18-journal.md](docs/measurements/2026-12-18-journal.md)):
 > within noise everywhere except rounds applying thousands of Windows-side operations
 > (+21 % for 5 000 moves), caused by the intent's flush preceding them; options are in
@@ -600,6 +631,12 @@ Jumelle peer --root <path> [--staging <path>]   (run by the transport on Linux)
 ```
 
 Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
+
+> As built (ADR 0017): `jumelle conflicts [--json]` (exit 1 if a conflict is frozen),
+> `jumelle resolve <path> --keep alpha|beta` (`windows`/`wsl` accepted; exit 0 resolved,
+> 2 refused) and `jumelle approve <lot-id>` (exit codes of `sync`; 2 for a lot that is
+> not the one waiting) take the folder-pair options of `jumelle restore`. The report's
+> JSON has `held_lot`.
 
 ### 12.2 Config (`jumelle.toml`)
 
