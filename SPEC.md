@@ -574,34 +574,39 @@ The path guard, used for every write, rename, trash and conflict placement:
 - Tree identity: random 128-bit id written in each root's staging area and in the state.
 
 > Implemented (ADR 0016) in `jumelle::journal` (pure) and `jumelle::state` (files), as
-> `<pair>.state` (snapshot, format 2: the format of 0.3 plus the last journal sequence it
-> includes; format 1 is read as is and rewritten at the next compaction) and
-> `<pair>.journal`. Journal records carry *agreed entries* (a path and the state both
+> `<pair>.state` (snapshot, format 3: the format of 0.3 plus the last journal sequence it
+> includes and the lots still open; formats 1 and 2 are read as is and rewritten at the
+> first write) and `<pair>.journal` (format 2: its header names the snapshot it follows by
+> that snapshot's checksum; a journal naming another snapshot, such as one left by a
+> downgrade to 0.3 and an upgrade, is ignored and the next write rebases; a format-1
+> journal is replayed only on a format-2 snapshot). Journal records carry *agreed entries* (a path and the state both
 > sides held there), each written only once true, so any prefix of the journal is a safe
 > agreed state. Granularity: one **intent per round** (its sequence number is the lot
 > id), flushed before the plan reaches the peer and before the first Windows action; it
 > lists the entries the round records if everything succeeds and counts its actions.
 > **Progress** records (not flushed) carry the entries the Windows side completes: after
-> its displacements, moves and folder steps, then per 512 files copied to Windows. The
+> its displacements, moves and folder steps, then per 512 files copied to Windows and at
+> least every 100 ms while copies wait. The
 > WSL side's outcomes arrive at the end of a round (protocol 4); a **commit** (not
 > flushed) records what the round settled and closes the lot. No fsync and no round trip
 > per file. Restart: a lot without a commit is open; the next full round, after the
 > identity check (I7), records each of its targets that both scans show and leaves every
-> other path at its entry, so the reconciliation redoes or undoes what remains (a version
+> other path at its entry; a lot with a target at or below a path the scan could not read
+> stays open (with every later lot) until a full round can read it; so the reconciliation redoes or undoes what remains (a version
 > moved aside whose replacement never landed is "modified against deleted" and is copied
 > again); nothing is ever moved or deleted by recovery itself (I1), and every deletion it
 > leads to passes the mass-deletion guard again (I6). Reading stops at the first torn,
 > damaged or out-of-sequence record; the next write cuts it off. Compaction runs at a
-> commit when the journal is larger than both 1 MiB and the snapshot, and no lot is
-> open; a crash between the snapshot's rename and the journal's truncation leaves records
+> commit when the journal is larger than both 1 MiB and the snapshot, and carries the
+> open lots into the snapshot; a crash between the snapshot's rename and the journal's truncation leaves records
 > the snapshot includes, which are skipped. A first sync's intent makes the replayed state
 > "none" (an interrupted first sync starts over) and its commit is a snapshot. A snapshot
-> or journal of a newer format is an error (exit code 2); a damaged snapshot reads as no
-> state. Lot ids (sequence numbers) are never reused (ADR 0017): reading counts the
+> or journal of a newer format is an error (exit code 2), also when a session is moved to
+> another state folder; a damaged snapshot reads as no state. Lot ids (sequence numbers) are never reused (ADR 0017): reading counts the
 > numbers of the valid records past a damaged one or a gap, a store that skipped numbers
 > writes a snapshot before appending, a journal started again without a snapshot goes on
 > after its counted records, `<pair>.decisions` keeps the highest held-lot id, and
-> numbers above 2^62 read as damage. Measured cost
+> numbers above 2^62 read as damage and are never written. Measured cost
 > ([docs/measurements/2026-12-18-journal.md](docs/measurements/2026-12-18-journal.md)):
 > within noise everywhere except rounds applying thousands of Windows-side operations
 > (+21 % for 5 000 moves), caused by the intent's flush preceding them; options are in

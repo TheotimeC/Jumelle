@@ -42,6 +42,18 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - Lot ids (journal sequence numbers) are never reused, even after a damaged journal record,
   a gap or an interrupted first sync; numbers above 2^62 read as damage instead of
   risking an overflow.
+- The journal names the snapshot it follows (by its checksum): a journal left behind by
+  a downgrade to 0.3 and an upgrade is no longer replayed on the snapshot 0.3 rewrote. The
+  state files of earlier unreleased builds are still read, then rewritten.
+- Rounds left open by a crash stay open through compactions until a full round recovers
+  them; a full round that could not read a path keeps open the rounds that changed it,
+  instead of closing them unrecovered.
+- Copies to Windows are journaled at least every 100 ms as well as every 512 files, so a
+  crash during a slow copy loses less progress (no extra flush, no per-file cost).
+- A session moved to another state folder refuses a state written by a newer Jumelle
+  instead of overwriting it.
+- The journal refuses to write a record numbered past 2^62 instead of writing one that
+  would read back as damage.
 - The intent records `mass_approved` only when deletions past the threshold were applied
   because of an approval, not whenever `--allow-mass-delete` was given.
 
@@ -57,16 +69,16 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Changed
 
-- The agreed state is now a snapshot plus a journal (ADR 0016): `<pair>.state` (format 2)
-  and a new `<pair>.journal` in the state folder. Each sync writes and flushes an intent
+- The agreed state is now a snapshot plus a journal (ADR 0016): `<pair>.state` (format 3)
+  and a new `<pair>.journal` (format 2) in the state folder. Each sync writes and flushes an intent
   before it changes either side, records changes as they land and ends with a commit, so
   a sync killed part-way (or after a power cut) is recovered by the next one, which
   re-checks both folders instead of forgetting what was done: changes made after the
   interruption are no longer mistaken for conflicts. A round that changes nothing no
   longer rewrites the state, and a round that changes a few files writes a few records
   instead of the whole state.
-- The 0.3 state is migrated automatically: it is read as it is and rewritten in format 2
-  at the first compaction; no `--reset-state` needed. Going back to 0.3 afterwards makes
+- The 0.3 state is migrated automatically: it is read as it is and rewritten in format 3
+  at the first write; no `--reset-state` needed. Going back to 0.3 afterwards makes
   the next 0.3 sync a first sync (nothing deleted).
 - A state written by a newer Jumelle is refused with an error (exit code 2) naming the
   file, instead of being read as "no state"; `--reset-state` starts over.
