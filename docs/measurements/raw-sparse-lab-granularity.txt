@@ -1,0 +1,14 @@
+﻿# sparse-lab granularity, 2026-12-14 (16 islands of 4096 B, flushed)
+# Windows: C:\ NTFS (4 KiB clusters); WSL: Ubuntu ext4, /var/tmp
+NTFS: 16 islands of 4096 B every 8 KiB -> allocated 131072 B (8192 B per island), query reports 1 extents / 131072 B
+NTFS: 16 islands of 4096 B every 16 KiB -> allocated 262144 B (16384 B per island), query reports 1 extents / 262144 B
+NTFS: 16 islands of 4096 B every 32 KiB -> allocated 524288 B (32768 B per island), query reports 1 extents / 524288 B
+NTFS: 16 islands of 4096 B every 64 KiB -> allocated 1048576 B (65536 B per island), query reports 1 extents / 1048576 B
+NTFS: 16 islands of 4096 B every 128 KiB -> allocated 1048576 B (65536 B per island), query reports 16 extents / 1048576 B
+NTFS: 16 islands of 4096 B every 1024 KiB -> allocated 1048576 B (65536 B per island), query reports 16 extents / 1048576 B
+ext4: 16 islands of 4096 B every 8 KiB -> allocated 69632 B (4352 B per island), query reports 16 extents / 65536 B
+ext4: 16 islands of 4096 B every 16 KiB -> allocated 69632 B (4352 B per island), query reports 16 extents / 65536 B
+ext4: 16 islands of 4096 B every 32 KiB -> allocated 69632 B (4352 B per island), query reports 16 extents / 65536 B
+ext4: 16 islands of 4096 B every 64 KiB -> allocated 69632 B (4352 B per island), query reports 16 extents / 65536 B
+ext4: 16 islands of 4096 B every 128 KiB -> allocated 69632 B (4352 B per island), query reports 16 extents / 65536 B
+ext4: 16 islands of 4096 B every 1024 KiB -> allocated 69632 B (4352 B per island), query reports 16 extents / 65536 B

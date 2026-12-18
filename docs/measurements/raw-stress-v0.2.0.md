@@ -56,3 +56,30 @@ Created on Linux: [('bad trailing char / too long', 2), ('case collision', 400),
 
 One pass in 6.96 s (exit code Some(1)): 3201 file(s) copied to Windows (3201 present), 0 conflict(s); skipped by reason: {"CaseCollision": 200, "HardLink": 100, "InvalidName": 247, "NonUtf8Name": 200, "Special": 50, "Symlink": 200}.
 Nothing appeared next to the Windows root: true; leftover temporary files: 0. **ok**
+
+## A/B: sending files one at a time vs read-ahead
+
+`scale --scale 100000`, fresh files generated before each run, run back to back. "one at
+a time" is the controller before the read-ahead change.
+
+| controller | case | files | time | files/s | controller peak MiB | peer peak MiB |
+|---|---|---:|---:|---:|---:|---:|
+| one at a time | Windows → WSL | 100000 | 504.59 s | 198 | 94 | 17 |
+| one at a time | no-op | 100000 | 65.98 s | 3031 | 72 | 55 |
+| one at a time | WSL → Windows | 10000 | 23.21 s | 431 | 16 | 12 |
+| one at a time | WSL → Windows, --fast | 10000 | 15.58 s | 642 | 16 | 12 |
+| read-ahead | Windows → WSL | 100000 | 78.16 s | 1279 | 98 | 17 |
+| read-ahead | no-op | 100000 | 32.86 s | 6086 | 72 | 55 |
+| read-ahead | WSL → Windows | 10000 | 23.19 s | 431 | 16 | 12 |
+| read-ahead | WSL → Windows, --fast | 10000 | 19.38 s | 516 | 16 | 12 |
+
+`wide`, read-ahead build vs the same build limited to one reader thread, after the full
+suite (order: read-ahead, read-ahead, one reader, one reader). The 63.79 s of the full
+suite above, taken right after the 200 000-file case, was not reproduced.
+
+| build | 50 000 in one folder → WSL | 20 000 in one folder → Windows |
+|---|---:|---:|
+| read-ahead | 10.18 s | 45.45 s |
+| read-ahead | 8.96 s | 48.51 s |
+| one reader | 8.61 s | 48.78 s |
+| one reader | 20.24 s | 45.36 s |

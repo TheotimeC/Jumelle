@@ -1,0 +1,185 @@
+## 0.2.0 run 1
+
+canary: cpu 105 ms, io 2895 ms; wsl.exe spawn p50 257 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 16.78 s | 16.78 s | 119 | 0.5 |
+| small_to_windows | WslStdio | 4.73 s | 4.73 s | 422 | 1.7 |
+| large_to_wsl | WslStdio | 1.62 s | 1.62 s | 1 | 165.2 |
+| large_to_windows | WslStdio | 1.17 s | 1.17 s | 1 | 229.0 |
+| noop | WslStdio | 199 ms | 199 ms | 20140 | 0.0 |
+| mixed | WslStdio | 8.08 s | 8.08 s | 248 | 1.0 |
+## 0.3.0 run 1
+
+canary: cpu 107 ms, io 1114 ms; wsl.exe spawn p50 188 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB; no saved state (rename/delete scenarios save it)
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 5.16 s | 5.16 s | 387 | 1.6 |
+| small_to_windows | WslStdio | 4.93 s | 4.93 s | 405 | 1.7 |
+| large_to_wsl | WslStdio | 2.20 s | 2.20 s | 0 | 121.9 |
+| large_to_windows | WslStdio | 3.37 s | 3.37 s | 0 | 79.7 |
+| noop | WslStdio | 213 ms | 213 ms | 18751 | 0.0 |
+| mixed | WslStdio | 6.19 s | 6.19 s | 323 | 1.3 |
+## 0.3.0 --state run 1
+
+canary: cpu 109 ms, io 1022 ms; wsl.exe spawn p50 150 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB; agreed state and hash cache saved between syncs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 3.19 s | 3.19 s | 626 | 2.6 |
+| small_to_windows | WslStdio | 3.97 s | 3.97 s | 504 | 2.1 |
+| large_to_wsl | WslStdio | 2.31 s | 2.31 s | 0 | 116.4 |
+| large_to_windows | WslStdio | 2.75 s | 2.75 s | 0 | 97.8 |
+| noop | WslStdio | 155 ms | 155 ms | 25839 | 0.0 |
+| mixed | WslStdio | 1.84 s | 1.84 s | 1087 | 4.5 |
+## 0.2.0 run 2
+
+canary: cpu 94 ms, io 4881 ms; wsl.exe spawn p50 204 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 15.05 s | 15.05 s | 133 | 0.5 |
+| small_to_windows | WslStdio | 5.18 s | 5.18 s | 386 | 1.6 |
+| large_to_wsl | WslStdio | 1.95 s | 1.95 s | 1 | 137.9 |
+| large_to_windows | WslStdio | 1.63 s | 1.63 s | 1 | 165.0 |
+| noop | WslStdio | 192 ms | 192 ms | 20873 | 0.0 |
+| mixed | WslStdio | 4.66 s | 4.66 s | 429 | 1.8 |
+## 0.3.0 run 2
+
+canary: cpu 106 ms, io 1350 ms; wsl.exe spawn p50 138 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB; no saved state (rename/delete scenarios save it)
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 5.05 s | 5.05 s | 396 | 1.6 |
+| small_to_windows | WslStdio | 5.18 s | 5.18 s | 386 | 1.6 |
+| large_to_wsl | WslStdio | 2.21 s | 2.21 s | 0 | 121.7 |
+| large_to_windows | WslStdio | 3.30 s | 3.30 s | 0 | 81.4 |
+| noop | WslStdio | 232 ms | 232 ms | 17233 | 0.0 |
+| mixed | WslStdio | 5.97 s | 5.97 s | 335 | 1.4 |
+## 0.3.0 --state run 2
+
+canary: cpu 101 ms, io 2062 ms; wsl.exe spawn p50 115 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB; agreed state and hash cache saved between syncs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 4.20 s | 4.20 s | 476 | 1.9 |
+| small_to_windows | WslStdio | 2.38 s | 2.38 s | 840 | 3.4 |
+| large_to_wsl | WslStdio | 2.40 s | 2.40 s | 0 | 111.8 |
+| large_to_windows | WslStdio | 3.51 s | 3.51 s | 0 | 76.5 |
+| noop | WslStdio | 168 ms | 168 ms | 23794 | 0.0 |
+| mixed | WslStdio | 1.43 s | 1.43 s | 1397 | 5.7 |
+## 0.2.0 run 3
+
+canary: cpu 110 ms, io 4193 ms; wsl.exe spawn p50 131 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 13.19 s | 13.19 s | 152 | 0.6 |
+| small_to_windows | WslStdio | 2.56 s | 2.56 s | 782 | 3.2 |
+| large_to_wsl | WslStdio | 3.03 s | 3.03 s | 0 | 88.4 |
+| large_to_windows | WslStdio | 1.88 s | 1.88 s | 1 | 142.9 |
+| noop | WslStdio | 282 ms | 282 ms | 14203 | 0.0 |
+| mixed | WslStdio | 5.13 s | 5.13 s | 390 | 1.6 |
+## 0.3.0 run 3
+
+canary: cpu 114 ms, io 1221 ms; wsl.exe spawn p50 150 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB; no saved state (rename/delete scenarios save it)
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 5.24 s | 5.24 s | 382 | 1.6 |
+| small_to_windows | WslStdio | 5.01 s | 5.01 s | 399 | 1.6 |
+| large_to_wsl | WslStdio | 2.91 s | 2.91 s | 0 | 92.1 |
+| large_to_windows | WslStdio | 2.71 s | 2.71 s | 0 | 99.2 |
+| noop | WslStdio | 212 ms | 212 ms | 18838 | 0.0 |
+| mixed | WslStdio | 5.10 s | 5.10 s | 393 | 1.6 |
+## 0.3.0 --state run 3
+
+canary: cpu 113 ms, io 1106 ms; wsl.exe spawn p50 155 ms; 1 runs, median; small = 2000 x 4 KiB, large = 256 MiB; agreed state and hash cache saved between syncs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| small_to_wsl | WslStdio | 4.45 s | 4.45 s | 449 | 1.8 |
+| small_to_windows | WslStdio | 2.73 s | 2.73 s | 733 | 3.0 |
+| large_to_wsl | WslStdio | 2.61 s | 2.61 s | 0 | 102.7 |
+| large_to_windows | WslStdio | 2.85 s | 2.85 s | 0 | 94.0 |
+| noop | WslStdio | 196 ms | 196 ms | 20376 | 0.0 |
+| mixed | WslStdio | 6.64 s | 6.64 s | 301 | 1.2 |
+## noop10k 0.2.0 run 1
+
+canary: cpu 192 ms, io 4814 ms; wsl.exe spawn p50 207 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 565 ms | 565 ms | 17712 | 0.0 |
+## noop10k 0.3.0 run 1
+
+canary: cpu 158 ms, io 2733 ms; wsl.exe spawn p50 215 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB; no saved state (rename/delete scenarios save it)
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 568 ms | 568 ms | 17615 | 0.0 |
+## noop10k 0.3.0 --state run 1
+
+canary: cpu 177 ms, io 1097 ms; wsl.exe spawn p50 216 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB; agreed state and hash cache saved between syncs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 557 ms | 557 ms | 17955 | 0.0 |
+## noop10k 0.2.0 run 2
+
+canary: cpu 165 ms, io 5741 ms; wsl.exe spawn p50 269 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 593 ms | 593 ms | 16870 | 0.0 |
+## noop10k 0.3.0 run 2
+
+canary: cpu 157 ms, io 2310 ms; wsl.exe spawn p50 178 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB; no saved state (rename/delete scenarios save it)
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 551 ms | 551 ms | 18138 | 0.0 |
+## noop10k 0.3.0 --state run 2
+
+canary: cpu 170 ms, io 1985 ms; wsl.exe spawn p50 216 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB; agreed state and hash cache saved between syncs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 388 ms | 388 ms | 25774 | 0.0 |
+## noop10k 0.2.0 run 3
+
+canary: cpu 174 ms, io 6613 ms; wsl.exe spawn p50 228 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 592 ms | 592 ms | 16881 | 0.0 |
+## noop10k 0.3.0 run 3
+
+canary: cpu 169 ms, io 1111 ms; wsl.exe spawn p50 184 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB; no saved state (rename/delete scenarios save it)
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 719 ms | 719 ms | 13903 | 0.0 |
+## noop10k 0.3.0 --state run 3
+
+canary: cpu 150 ms, io 2186 ms; wsl.exe spawn p50 233 ms; 1 runs, median; small = 5000 x 4 KiB, large = 512 MiB; agreed state and hash cache saved between syncs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| noop | WslStdio | 514 ms | 514 ms | 19452 | 0.0 |
+## stateful 0.3.0
+
+canary: cpu 181 ms, io 3272 ms; wsl.exe spawn p50 221 ms; 3 runs, median; small = 2000 x 4 KiB, large = 512 MiB; agreed state and hash cache saved between syncs
+
+| scenario | transport | median | min | files/s | MB/s |
+|---|---|---:|---:|---:|---:|
+| rename_on_windows | WslStdio | 448 ms | 316 ms | 4464 | 0.0 |
+| rename_on_wsl | WslStdio | 825 ms | 673 ms | 2425 | 0.0 |
+| delete_on_windows | WslStdio | 356 ms | 280 ms | 5621 | 0.0 |
+| delete_on_wsl | WslStdio | 686 ms | 664 ms | 2916 | 0.0 |
+| small_to_wsl | WslStdio | 3.92 s | 1.20 s | 510 | 2.1 |
+| small_to_windows | WslStdio | 4.46 s | 3.00 s | 449 | 1.8 |
+
+[exited with code 0]
