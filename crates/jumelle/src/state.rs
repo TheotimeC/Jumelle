@@ -856,7 +856,10 @@ fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
 
 /// An in-memory [`Disk`] for tests and the simulation, with crash injection: after
 /// `crash_in` more operations, the next one fails as a crash would leave it (a journal
-/// write cut after a seeded number of bytes, a snapshot left as it was).
+/// write cut after a seeded number of bytes, a snapshot left as it was). With
+/// `power_cut`, the crash is a power cut: the journal is left as it was at its last
+/// flush (`flushed`), every write not flushed since lost. The snapshot and the decisions
+/// file are always flushed before they replace the old ones.
 #[cfg(any(test, feature = "fuzzing"))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemDisk {
@@ -870,15 +873,26 @@ pub(crate) struct MemDisk {
     /// Every write, and the flushed ones.
     pub writes: usize,
     pub syncs: usize,
+    /// The next crash is a power cut.
+    pub power_cut: bool,
+    /// The journal as of its last flush (what a power cut leaves). A test that writes
+    /// `journal` itself sets it too.
+    pub flushed: Option<Vec<u8>>,
+    /// Snapshots written.
+    pub snapshots: usize,
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
 impl MemDisk {
-    /// True if this operation is the crash.
+    /// True if this operation is the crash (after a power cut, the journal is back to its
+    /// last flush).
     pub(crate) fn tick(&mut self) -> bool {
         match &mut self.crash_in {
             Some(0) => {
                 self.crash_in = None;
+                if self.power_cut {
+                    self.journal = self.flushed.clone();
+                }
                 true
             }
             Some(n) => {
@@ -903,6 +917,10 @@ impl Disk for MemDisk {
 
     fn write_journal(&mut self, offset: u64, bytes: &[u8], sync: bool) -> io::Result<()> {
         let crash = self.tick();
+        if crash && self.power_cut {
+            // Not flushed: none of it reached the disk.
+            return Err(crashed());
+        }
         let journal = self.journal.get_or_insert_with(Vec::new);
         journal.resize(offset as usize, 0);
         if crash {
@@ -913,7 +931,10 @@ impl Disk for MemDisk {
         }
         journal.extend_from_slice(bytes);
         self.writes += 1;
-        self.syncs += usize::from(sync);
+        if sync {
+            self.syncs += 1;
+            self.flushed = self.journal.clone();
+        }
         Ok(())
     }
 
@@ -924,6 +945,7 @@ impl Disk for MemDisk {
         self.snapshot = Some(bytes.to_vec());
         self.writes += 1;
         self.syncs += 1;
+        self.snapshots += 1;
         Ok(())
     }
 

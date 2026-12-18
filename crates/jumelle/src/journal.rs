@@ -662,7 +662,7 @@ pub(crate) fn agreed_state(agreed: &Agreed, path: &str) -> State {
     }
 }
 
-fn view_state(view: &View, path: &str) -> State {
+pub(crate) fn view_state(view: &View, path: &str) -> State {
     match view.files.get(path) {
         Some(v) => Some(Entry::File(*v)),
         None if view.dirs.contains(path) => Some(Entry::Dir),

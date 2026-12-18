@@ -568,6 +568,14 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
 > usual and, like every other deletion, counted against the threshold. Another id is
 > refused (exit 2). `--allow-mass-delete` still approves a whole run. Lot ids are never
 > reused, even after damage to the journal (see §11).
+>
+> A lot `jumelle repair` held is *pinned*: a later round holds its deletions whatever the
+> threshold, and a round never drops one of them that it did not apply while both sides
+> still hold what they held then. A round that holds other deletions (a watch round over
+> other folders, a mode that does not write that side, a round whose plan for the path
+> changed with its mode, an `--allow-mass-delete` round that did not delete it) makes a
+> new lot that lists them with its own and stays pinned; `jumelle approve <lot-id>`
+> approves every deletion the lot lists, as for any lot.
 
 ---
 
