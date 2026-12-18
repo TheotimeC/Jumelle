@@ -580,8 +580,8 @@ pub enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Unregister a session; the daemon stops it after a final flush (exit code 1 if
-    /// paths remain unpublished).
+    /// Unregister a session; the daemon stops it after a final flush. Exit code: 1 if
+    /// paths may remain unpublished, 2 if the flush failed; removed either way.
     Remove {
         name: String,
         /// Print the result as JSON.

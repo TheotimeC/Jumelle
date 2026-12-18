@@ -248,10 +248,11 @@ and in the exit code of `jumelle sync` itself.
 ## `jumelle status`
 
 ```
-jumelle status [WINDOWS] [LINUX] [--wsl PATH] [--config FILE] [--distro NAME] [--json]
+jumelle status [WINDOWS] [LINUX] [--wsl PATH] [--config FILE | --session NAME] [--distro NAME] [--json]
 ```
 
-Finds the pair like the other commands (flags, then `jumelle.toml`), reads its
+Finds the pair like the other commands (flags, then `jumelle.toml`; `--session NAME`
+takes it from a registered session), reads its
 `status.json` and applies the reader rules above. It takes no lock and starts no peer.
 
 | Exit code | When |
@@ -333,8 +334,9 @@ spelling of every other JSON output of Jumelle; readers in this repository accep
 - The `state` values, the meaning of existing fields and their types never change within a
   major version. Removing or renaming a field, changing a type or meaning, or adding a
   `state` value needs a new major version.
-- Each new field is listed here with the schema version and the Jumelle version that added
-  it, and comes with an ADR.
+- Every field in the tables above came with schema 1, in Jumelle 0.4.0, the first release
+  that writes these files. A field added later is listed with the schema version and the
+  Jumelle version that added it (in "Since", e.g. `1 (0.5.0)`), and comes with an ADR.
 - A writer writes one major version; `jumelle status` reads the one it knows and reports
   any other as `unsupported-schema` (exit code 2).
 
