@@ -1817,6 +1817,17 @@ impl Lcg {
     }
 }
 
+/// The version id of the file at `path` (its first line), if there is one.
+fn version_at(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let line = bytes.split(|b| *b == b'\n').next()?;
+    std::str::from_utf8(line)
+        .ok()?
+        .strip_prefix("version ")?
+        .parse()
+        .ok()
+}
+
 /// Every version id found in the files below `root` (first line of each file), with the
 /// kept versions of `.jumelle/trash` and `.jumelle/conflicts`. Staging files
 /// (`.jumelle-tmp-*`, a copy a kill interrupted) are not counted: a partial copy starts
@@ -1849,8 +1860,11 @@ fn versions_below(root: &Path, out: &mut std::collections::BTreeSet<u64>) {
 /// peer) that is killed at a random moment, in any phase (scan, intent, displacements,
 /// copies, commit, compaction), and the next one recovers. After every kill no version
 /// is lost: each one written is still in a tree, in a trash or conflicts store, or was
-/// removed by the test itself (kept aside). Once the kills stop, two syncs converge
-/// and a third has nothing to do.
+/// removed by the test itself (kept aside). After every sync that completes, a path that
+/// only one side changed since the previous completed sync holds that side's change on
+/// both sides (newest wins; a kill never makes an older version win, as an entry
+/// journaled before it is true would). Once the kills stop, two syncs converge and a
+/// third has nothing to do.
 ///
 /// A child that fails on its own (a panic, an error such as "the intent could not be
 /// saved", a lock or format refusal: exit code 101 from the test harness) fails the test;
@@ -1881,7 +1895,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
     let (state, aside) = (base.join("state"), base.join("aside"));
     fs::create_dir(&aside)?;
     let written: std::cell::RefCell<BTreeSet<u64>> = Default::default();
-    let write_new = |rng: &mut Lcg, path: &Path| -> io::Result<()> {
+    let write_new = |rng: &mut Lcg, path: &Path| -> io::Result<u64> {
         let next = {
             let mut w = written.borrow_mut();
             let next = w.last().map_or(1, |n| n + 1);
@@ -1897,7 +1911,8 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
         let mut data = format!("version {next}\n").into_bytes();
         data.resize(data.len() + size as usize, b'.');
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, data)
+        fs::write(path, data)?;
+        Ok(next)
     };
     let random_path = |rng: &mut Lcg| {
         let dir = ["", "a/", "b/", "a/c/"][rng.below(4) as usize];
@@ -1931,10 +1946,23 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
     let (mut before, mut during, mut after, mut recovered) = (0, 0, 0, 0);
     let mut i = 0;
     let mut last_trace = Vec::new();
+    // What the test did to each path on each side (`[Windows, WSL]`) since the last sync
+    // that completed: the version it left there, or `None` (removed). Checked at the next
+    // completed sync, except paths the sides did not agree on at the last one
+    // (`baseline`: the version both held then, and the paths where they differed), and
+    // paths that a killed sync changed on the other side (`disturbed`: a copy that landed
+    // there is a change of that side too, which may win, e.g. an edit against a
+    // deletion).
+    type Versions = std::collections::BTreeMap<String, u64>;
+    let mut changed: [std::collections::BTreeMap<String, Option<u64>>; 2] = Default::default();
+    let mut baseline: Option<(Versions, BTreeSet<String>)> = None;
+    let mut disturbed: [BTreeSet<String>; 2] = Default::default();
+    let mut winners_checked = 0;
     while i < iterations || ((during == 0 || recovered == 0) && i < iterations + CRASH_LOOP_EXTRA) {
         // Changes on both sides: new files, edits, deletions, renames.
         for side in [Side::Windows, Side::Wsl] {
             let root = p.path(side, "");
+            let changed = &mut changed[usize::from(side == Side::Wsl)];
             for _ in 0..rng.below(8) {
                 // Staging files left by a kill are not the user's: never edited here (a
                 // version written under such a name would not count as kept).
@@ -1946,26 +1974,53 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
                             .is_some_and(|n| n.starts_with(".jumelle-tmp-"))
                     })
                     .collect();
-                let target = p.path(side, &random_path(&mut rng));
+                let to = random_path(&mut rng);
+                let target = p.path(side, &to);
                 let existing = (!files.is_empty())
-                    .then(|| p.path(side, &files[rng.below(files.len() as u64) as usize]));
+                    .then(|| files[rng.below(files.len() as u64) as usize].clone());
                 match (rng.below(4), existing) {
-                    (1, Some(file)) => {
+                    (1, Some(name)) => {
                         // An edit: the old version is kept aside, a new one written.
+                        let file = p.path(side, &name);
                         put_aside(&file)?;
-                        write_new(&mut rng, &file)?;
+                        let id = write_new(&mut rng, &file)?;
+                        changed.insert(name, Some(id));
                     }
-                    (2, Some(file)) => put_aside(&file)?,
-                    (3, Some(file)) if !target.exists() => {
+                    (2, Some(name)) => {
+                        put_aside(&p.path(side, &name))?;
+                        changed.insert(name, None);
+                    }
+                    (3, Some(name)) if !target.exists() => {
+                        let file = p.path(side, &name);
+                        let id = version_at(&file);
                         fs::create_dir_all(target.parent().unwrap())?;
                         user_rename(&file, &target)?;
+                        changed.insert(name, None);
+                        changed.insert(to, id);
                     }
-                    _ if !target.exists() => write_new(&mut rng, &target)?,
+                    _ if !target.exists() => {
+                        let id = write_new(&mut rng, &target)?;
+                        changed.insert(to, Some(id));
+                    }
                     _ => {}
                 }
             }
         }
+        if let Some((agreed, _)) = &baseline {
+            for (s, side) in [Side::Windows, Side::Wsl].into_iter().enumerate() {
+                let mut paths: BTreeSet<String> = listing(&p.path(side, "")).into_iter().collect();
+                paths.extend(agreed.keys().cloned());
+                for path in paths {
+                    if !changed[s].contains_key(&path)
+                        && version_at(&p.path(side, &path)) != agreed.get(&path).copied()
+                    {
+                        disturbed[s].insert(path);
+                    }
+                }
+            }
+        }
         let started = Instant::now();
+        let mut completed = false;
         let mut child = Command::new(&exe)
             .args([
                 "--exact",
@@ -1991,6 +2046,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
             }
             typical = started.elapsed();
             finished += 1;
+            completed = true;
         } else {
             // Most kills late in the run, where the plan is applied (the start of a run is
             // the process start and the scans).
@@ -2027,6 +2083,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
             // A sync that ended before the kill must have succeeded.
             if out.status.success() {
                 finished += 1;
+                completed = true;
             } else {
                 killed += 1;
                 if !trace.contains("sent lists") {
@@ -2041,6 +2098,55 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
         let mut found = BTreeSet::new();
         for root in [&p.local, &p.remote, &aside] {
             versions_below(root, &mut found);
+        }
+        if completed {
+            // A change made on one side only since the last completed sync wins, on both
+            // sides, whatever the kills in between did.
+            let at = |side: Side, path: &str| version_at(&p.path(side, path));
+            if let Some((_, unsettled)) = &baseline {
+                let paths: BTreeSet<&String> = changed[0].keys().chain(changed[1].keys()).collect();
+                for path in paths {
+                    let (expected, other) = match (changed[0].get(path), changed[1].get(path)) {
+                        (Some(v), None) => (*v, 1),
+                        (None, Some(v)) => (*v, 0),
+                        _ => continue,
+                    };
+                    if unsettled.contains(path) || disturbed[other].contains(path) {
+                        continue;
+                    }
+                    winners_checked += 1;
+                    let found = (at(Side::Windows, path), at(Side::Wsl, path));
+                    assert_eq!(
+                        found,
+                        (expected, expected),
+                        "iteration {i} (seed {seed}): {path} changed on {} only (to {expected:?}), \
+                         but the sides hold {found:?} after a completed sync\n\
+                         trace of the last sync killed:\n{}",
+                        if changed[0].contains_key(path) {
+                            "Windows"
+                        } else {
+                            "WSL"
+                        },
+                        String::from_utf8_lossy(&last_trace)
+                    );
+                }
+            }
+            let (mut agreed, mut differ) = (Versions::new(), BTreeSet::new());
+            for side in [Side::Windows, Side::Wsl] {
+                for path in listing(&p.path(side, "")) {
+                    match (at(Side::Windows, &path), at(Side::Wsl, &path)) {
+                        (Some(w), Some(l)) if w == l => {
+                            agreed.insert(path, w);
+                        }
+                        _ => {
+                            differ.insert(path);
+                        }
+                    }
+                }
+            }
+            baseline = Some((agreed, differ));
+            changed = Default::default();
+            disturbed = Default::default();
         }
         let lost: Vec<u64> = written.borrow().difference(&found).copied().collect();
         if !lost.is_empty() {
@@ -2057,7 +2163,11 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
         i += 1;
     }
     eprintln!(
-        "crash loop: {i} iterations (seed {seed}), {killed} killed ({before} before the plan, {during} during the apply, {after} after it), {finished} finished, {recovered} recoveries"
+        "crash loop: {i} iterations (seed {seed}), {killed} killed ({before} before the plan, {during} during the apply, {after} after it), {finished} finished, {recovered} recoveries, {winners_checked} one-sided changes checked"
+    );
+    assert!(
+        winners_checked > 0,
+        "crash loop (seed {seed}): no winner checked"
     );
     assert!(
         during > 0 && recovered > 0,
