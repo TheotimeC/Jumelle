@@ -532,6 +532,60 @@ fn a_session_removed_during_a_take_over_is_not_hosted_again() {
 }
 
 #[test]
+fn a_config_the_wsl_side_could_rewrite_is_neither_added_nor_loaded() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    // b's config inside a's Windows folder: a's WSL side could change it.
+    let b_source = world.config("b", "");
+    let exposed = world.windows("a").join("b.toml");
+    fs::copy(&b_source, &exposed).unwrap();
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::SessionAdd {
+            name: "b".into(),
+            config_path: exposed.display().to_string(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.kind, ReplyKind::Refused, "{reply}");
+    assert!(reply.message.contains("session `a`"), "{reply}");
+    assert!(host.pick(Some("b")).is_err());
+    // Out of the way, it is accepted.
+    let reply = daemon.handle(
+        Request::SessionAdd {
+            name: "b".into(),
+            config_path: b_source.display().to_string(),
+        },
+        client_info(),
+    );
+    assert!(reply.is_success(), "{reply}");
+    host.stop_all();
+
+    // Registered by hand anyway (an older jumelle, an edited registry): not loaded.
+    let world = World::new();
+    let a = world.config("a", "");
+    let b_source = world.config("b", "");
+    let exposed = world.windows("a").join("b.toml");
+    fs::copy(&b_source, &exposed).unwrap();
+    world.register(&[("a", &a), ("b", &exposed)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    until("b refused", || note(&host, "b").contains("session `a`"));
+    assert!(
+        note(&host, "b").starts_with("error:"),
+        "{}",
+        note(&host, "b")
+    );
+    assert!(world.log().contains("not started"), "{}", world.log());
+    host.stop_all();
+}
+
+#[test]
 fn a_name_already_hosted_is_not_hosted_twice() {
     let world = World::new();
     let a = world.config("a", "");

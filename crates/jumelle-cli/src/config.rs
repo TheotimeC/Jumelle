@@ -339,7 +339,18 @@ fn load(path: &Path) -> io::Result<Config> {
 
 pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
     let registered = match &args.session {
-        Some(name) => Some(crate::registry::Registry::load_default()?.config_of(name)?),
+        Some(name) => {
+            let registry = crate::registry::Registry::load_default()?;
+            let config = registry.config_of(name)?;
+            // Nowhere the WSL side could have rewritten it.
+            crate::registry::check_placement(
+                name,
+                &config,
+                None,
+                &crate::registry::placed(&registry, name),
+            )?;
+            Some(config)
+        }
         None => None,
     };
     let given = args.config.clone().or(registered);
@@ -560,7 +571,7 @@ pub fn local_dir(name: &str) -> Option<PathBuf> {
 
 /// `path` relative to `root`, `/`-separated, if it is inside it. Components are compared
 /// case-insensitively, as Windows does.
-fn relative_to(path: &Path, root: &Path) -> Option<String> {
+pub(crate) fn relative_to(path: &Path, root: &Path) -> Option<String> {
     let mut rest = path.components();
     for want in root.components() {
         let got = rest.next()?;

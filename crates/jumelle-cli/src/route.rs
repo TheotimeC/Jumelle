@@ -565,6 +565,14 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
             format!("{e} (a session's jumelle.toml must set windows and linux)"),
         )
     })?;
+    // Nowhere the WSL side can rewrite it (the daemon checks again).
+    let registry = Registry::load_default()?;
+    registry::check_placement(
+        name,
+        &path,
+        Some(&r.pair.windows_root),
+        &registry::placed(&registry, name),
+    )?;
     let text = format!(
         "session {name}: {} <-> {} ({})",
         r.pair.windows_root.display(),
@@ -590,7 +598,7 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
         );
         return Ok(0);
     }
-    let mut registry = Registry::load_default()?;
+    let mut registry = registry;
     registry.add(name, path.clone())?;
     registry.save_default()?;
     print_line(

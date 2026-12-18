@@ -53,6 +53,8 @@ pub enum RegistryError {
     InvalidName(String),
     UnknownSession(String),
     Exists(String),
+    /// A session's config sits where the WSL side could rewrite it.
+    Exposed(String),
 }
 
 impl fmt::Display for RegistryError {
@@ -84,6 +86,7 @@ impl fmt::Display for RegistryError {
                 "a session named `{}` already exists (remove it first)",
                 printable(name)
             ),
+            Self::Exposed(why) => f.write_str(why),
         }
     }
 }
@@ -101,6 +104,7 @@ impl From<RegistryError> for io::Error {
             RegistryError::InvalidName(_) => io::ErrorKind::InvalidInput,
             RegistryError::UnknownSession(_) => io::ErrorKind::NotFound,
             RegistryError::Exists(_) => io::ErrorKind::AlreadyExists,
+            RegistryError::Exposed(_) => io::ErrorKind::PermissionDenied,
         };
         io::Error::new(kind, e.to_string())
     }
@@ -255,6 +259,106 @@ impl Registry {
             .position(|e| e.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| RegistryError::UnknownSession(name.to_owned()))?;
         Ok(self.sessions.remove(at))
+    }
+}
+
+/// A registered session's pair, for [`check_placement`].
+#[derive(Debug, Clone)]
+pub struct Placed {
+    pub name: String,
+    pub config: PathBuf,
+    pub windows_root: PathBuf,
+}
+
+/// The registered sessions other than `except`, with their Windows folders (a session
+/// whose config cannot be read is left out: it has no folder anyone syncs).
+pub fn placed(registry: &Registry, except: &str) -> Vec<Placed> {
+    registry
+        .sessions
+        .iter()
+        .filter(|e| !e.name.eq_ignore_ascii_case(except))
+        .filter_map(|e| {
+            let r = crate::config::resolve(&crate::config::SyncArgs {
+                config: Some(e.config.clone()),
+                ..Default::default()
+            })
+            .ok()?;
+            Some(Placed {
+                name: e.name.clone(),
+                config: e.config.clone(),
+                windows_root: r.pair.windows_root,
+            })
+        })
+        .collect()
+}
+
+/// Refuses a session config the WSL side could rewrite, since it chooses the folders and
+/// the program started in WSL: one on a share (`\\wsl$`, `\\wsl.localhost`, any UNC or
+/// device path), or one inside another registered pair's Windows folder, where WSL can
+/// write every file but `jumelle.toml` (a session's own config is protected in its own
+/// pair). With `windows_root` (adding a session), also refuses a pair whose Windows
+/// folder holds another session's config.
+pub fn check_placement(
+    name: &str,
+    config: &Path,
+    windows_root: Option<&Path>,
+    others: &[Placed],
+) -> Result<(), RegistryError> {
+    use jumelle::printable;
+    let shown = |p: &Path| printable(&p.display().to_string()).into_owned();
+    if on_share(config) {
+        return Err(RegistryError::Exposed(format!(
+            "the config of session `{}` ({}) is on a network or WSL share, where it can be \
+             changed from outside Windows: keep it on a local Windows drive",
+            printable(name),
+            shown(config)
+        )));
+    }
+    let protected = |p: &Path| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::config::CONFIG_FILE))
+    };
+    for other in others {
+        if !protected(config) && crate::config::relative_to(config, &other.windows_root).is_some() {
+            return Err(RegistryError::Exposed(format!(
+                "the config of session `{}` ({}) is inside the Windows folder of session `{}`, \
+                 where the WSL side can change it: move it out, or name it {}",
+                printable(name),
+                shown(config),
+                printable(&other.name),
+                crate::config::CONFIG_FILE
+            )));
+        }
+        if let Some(root) = windows_root
+            && !protected(&other.config)
+            && crate::config::relative_to(&other.config, root).is_some()
+        {
+            return Err(RegistryError::Exposed(format!(
+                "the Windows folder of session `{}` holds the config of session `{}` ({}), \
+                 which the WSL side could then change: move that config out first",
+                printable(name),
+                printable(&other.name),
+                shown(&other.config)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A path on a share or a device rather than a local drive (`C:\...`, `\\?\C:\...`).
+fn on_share(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        !matches!(
+            path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
     }
 }
 
@@ -414,5 +518,69 @@ mod tests {
         // Oversized.
         fs::write(&path, vec![b' '; (MAX_FILE + 1) as usize]).unwrap();
         assert!(matches!(Registry::load(&path), Err(RegistryError::Io(..))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_config_on_a_share_is_refused() {
+        for path in [
+            r"\\wsl$\Ubuntu\home\me\app\jumelle.toml",
+            r"\\wsl.localhost\Ubuntu\home\me\jumelle.toml",
+            r"\\server\share\jumelle.toml",
+            r"\\?\UNC\wsl$\Ubuntu\jumelle.toml",
+            r"\\.\pipe\jumelle.toml",
+        ] {
+            let got = check_placement("a", Path::new(path), None, &[]);
+            assert!(
+                matches!(got, Err(RegistryError::Exposed(_))),
+                "{path}: {got:?}"
+            );
+            let shown = got.unwrap_err().to_string();
+            assert!(shown.contains("share"), "{shown}");
+        }
+        for path in [r"C:\work\app.toml", r"\\?\C:\work\app.toml"] {
+            check_placement("a", Path::new(path), None, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_config_inside_another_pair_is_refused_unless_protected_there() {
+        let root = std::env::temp_dir().join("jumelle-placement");
+        let b = Placed {
+            name: "b".into(),
+            config: root.join("conf").join("b.toml"),
+            windows_root: root.join("b"),
+        };
+        let others = [b.clone()];
+        // Any other name inside b's Windows folder: WSL syncs it.
+        let inside = root.join("b").join("sub").join("a.toml");
+        let got = check_placement("a", &inside, None, &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        assert!(got.unwrap_err().to_string().contains("session `b`"));
+        // Letter case does not hide it.
+        let upper = PathBuf::from(root.join("B").join("a.toml").display().to_string());
+        assert!(check_placement("a", &upper, None, &others).is_err());
+        // Every pair protects jumelle.toml, in any case.
+        check_placement(
+            "a",
+            &root.join("b").join("sub").join("jumelle.toml"),
+            None,
+            &others,
+        )
+        .unwrap();
+        check_placement("a", &root.join("b").join("JUMELLE.TOML"), None, &others).unwrap();
+        // Outside, or next to the folder with a longer name: fine.
+        check_placement("a", &root.join("a.toml"), None, &others).unwrap();
+        check_placement("a", &root.join("bb").join("a.toml"), None, &others).unwrap();
+
+        // A new pair whose folder would hold b's config.
+        let got = check_placement("a", &root.join("a.toml"), Some(&root.join("conf")), &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        assert!(
+            got.unwrap_err()
+                .to_string()
+                .contains("config of session `b`")
+        );
+        check_placement("a", &root.join("a.toml"), Some(&root.join("a")), &others).unwrap();
     }
 }

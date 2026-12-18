@@ -663,6 +663,7 @@ impl Host {
             last: hosted.last.clone(),
             connector: self.connector.clone(),
             owner: self.owner.clone(),
+            registry_path: self.registry_path.clone(),
             log: self.log.clone(),
             keep_mode: mode.is_some(),
         };
@@ -803,6 +804,16 @@ impl Host {
         Ok(entry)
     }
 
+    /// Refuses a session config the WSL side could rewrite ([`registry::check_placement`]).
+    fn check_placement(
+        &self,
+        name: &str,
+        config: &Path,
+        windows_root: Option<&Path>,
+    ) -> Result<(), registry::RegistryError> {
+        check_placement_in(&self.registry_path, name, config, windows_root)
+    }
+
     /// The config the registry lists for `name`, if it lists it.
     fn registered(&self, name: &str) -> Result<Option<PathBuf>, registry::RegistryError> {
         let _guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -825,6 +836,21 @@ impl Host {
         registry.save(&self.registry_path).map_err(failed)?;
         Ok(entry)
     }
+}
+
+fn check_placement_in(
+    registry_path: &Path,
+    name: &str,
+    config: &Path,
+    windows_root: Option<&Path>,
+) -> Result<(), registry::RegistryError> {
+    let registry = Registry::load(registry_path)?;
+    registry::check_placement(
+        name,
+        config,
+        windows_root,
+        &registry::placed(&registry, name),
+    )
 }
 
 fn refused(e: impl std::fmt::Display) -> Reply {
@@ -894,6 +920,8 @@ struct Worker {
     last: Arc<Mutex<Option<io::Result<Option<SyncReport>>>>>,
     connector: Connector,
     owner: OwnerProbe,
+    /// Checked again before every start: a config WSL could rewrite is not loaded.
+    registry_path: PathBuf,
     log: Arc<Log>,
     /// The mode was set at runtime: keep it over the config's.
     keep_mode: bool,
@@ -975,6 +1003,14 @@ impl Worker {
                     continue;
                 }
             };
+            if let Err(e) = check_placement_in(&self.registry_path, &self.name, &self.config, None)
+            {
+                self.log.line(&self.name, &format!("not started: {e}"));
+                self.set_note(format!("error: {e}"));
+                self.pause(woken, delay);
+                delay = (delay * 2).min(RESTART_MAX);
+                continue;
+            }
             if let Some(longest) = hold_off.take() {
                 self.wait_for_foreground(&r, woken, longest);
                 if self.control.is_stopped() {
@@ -1182,13 +1218,20 @@ impl Daemon {
             ));
         }
         // The config must describe a whole pair on its own: the daemon has no flags.
-        if let Err(e) = config::resolve(&SyncArgs {
+        let r = match config::resolve(&SyncArgs {
             config: Some(config.clone()),
             ..SyncArgs::default()
         }) {
+            Ok(r) => r,
+            Err(e) => return refused(e),
+        };
+        let _changes = self.host.changes();
+        if let Err(e) = self
+            .host
+            .check_placement(name, &config, Some(&r.pair.windows_root))
+        {
             return refused(e);
         }
-        let _changes = self.host.changes();
         if self.host.pick(Some(name)).is_ok() {
             return refused(registry::RegistryError::Exists(name.to_owned()));
         }
