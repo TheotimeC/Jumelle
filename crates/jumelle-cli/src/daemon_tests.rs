@@ -389,6 +389,161 @@ fn take_over_releases_the_pair_and_takes_it_back_afterwards() {
 }
 
 #[test]
+fn after_a_take_over_the_daemon_waits_for_a_slow_foreground_run_to_come_and_go() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inner = connector(&world.state);
+    let counted = calls.clone();
+    // What another process's status.json would say: set while the foreground run owns
+    // the pair. The longest wait is far longer than the test: the daemon must follow the
+    // foreground run, not a delay.
+    let owner = Arc::new(AtomicBool::new(false));
+    let seen = owner.clone();
+    let host = Arc::new(
+        Host::new(
+            world.registry.clone(),
+            Arc::new(move |r: &Resolved, o: SyncOptions| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                inner(r, o)
+            }),
+            Arc::new(Log::open(None)),
+        )
+        .with_hold_off(Duration::from_secs(600))
+        .with_owner(Arc::new(move |_: &Resolved| {
+            seen.load(Ordering::SeqCst).then_some(4242)
+        })),
+    );
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    let before = calls.load(Ordering::SeqCst);
+
+    // The foreground run takes a while to own the pair (a cold WSL start, a scan).
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "the daemon must not race a foreground run that has not started yet"
+    );
+    assert!(note(&host, "a").starts_with(crate::route::WAITING));
+    owner.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "still owned elsewhere"
+    );
+
+    // Once it has gone, the daemon syncs the pair again.
+    owner.store(false, Ordering::SeqCst);
+    running(&host, "a");
+    assert!(calls.load(Ordering::SeqCst) > before);
+    host.stop_all();
+}
+
+#[test]
+fn a_foreground_run_that_never_shows_up_gives_the_pair_back_after_the_hold_off() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let host = Arc::new(
+        Host::new(
+            world.registry.clone(),
+            connector(&world.state),
+            Arc::new(Log::open(None)),
+        )
+        .with_hold_off(Duration::from_millis(300))
+        .with_owner(Arc::new(|_: &Resolved| None)),
+    );
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    running(&host, "a");
+    host.stop_all();
+}
+
+#[test]
+fn a_session_removed_during_a_take_over_is_not_hosted_again() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    // Removed from the registry while the take-over's final flush runs.
+    let mut registry = Registry::load(&world.registry).unwrap();
+    registry.remove("a").unwrap();
+    registry.save(&world.registry).unwrap();
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert!(host.list().is_empty(), "{:?}", host.list());
+
+    // Racing for real: whichever comes first, nothing is left hosted.
+    world.register(&[("a", &a)]);
+    host.load().unwrap();
+    running(&host, "a");
+    let taking = {
+        let daemon = Daemon { host: host.clone() };
+        std::thread::spawn(move || {
+            daemon.handle(
+                Request::TakeOver {
+                    session: "a".into(),
+                },
+                client_info(),
+            )
+        })
+    };
+    std::thread::sleep(Duration::from_millis(5));
+    let removed = daemon.handle(Request::SessionRemove { name: "a".into() }, client_info());
+    let taken = taking.join().unwrap();
+    assert!(
+        removed.is_success() || removed.kind == ReplyKind::UnknownSession,
+        "{removed}"
+    );
+    assert!(
+        taken.is_success() || taken.kind == ReplyKind::UnknownSession,
+        "{taken}"
+    );
+    assert!(host.list().is_empty(), "{:?}", host.list());
+    assert!(Registry::load(&world.registry).unwrap().sessions.is_empty());
+    host.stop_all();
+}
+
+#[test]
+fn a_name_already_hosted_is_not_hosted_twice() {
+    let world = World::new();
+    let a = world.config("a", "");
+    let host = world.host(connector(&world.state));
+    assert!(host.host_in("a", a.clone(), None, None));
+    assert!(!host.host_in("A", a.clone(), None, None));
+    assert_eq!(host.list().len(), 1);
+    host.stop_all();
+    assert!(!host.host_in("a", a, None, None), "the daemon is stopping");
+}
+
+#[test]
 fn a_crashed_session_is_restarted_and_reported() {
     let world = World::new();
     let a = world.config("a", "");
@@ -571,7 +726,10 @@ fn a_stale_status_does_not_name_an_owner() {
         ..Status::default()
     };
     let later = |ms: u64| Timestamp(at.millis() + ms);
-    assert_eq!(live_owner(&status, later(1000), Some(true)), Some(status.pid));
+    assert_eq!(
+        live_owner(&status, later(1000), Some(true)),
+        Some(status.pid)
+    );
     // A dead daemon's file after a logoff: its pid reused by another program.
     assert_eq!(live_owner(&status, later(3_600_000), Some(true)), None);
     assert_eq!(live_owner(&status, later(1000), Some(false)), None);

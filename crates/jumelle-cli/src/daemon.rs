@@ -45,8 +45,13 @@ pub const ENDPOINT_ENV: &str = "JUMELLE_DAEMON_ENDPOINT";
 /// The daemon log is rotated above this size; this many old files are kept.
 const LOG_MAX: u64 = 1 << 20;
 const LOG_KEEP: usize = 3;
-/// After a take-over, the daemon waits this long before trying the pair again.
-const HOLD_OFF: Duration = Duration::from_secs(10);
+/// After a take-over, the daemon waits for the foreground run to own the pair (its
+/// status.json names a live process) and then to end. A run that does not show up in
+/// this long (it failed, or keeps no status) gives the pair back to the daemon. Long
+/// enough for a cold WSL start and a first full scan before the pair is locked.
+const HOLD_OFF: Duration = Duration::from_secs(120);
+/// How often the daemon looks for the foreground run while it waits.
+const OWNER_POLL: Duration = Duration::from_millis(250);
 /// First and longest delay before restarting a session that stopped unexpectedly.
 const RESTART_BASE: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
@@ -455,6 +460,9 @@ pub fn wsl_connector() -> Connector {
     })
 }
 
+/// Who owns a pair besides the daemon: [`foreign_owner`] (tests use their own).
+pub type OwnerProbe = Arc<dyn Fn(&Resolved) -> Option<u32> + Send + Sync>;
+
 /// The pid of another live process whose status.json says it runs this pair.
 fn foreign_owner(r: &Resolved) -> Option<u32> {
     let dir = r.state_dir.as_ref()?;
@@ -555,8 +563,13 @@ pub struct Host {
     connector: Connector,
     log: Arc<Log>,
     stopping: AtomicBool,
-    /// How long a session released by `take-over` waits before trying to sync again.
+    /// Longest wait of a session released by `take-over` for the foreground run to own
+    /// the pair.
     hold_off: Duration,
+    owner: OwnerProbe,
+    /// Held across a change to what is hosted that spans several steps (add, remove,
+    /// take-over), so two of them never interleave. Taken before `registry`.
+    changes: Mutex<()>,
 }
 
 impl Host {
@@ -569,6 +582,8 @@ impl Host {
             log,
             stopping: AtomicBool::new(false),
             hold_off: HOLD_OFF,
+            owner: Arc::new(foreign_owner),
+            changes: Mutex::new(()),
         }
     }
 
@@ -579,12 +594,24 @@ impl Host {
         self
     }
 
+    /// With another way to see a foreground run (tests).
+    #[cfg(test)]
+    pub fn with_owner(mut self, owner: OwnerProbe) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    fn changes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Hosted>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Hosts every registered session.
+    /// Hosts every registered session (those not hosted yet).
     pub fn load(&self) -> io::Result<()> {
+        let _changes = self.changes();
         let registry = Registry::load(&self.registry_path)?;
         for entry in registry.sessions {
             self.host(&entry.name, entry.config, None);
@@ -592,12 +619,27 @@ impl Host {
         Ok(())
     }
 
-    /// Starts hosting `name` (after `hold_off`, if given).
-    fn host(&self, name: &str, config: PathBuf, hold_off: Option<Duration>) {
-        self.host_in(name, config, hold_off, None);
+    /// Starts hosting `name` (once a foreground run is done with it, given `hold_off`).
+    fn host(&self, name: &str, config: PathBuf, hold_off: Option<Duration>) -> bool {
+        self.host_in(name, config, hold_off, None)
     }
 
-    fn host_in(&self, name: &str, config: PathBuf, hold_off: Option<Duration>, mode: Option<Mode>) {
+    /// Starts hosting `name`; false, hosting nothing, when a session of that name is
+    /// hosted already or the daemon is stopping.
+    fn host_in(
+        &self,
+        name: &str,
+        config: PathBuf,
+        hold_off: Option<Duration>,
+        mode: Option<Mode>,
+    ) -> bool {
+        let key = name.to_ascii_lowercase();
+        // Under the lock `stop_all` takes after it sets `stopping`: a session is either
+        // inserted before and stopped by it, or not hosted at all.
+        let mut sessions = self.sessions();
+        if self.stopping.load(Ordering::SeqCst) || sessions.contains_key(&key) {
+            return false;
+        }
         let control = Control::new(mode.unwrap_or_default());
         let (wake, woken) = mpsc::channel();
         let mut hosted = Hosted {
@@ -620,6 +662,7 @@ impl Host {
             note: hosted.note.clone(),
             last: hosted.last.clone(),
             connector: self.connector.clone(),
+            owner: self.owner.clone(),
             log: self.log.clone(),
             keep_mode: mode.is_some(),
         };
@@ -635,8 +678,10 @@ impl Host {
                     format!("error: cannot start a thread: {e}");
             }
         }
-        self.sessions().insert(name.to_ascii_lowercase(), hosted);
+        sessions.insert(key, hosted);
+        drop(sessions);
         self.log.line(name, "hosted");
+        true
     }
 
     /// Stops hosting `name` with a final flush; returns its outcome.
@@ -758,6 +803,16 @@ impl Host {
         Ok(entry)
     }
 
+    /// The config the registry lists for `name`, if it lists it.
+    fn registered(&self, name: &str) -> Result<Option<PathBuf>, registry::RegistryError> {
+        let _guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Registry::load(&self.registry_path)?
+            .sessions
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.config))
+    }
+
     fn registry_remove(&self, name: &str) -> Result<registry::Entry, Reply> {
         let _guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut registry = Registry::load(&self.registry_path).map_err(refused)?;
@@ -838,6 +893,7 @@ struct Worker {
     note: Note,
     last: Arc<Mutex<Option<io::Result<Option<SyncReport>>>>>,
     connector: Connector,
+    owner: OwnerProbe,
     log: Arc<Log>,
     /// The mode was set at runtime: keep it over the config's.
     keep_mode: bool,
@@ -853,10 +909,55 @@ impl Worker {
         let _ = woken.recv_timeout(d);
     }
 
+    /// After a take-over: waits until the foreground run owns the pair and then until it
+    /// ended, or `longest` if it never shows up. Starting the daemon's peer as soon as a
+    /// fixed delay ran out would race a foreground run that is still starting (a cold
+    /// WSL, a first scan) and take the pair from it.
+    fn wait_for_foreground(&self, r: &Resolved, woken: &mpsc::Receiver<()>, longest: Duration) {
+        self.set_note(format!(
+            "{} (taken over by a foreground run)",
+            crate::route::WAITING
+        ));
+        let started = Instant::now();
+        let mut seen = false;
+        while !self.control.is_stopped() {
+            match (self.owner)(r) {
+                Some(pid) if !seen => {
+                    seen = true;
+                    self.log.line(
+                        &self.name,
+                        &format!("the foreground run (pid {pid}) owns the pair"),
+                    );
+                }
+                Some(_) => {}
+                None if seen => {
+                    self.log.line(&self.name, "the foreground run ended");
+                    return;
+                }
+                None if started.elapsed() >= longest => {
+                    self.log.line(
+                        &self.name,
+                        "no foreground run took the pair in time: syncing it again",
+                    );
+                    return;
+                }
+                None => {}
+            }
+            match woken.recv_timeout(OWNER_POLL) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // A stop, or the host dropped the session.
+                _ => return,
+            }
+        }
+    }
+
     fn run(self, woken: &mpsc::Receiver<()>, hold_off: Option<Duration>) {
-        if let Some(d) = hold_off {
-            self.set_note("waiting (taken over by a foreground run)");
-            self.pause(woken, d);
+        let mut hold_off = hold_off;
+        if hold_off.is_some() {
+            self.set_note(format!(
+                "{} (taken over by a foreground run)",
+                crate::route::WAITING
+            ));
         }
         let mut delay = RESTART_BASE;
         let mut first = true;
@@ -874,6 +975,12 @@ impl Worker {
                     continue;
                 }
             };
+            if let Some(longest) = hold_off.take() {
+                self.wait_for_foreground(&r, woken, longest);
+                if self.control.is_stopped() {
+                    break;
+                }
+            }
             if first && !self.keep_mode {
                 self.control.set_mode(r.mode);
             }
@@ -1081,6 +1188,7 @@ impl Daemon {
         }) {
             return refused(e);
         }
+        let _changes = self.host.changes();
         if self.host.pick(Some(name)).is_ok() {
             return refused(registry::RegistryError::Exists(name.to_owned()));
         }
@@ -1088,12 +1196,18 @@ impl Daemon {
             Ok(entry) => entry,
             Err(reply) => return reply,
         };
-        self.host.host(&entry.name, entry.config.clone(), None);
+        if !self.host.host(&entry.name, entry.config.clone(), None) {
+            return Reply::error(
+                ReplyKind::ShuttingDown,
+                format!("session {} added; the daemon is stopping", entry.name),
+            );
+        }
         Reply::ok(format!("session {} added and started", entry.name))
             .with_body(&serde_json::json!({ "session": entry }))
     }
 
     fn session_remove(&self, name: &str) -> Reply {
+        let _changes = self.host.changes();
         let entry = match self.host.registry_remove(name) {
             Ok(entry) => entry,
             Err(reply) => return reply,
@@ -1115,6 +1229,8 @@ impl Daemon {
     }
 
     fn take_over(&self, name: &str) -> Reply {
+        // One change: a `session remove` waits for it, and finds the session hosted again.
+        let _changes = self.host.changes();
         let mode = match self.host.pick(Some(name)) {
             Ok((_, control)) => control.mode(),
             Err(reply) => return reply,
@@ -1122,14 +1238,21 @@ impl Daemon {
         let Some((hosted, result)) = self.host.unhost(name) else {
             return Reply::error(ReplyKind::UnknownSession, "no such session");
         };
-        // Hosted again later: it waits while the foreground run owns the pair.
-        if !self.host.stopping.load(Ordering::SeqCst) {
-            self.host.host_in(
-                &hosted.name,
-                hosted.config.clone(),
-                Some(self.host.hold_off),
-                Some(mode),
-            );
+        // Hosted again, as registered: it waits while the foreground run owns the pair.
+        // A session the registry no longer lists stays released.
+        let registered = match self.host.registered(&hosted.name) {
+            Ok(config) => config,
+            Err(e) => {
+                self.host.log.line(
+                    &hosted.name,
+                    &format!("registry: {e}; hosted again as it was"),
+                );
+                Some(hosted.config.clone())
+            }
+        };
+        if let Some(config) = registered {
+            self.host
+                .host_in(&hosted.name, config, Some(self.host.hold_off), Some(mode));
         }
         let s = stopped(&hosted.name, &result);
         let message = format!("session {} released: {}", hosted.name, s.message);
