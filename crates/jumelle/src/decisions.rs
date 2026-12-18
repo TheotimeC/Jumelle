@@ -433,9 +433,14 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
             agreed,
             rule,
         };
-        if frozen.insert(path, record).is_some() {
+        // Sorted and without duplicates, as written: what decodes encodes back the same.
+        if frozen
+            .last_key_value()
+            .is_some_and(|(last, _): (&String, _)| *last >= path)
+        {
             return None;
         }
+        frozen.insert(path, record);
     }
     if !r.0.is_empty() {
         return None;
@@ -561,6 +566,34 @@ mod tests {
             lot.paths[0].path = "../x".into();
         }
         assert_eq!(Decisions::decode(&seal(d.encode())), Ok(None));
+        // Frozen conflicts out of order or repeated (found by fuzzing: such a file
+        // decoded, then encoded back to other bytes).
+        let only = |path: &str| {
+            let record = FrozenRecord {
+                path: path.into(),
+                versions: [v(2), v(3)],
+                agreed: file(1),
+                rule: "default (freeze)".into(),
+            };
+            let d = Decisions {
+                frozen: [(path.to_owned(), record)].into_iter().collect(),
+                ..Decisions::default()
+            };
+            let bytes = d.encode();
+            // Header, last lot, no held lot, count: then the record, then the checksum.
+            bytes[8 + 8 + 1 + 8..bytes.len() - 32].to_vec()
+        };
+        let mut both = Decisions::default().encode();
+        both.truncate(8 + 8 + 1);
+        both.extend_from_slice(&2u64.to_le_bytes());
+        let sorted = [only("a"), only("b")].concat();
+        let well_formed = seal([both.clone(), sorted, vec![0; 32]].concat());
+        let decoded = Decisions::decode(&well_formed).unwrap().unwrap();
+        assert_eq!(decoded.encode(), well_formed);
+        for records in [[only("b"), only("a")], [only("a"), only("a")]] {
+            let bytes = seal([both.clone(), records.concat(), vec![0; 32]].concat());
+            assert_eq!(Decisions::decode(&bytes), Ok(None));
+        }
     }
 
     #[test]
