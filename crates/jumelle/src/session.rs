@@ -7,6 +7,7 @@ use crate::{
     ConflictPolicy, DEFAULT_IGNORE_FILE, Progress, Side, SkipReason, Skipped, SyncOptions,
     SyncReport,
     apply::{Applied, LocalPlan, apply},
+    journal::{self, Change, Early, Intent, OpenLot, Summary},
     lock::{PairLock, acquire as acquire_lock},
     plan::Protection,
     protocol::{
@@ -23,7 +24,7 @@ use crate::{
         Done, View, check_identity, hold_unreadable, peer_displaced, peer_failures, peer_moved,
         planned, settle,
     },
-    state::{Saved, TreeId, lock_file, pair_key, state_file},
+    state::{FileDisk, PROGRESS_BATCH, Saved, StateStore, TreeId, lock_file, pair_key, state_file},
     store::{self, Bin, META_DIR, Meta, RestoreError, Restored, list_kept, restore_kept},
     transfer::{Outcome, parse, receive_files, send_files},
     transport::Link,
@@ -34,15 +35,18 @@ use std::{
     collections::{BTreeSet, HashSet},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 /// A live connection to a peer. Each [`sync`](Session::sync) is one round; the peer
 /// process and the hash caches stay warm between rounds, so repeated syncs only read the
 /// files that changed. The agreed state (what both folders held after the last completed
-/// round) is kept for the life of the session, and saved after every completed round when
-/// [`SyncOptions::state_dir`] names a folder.
+/// round) is kept for the life of the session, and journaled as each round goes when
+/// [`SyncOptions::state_dir`] names a folder (ADR 0016).
 ///
 /// Created by [`FolderPair::connect`](crate::FolderPair::connect), or by
 /// [`Session::from_streams`] for a custom transport.
@@ -58,6 +62,10 @@ pub struct Session {
     state_key: Vec<u8>,
     /// Where the agreed state is saved, if anywhere.
     state_file: Option<PathBuf>,
+    /// The snapshot and journal at `state_file`.
+    store: Option<StateStore<FileDisk>>,
+    /// Rounds a crash interrupted, recovered by the next full round.
+    open_lots: Vec<OpenLot>,
     /// Held while `state_file` is set: one owner per folder pair.
     lock: Option<PairLock>,
     /// The agreed state and both tree identities; `None` until a round completes (or
@@ -137,9 +145,20 @@ impl Session {
             .as_deref()
             .map(|file| acquire_lock(&lock_file(file), options.lock_slot.as_ref()))
             .transpose()?;
-        let saved = match (&state_file, options.reset_state) {
-            (Some(file), false) => Saved::load(file),
-            _ => None,
+        let (store, saved, open_lots) = match &state_file {
+            Some(file) if options.reset_state => (
+                Some(StateStore::open_fresh(FileDisk::new(file))?),
+                None,
+                Vec::new(),
+            ),
+            Some(file) => {
+                let (store, loaded) = StateStore::open(FileDisk::new(file))?;
+                if let Some(note) = &loaded.note {
+                    trace!("controller", "agreed state {}: {note}", file.display());
+                }
+                (Some(store), loaded.saved, loaded.open)
+            }
+            None => (None, None, Vec::new()),
         };
         let mut session = Self {
             tree,
@@ -149,6 +168,8 @@ impl Session {
             root,
             state_key,
             state_file,
+            store,
+            open_lots,
             lock,
             saved,
             reader: FrameReader::new(input),
@@ -175,10 +196,14 @@ impl Session {
             .hash_cache_dir
             .as_deref()
             .map(|dir| cache_file(dir, &self.root));
-        self.state_file = options
+        let file = options
             .state_dir
             .as_deref()
             .map(|dir| state_file(dir, &self.state_key));
+        if file != self.state_file {
+            self.store = None;
+            self.state_file = file;
+        }
         let wanted = self.state_file.as_deref().map(lock_file);
         if wanted.as_deref() != self.lock.as_ref().map(PairLock::path) {
             self.lock = None;
@@ -191,6 +216,18 @@ impl Session {
                         trace!("controller", "agreed state not saved: {e}");
                         self.state_file = None;
                     }
+                }
+            }
+        }
+        if self.store.is_none()
+            && let Some(file) = &self.state_file
+        {
+            // Another folder: it gets a snapshot of the state in memory at the next write.
+            match StateStore::open_fresh(FileDisk::new(file)) {
+                Ok(store) => self.store = Some(store),
+                Err(e) => {
+                    trace!("controller", "agreed state not saved: {e}");
+                    self.state_file = None;
                 }
             }
         }
@@ -594,13 +631,40 @@ impl Session {
             files: remote.files,
             dirs: remote.dirs,
         };
-        let agreed = saved.as_ref().map(|s| &s.agreed);
+        let mut saved = saved;
         hold_unreadable(
-            agreed,
+            saved.as_ref().map(|s| &s.agreed),
             &mut windows,
             &mut wsl,
             report.skipped.iter().map(|s| s.path.as_str()),
         );
+        // Rounds a crash interrupted: what both sides now hold of their targets is agreed
+        // (ADR 0016). Only after full scans, and never in a dry run.
+        let mut closes = 0;
+        if !options.dry_run
+            && scope.is_none()
+            && let (Some(last), Some(s)) = (self.open_lots.last(), saved.as_mut())
+        {
+            closes = last.lot;
+            let recovered = journal::recover(&self.open_lots, &mut s.agreed, &windows, &wsl);
+            trace!(
+                "controller",
+                "recovered {} interrupted round(s): {} of {} entries completed",
+                self.open_lots.len(),
+                recovered.len(),
+                self.open_lots
+                    .iter()
+                    .map(|l| l.targets.len())
+                    .sum::<usize>()
+            );
+            if let Some(store) = &mut self.store
+                && let Err(e) = store.progress(closes, &recovered)
+            {
+                trace!("controller", "recovery not journaled: {e}");
+            }
+            self.open_lots.clear();
+        }
+        let agreed = saved.as_ref().map(|s| &s.agreed);
         let inputs = Inputs {
             agreed,
             windows: SideView {
@@ -649,7 +713,56 @@ impl Session {
         let (Some(meta), Some((windows_id, wsl_id))) = (meta, ids) else {
             return Err(io::Error::other("tree identities are missing"));
         };
-        let done = self.execute(&actions, &meta, &options)?;
+        // The intent, flushed before any action on either side (SPEC §11, ADR 0016).
+        let targets = if first {
+            Vec::new()
+        } else {
+            journal::changes(agreed, &actions, &HashSet::new())
+        };
+        let (early, now) = Early::new(&actions, &targets);
+        let lot = match &mut self.store {
+            Some(store) if !actions.is_empty() => {
+                let intent = Intent {
+                    first,
+                    mass_approved: options.allow_mass_delete,
+                    summary: Summary::of(&actions),
+                    targets,
+                };
+                match store.begin(saved.as_ref(), &intent, &now) {
+                    Ok(lot) => Some(lot),
+                    Err(e) => {
+                        // Nothing may change before the intent is on disk.
+                        self.finish_empty()?;
+                        self.saved = saved;
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("the intent of this sync could not be saved: {e}"),
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let recorder = match (&mut self.store, lot) {
+            (Some(store), Some(lot)) if !first => Some(Recorder {
+                store: Mutex::new(store),
+                lot,
+                early: Mutex::new(early),
+                pending: Mutex::new(Vec::new()),
+            }),
+            _ => None,
+        };
+        let done = execute(
+            &self.tree,
+            &mut self.reader,
+            &self.writer,
+            &self.cache,
+            self.duplex,
+            &actions,
+            &meta,
+            &options,
+            recorder.as_ref(),
+        )?;
         for ((path, _), outcome) in actions.push.iter().zip(&done.copied[1]) {
             if matches!(outcome, Some((SkipReason::Changed, _))) {
                 // The file no longer matched its hash: it changed during the copy, or the
@@ -678,11 +791,13 @@ impl Session {
             windows_id,
             wsl_id,
         };
-        if let Some(file) = &self.state_file {
-            // The previous state stays on disk: reconciling with it later is safe (every
-            // outcome of this round reconciles to itself), only less informed.
-            if let Err(e) = next.save(file) {
-                trace!("controller", "state not saved to {}: {e}", file.display());
+        if let Some(store) = &mut self.store {
+            let entries = journal::changes(agreed, &actions, &failed);
+            // If this fails, the intent and the progress stay on disk: the next session
+            // recovers from them (safe, only less informed), and this one writes a
+            // snapshot at its next write.
+            if let Err(e) = store.commit(first, lot, closes, &entries, &next) {
+                trace!("controller", "state not saved: {e}");
             }
         }
         self.saved = Some(next);
@@ -751,140 +866,198 @@ impl Session {
         }
         Ok(())
     }
+}
 
-    /// Sends the plan, applies the Windows steps while the peer applies the WSL ones,
-    /// transfers the files both ways, and collects one outcome per action.
-    fn execute(
-        &mut self,
-        actions: &crate::reconcile::Actions,
-        meta: &Meta,
-        options: &SyncOptions,
-    ) -> io::Result<Done> {
-        let displace: Vec<WireDisplace> = actions
-            .displace_wsl
-            .iter()
-            .map(|d| (d.path.clone(), d.expected, d.store))
-            .collect();
-        let moves: Vec<WireMove> = actions
-            .move_wsl
-            .iter()
-            .map(|m| (m.from.clone(), m.to.clone(), m.expected))
-            .collect();
-        self.writer.list(&displace)?;
-        self.writer.list(&moves)?;
-        self.writer.list(&actions.rmdir_wsl)?;
-        self.writer.list(&actions.mkdir_wsl)?;
-        self.writer.list(&actions.pull)?;
-        self.writer.list(&actions.push)?;
-        trace!(
-            "controller",
-            "sent lists: displace {}, move {}, rmdir {}, mkdir {}, pull {}, push {}",
-            displace.len(),
-            moves.len(),
-            actions.rmdir_wsl.len(),
-            actions.mkdir_wsl.len(),
-            actions.pull.len(),
-            actions.push.len()
-        );
-        let incoming = actions
-            .pull
-            .iter()
-            .map(|(p, v)| Ok((parse(p)?, *v)))
-            .collect::<io::Result<Vec<_>>>()?;
-        let outgoing = actions
-            .push
-            .iter()
-            .map(|(p, v)| Ok((parse(p)?, *v)))
-            .collect::<io::Result<Vec<_>>>()?;
-        let plan = LocalPlan {
-            displace: &actions.displace_windows,
-            moves: &actions.move_windows,
-            rmdir: &actions.rmdir_windows,
-            mkdir: &actions.mkdir_windows,
-        };
+/// Sends the plan, applies the Windows steps while the peer applies the WSL ones,
+/// transfers the files both ways, and collects one outcome per action.
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    tree: &Tree,
+    reader: &mut FrameReader,
+    writer: &SharedWriter,
+    cache: &HashCache,
+    duplex: Duplex,
+    actions: &crate::reconcile::Actions,
+    meta: &Meta,
+    options: &SyncOptions,
+    recorder: Option<&Recorder>,
+) -> io::Result<Done> {
+    let displace: Vec<WireDisplace> = actions
+        .displace_wsl
+        .iter()
+        .map(|d| (d.path.clone(), d.expected, d.store))
+        .collect();
+    let moves: Vec<WireMove> = actions
+        .move_wsl
+        .iter()
+        .map(|m| (m.from.clone(), m.to.clone(), m.expected))
+        .collect();
+    writer.list(&displace)?;
+    writer.list(&moves)?;
+    writer.list(&actions.rmdir_wsl)?;
+    writer.list(&actions.mkdir_wsl)?;
+    writer.list(&actions.pull)?;
+    writer.list(&actions.push)?;
+    trace!(
+        "controller",
+        "sent lists: displace {}, move {}, rmdir {}, mkdir {}, pull {}, push {}",
+        displace.len(),
+        moves.len(),
+        actions.rmdir_wsl.len(),
+        actions.mkdir_wsl.len(),
+        actions.pull.len(),
+        actions.push.len()
+    );
+    let incoming = actions
+        .pull
+        .iter()
+        .map(|(p, v)| Ok((parse(p)?, *v)))
+        .collect::<io::Result<Vec<_>>>()?;
+    let outgoing = actions
+        .push
+        .iter()
+        .map(|(p, v)| Ok((parse(p)?, *v)))
+        .collect::<io::Result<Vec<_>>>()?;
+    let plan = LocalPlan {
+        displace: &actions.displace_windows,
+        moves: &actions.move_windows,
+        rmdir: &actions.rmdir_windows,
+        mkdir: &actions.mkdir_windows,
+    };
 
-        let (tree, reader, writer, cache) =
-            (&self.tree, &mut self.reader, &self.writer, &self.cache);
-        let duplex = self.duplex;
-        let (applied, pulled) = std::thread::scope(|s| -> io::Result<(Applied, Vec<Outcome>)> {
-            let sender = s.spawn(|| match duplex {
-                Duplex::Full => send_files(tree, &outgoing, writer, options.workers),
-                Duplex::Half => Ok(()),
-            });
-            // The Windows steps come before the files from WSL, which may land where a
-            // file was just moved aside or a folder removed.
-            let stamp = |path: &str| cache.stamp(path);
-            let result = apply(
+    let reader = &mut *reader;
+    let (applied, pulled) = std::thread::scope(|s| -> io::Result<(Applied, Vec<Outcome>)> {
+        let sender = s.spawn(|| match duplex {
+            Duplex::Full => send_files(tree, &outgoing, writer, options.workers),
+            Duplex::Half => Ok(()),
+        });
+        // The Windows steps come before the files from WSL, which may land where a
+        // file was just moved aside or a folder removed.
+        let stamp = |path: &str| cache.stamp(path);
+        let result = apply(
+            tree,
+            meta,
+            &plan,
+            &stamp,
+            options.workers,
+            SystemTime::now(),
+        )
+        .and_then(|applied| {
+            if let Some(r) = recorder {
+                let entries = (r.early.lock().unwrap_or_else(|e| e.into_inner()))
+                    .after_apply(actions, &applied);
+                r.record(&entries);
+            }
+            tree.reset();
+            let received = receive_files(
                 tree,
-                meta,
-                &plan,
-                &stamp,
+                &incoming,
+                reader,
+                options.durability,
                 options.workers,
-                SystemTime::now(),
-            )
-            .and_then(|applied| {
-                tree.reset();
-                let received = receive_files(
-                    tree,
-                    &incoming,
-                    reader,
-                    options.durability,
-                    options.workers,
-                    &|i| {
-                        let (path, version) = &actions.pull[i];
-                        options.notify(Progress::Copied {
-                            path,
-                            to: Side::Windows,
-                            bytes: version.len,
-                        });
-                    },
-                );
-                trace!(
-                    "controller",
-                    "receive done: {:?}",
-                    received.as_ref().map(|_| ())
-                );
-                received.map(|r| (applied, r))
-            });
-            let sent = sender
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("sender thread panicked")));
-            trace!("controller", "send done: {sent:?}");
-            result.and_then(|r| sent.map(|()| r))
-        })?;
-        if duplex == Duplex::Half {
-            send_files(tree, &outgoing, writer, options.workers)?;
-            trace!("controller", "half-duplex send done");
+                &|i| {
+                    let (path, version) = &actions.pull[i];
+                    if let Some(r) = recorder {
+                        r.pulled(path);
+                    }
+                    options.notify(Progress::Copied {
+                        path,
+                        to: Side::Windows,
+                        bytes: version.len,
+                    });
+                },
+            );
+            if let Some(r) = recorder {
+                r.flush();
+            }
+            trace!(
+                "controller",
+                "receive done: {:?}",
+                received.as_ref().map(|_| ())
+            );
+            received.map(|r| (applied, r))
+        });
+        let sent = sender
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("sender thread panicked")));
+        trace!("controller", "send done: {sent:?}");
+        result.and_then(|r| sent.map(|()| r))
+    })?;
+    if duplex == Duplex::Half {
+        send_files(tree, &outgoing, writer, options.workers)?;
+        trace!("controller", "half-duplex send done");
+    }
+    let displaced: Vec<DisplaceOutcome> = reader.list(displace.len())?;
+    let moved: Vec<MoveOutcome> = reader.list(moves.len())?;
+    let rmdir: Vec<Failure> = reader.list(actions.rmdir_wsl.len())?;
+    let mkdir: Vec<Failure> = reader.list(actions.mkdir_wsl.len())?;
+    let pushed: Vec<Failure> = reader.list(actions.push.len())?;
+    trace!(
+        "controller",
+        "peer outcomes: {} displacements, {} moves, {} folder failures, {} copy failures",
+        displaced.len(),
+        moved.len(),
+        rmdir.len() + mkdir.len(),
+        pushed.len()
+    );
+    Ok(Done {
+        displaced: [
+            applied.displaced,
+            peer_displaced(displaced, &actions.displace_wsl)?,
+        ],
+        moved: [applied.moved, peer_moved(moved, moves.len())?],
+        rmdir: [
+            applied.rmdir,
+            peer_failures(rmdir, actions.rmdir_wsl.len())?,
+        ],
+        mkdir: [
+            applied.mkdir,
+            peer_failures(mkdir, actions.mkdir_wsl.len())?,
+        ],
+        copied: [pulled, peer_failures(pushed, actions.push.len())?],
+    })
+}
+
+/// Journals the targets of a round that become true on the Windows side while it runs
+/// (ADR 0016): after the Windows steps, then per copy to Windows, in batches. Not flushed
+/// to disk, and a failure only leaves the next round less informed.
+struct Recorder<'a> {
+    store: Mutex<&'a mut StateStore<FileDisk>>,
+    lot: u64,
+    early: Mutex<Early>,
+    /// Entries of published copies, not written yet.
+    pending: Mutex<Vec<Change>>,
+}
+
+impl Recorder<'_> {
+    fn record(&self, entries: &[Change]) {
+        if entries.is_empty() {
+            return;
         }
-        let displaced: Vec<DisplaceOutcome> = self.reader.list(displace.len())?;
-        let moved: Vec<MoveOutcome> = self.reader.list(moves.len())?;
-        let rmdir: Vec<Failure> = self.reader.list(actions.rmdir_wsl.len())?;
-        let mkdir: Vec<Failure> = self.reader.list(actions.mkdir_wsl.len())?;
-        let pushed: Vec<Failure> = self.reader.list(actions.push.len())?;
-        trace!(
-            "controller",
-            "peer outcomes: {} displacements, {} moves, {} folder failures, {} copy failures",
-            displaced.len(),
-            moved.len(),
-            rmdir.len() + mkdir.len(),
-            pushed.len()
-        );
-        Ok(Done {
-            displaced: [
-                applied.displaced,
-                peer_displaced(displaced, &actions.displace_wsl)?,
-            ],
-            moved: [applied.moved, peer_moved(moved, moves.len())?],
-            rmdir: [
-                applied.rmdir,
-                peer_failures(rmdir, actions.rmdir_wsl.len())?,
-            ],
-            mkdir: [
-                applied.mkdir,
-                peer_failures(mkdir, actions.mkdir_wsl.len())?,
-            ],
-            copied: [pulled, peer_failures(pushed, actions.push.len())?],
-        })
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = store.progress(self.lot, entries) {
+            trace!("controller", "progress not journaled: {e}");
+        }
+    }
+
+    fn pulled(&self, path: &str) {
+        let entry = (self.early.lock().unwrap_or_else(|e| e.into_inner())).after_pull(path);
+        let Some(entry) = entry else {
+            return;
+        };
+        let full = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.push(entry);
+            (pending.len() >= PROGRESS_BATCH).then(|| std::mem::take(&mut *pending))
+        };
+        if let Some(batch) = full {
+            self.record(&batch);
+        }
+    }
+
+    fn flush(&self) {
+        let batch = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        self.record(&batch);
     }
 }
 

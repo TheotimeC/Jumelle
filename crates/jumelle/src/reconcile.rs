@@ -219,8 +219,13 @@ pub(crate) struct Actions {
 }
 
 impl Actions {
+    /// Decided paths that both sides hold in the same state once every action succeeds,
+    /// with that state (`None`: absent), in path order.
+    pub(crate) fn settled(&self) -> &[(String, Option<Entry>)] {
+        &self.settled
+    }
+
     /// True if the round writes nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.displace_windows.is_empty()
             && self.displace_wsl.is_empty()
@@ -907,8 +912,9 @@ pub(crate) fn released_folders(
 /// previous entry (or stays absent): failed, frozen, refused, held back by the
 /// mass-deletion guard or by the direction, or outside the scope.
 ///
-/// Do not call it after an interrupted round: keeping the previous state is what makes
-/// a partial round reconcile correctly next time (ADR 0011, crash safety).
+/// Do not call it after an interrupted round: the previous state, plus the entries the
+/// journal recorded as they became true, is what makes a partial round reconcile
+/// correctly next time (ADR 0011, ADR 0016).
 pub(crate) fn next_agreed(inputs: &Inputs, actions: &Actions, failed: &HashSet<String>) -> Agreed {
     let mut next = inputs.agreed.cloned().unwrap_or_default();
     for (path, state) in &actions.settled {
