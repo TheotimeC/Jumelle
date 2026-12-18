@@ -21,7 +21,7 @@ cap-fs-ext = "3"
 # `pure` keeps SIMD (SSE4.1/AVX2 through Rust intrinsics) but needs no C compiler, so the
 # Linux peer cross-compiles from Windows with rust-lld alone.
 blake3 = { version = "1", features = ["pure"] }
-getrandom = "0.3"
+getrandom = "0.4"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
