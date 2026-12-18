@@ -73,10 +73,44 @@ cargo check --manifest-path fuzz/Cargo.toml --bins # builds the targets on stabl
 cargo test -p jumelle --features fuzzing --lib fuzzing   # sanity run of the entry points
 ```
 
+cargo-fuzz needs Linux (or macOS) and a C++ compiler for libFuzzer. From Windows, run it in
+WSL on a copy of the repository in the ext4 home (not `/mnt/c`, which is much slower):
+
+```sh
+sudo apt-get install build-essential
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain nightly
+cargo install cargo-fuzz --locked
+cargo fuzz run -O peer_round fuzz/corpus/peer_round fuzz/seeds/peer_round -- -max_total_time=600
+```
+
+`-O` builds like a release. Add `-a` from time to time for debug assertions and overflow
+checks (an arithmetic overflow on hostile input is then reported), at about a thirteenth of
+the speed on the `peer_*` targets. The first folder is the working corpus (ignored by
+git); `fuzz/seeds/<target>` holds small,
+hand-made samples (regenerate them with `JUMELLE_FUZZ_SEEDS=<absolute path>/fuzz/seeds
+cargo test -p jumelle --features fuzzing --lib write_seeds -- --ignored`). Every target
+also runs for 5 minutes each night in `.github/workflows/fuzz.yml`, which uploads any
+failing input as an artifact. Replay one with `cargo fuzz run <target> <file>` and
+minimise it with `cargo fuzz tmin <target> <file>`, then add it as a unit test in the crate
+that owns the decoder, next to the existing `fuzzing` tests. Do not commit a large
+generated corpus.
+
+### Dependency audit
+
+```sh
+cargo install cargo-deny --locked
+cargo deny check     # advisories, licences, bans, sources: see deny.toml
+```
+
+CI runs it on every change and daily (`.github/workflows/audit.yml`). An exception
+(`ignore`, `skip`, a licence `exceptions` entry) needs a `reason`.
+
 ### Real Windows ↔ WSL tests
 
 Run them from **PowerShell** on Windows (not from inside WSL, and not from Git Bash,
-which rewrites `/home/...` paths). CI cannot run them: they need WSL.
+which rewrites `/home/...` paths). CI runs the light cases nightly and on demand on a
+hosted `windows-2025` runner with WSL 2 (`.github/workflows/wsl.yml`); it is not a pull
+request check.
 
 ```powershell
 cargo peer

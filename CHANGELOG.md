@@ -3,6 +3,26 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
+## [Unreleased]
+
+### Security
+
+- Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec
+  vulnerability or unsound advisory, a yanked crate, a licence that is not compatible with
+  MIT, or a crate from outside crates.io.
+- Nightly fuzzing: every cargo-fuzz target runs for 5 minutes each night
+  (`.github/workflows/fuzz.yml`), starting from a committed seed corpus (`fuzz/seeds`).
+  Each target first ran for 10 minutes with no crash, timeout or out-of-memory input
+  (`docs/measurements/2026-12-18-fuzzing.md`).
+
+### Changed
+
+- Dependencies: cap-std and cap-fs-ext 4.0.3 (the confinement layer: no change in how paths
+  are resolved or links refused), getrandom 0.4, windows-sys 0.101. MSRV stays 1.88.
+- CI actions: checkout 7, upload-artifact 7, download-artifact 8, action-gh-release 3.
+- A nightly job runs the real Windows ↔ WSL suite on a hosted Windows runner, without its two
+  heavy cases (`.github/workflows/wsl.yml`).
+
 ## [0.3.0] - 2026-12-18
 
 ### Upgrading from 0.2

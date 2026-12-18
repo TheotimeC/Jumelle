@@ -668,7 +668,9 @@ All layers are required before a release.
    characters, non-UTF-8 names, `Makefile` + `makefile`, `CON.txt`, `a:b`, trailing dots,
    a symlink to `$HOME`, a directory swapped for a symlink during apply, hard links, FIFOs,
    paths over 260 characters, a file under an existing alpha junction.
-6. **Fuzzing** (`cargo-fuzz`): protocol decoder, path parser, journal reader.
+6. **Fuzzing** (`cargo-fuzz`): protocol decoder, path parser, journal reader. Every
+   target runs nightly in CI from a committed seed corpus (`fuzz/seeds`); a crash, timeout
+   or out-of-memory input becomes a regression test in the owning crate.
 7. **Crash loop** on a real Windows + WSL2 machine: random kills of controller, peer,
    `wsl.exe` and container during edits on both sides; after each restart verify I1 and I2.
 
@@ -682,6 +684,9 @@ All layers are required before a release.
 - Windows 10 1809+ / Windows 11; features newer than 1809 (POSIX rename semantics, extended
   directory change info) are detected at runtime with a fallback.
 - Linux kernel ≥ 5.4; `openat2` used when available (≥ 5.6).
+- Supply chain: `cargo deny check` (`deny.toml`) in CI refuses RustSec vulnerabilities and
+  unsound advisories, yanked crates, licences incompatible with MIT and any source other
+  than crates.io. Actions are pinned by commit; Dependabot proposes upgrades.
 - Suggested crates: `windows-sys`, `rustix`, `blake3`, `ignore` (gitignore matcher), `zstd` (feature-gated), `crossbeam`,
   `serde` + `postcard`, `toml`, `clap`, `thiserror`, `tracing`, `proptest`.
 
