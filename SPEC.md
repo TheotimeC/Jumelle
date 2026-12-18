@@ -5,7 +5,8 @@
 > `status.json`) describe the design, not the current command line.
 
 Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
-detection of ADR 0012 and the `restore` command of ADR 0013).
+detection of ADR 0012 and the `restore` command of ADR 0013; unreleased: the journal and
+intent log of ADR 0016).
 Implemented: the `jumelle` CLI and the library; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
@@ -16,10 +17,12 @@ create-if-absent publication with optional durability (ADR 0005); skip-and-conti
 hostile or unreadable entries (ADR 0004); gitignore exclusions; a persistent Windows hash
 cache (ADR 0009); one owner per pair through a lock file (§5); `jumelle restore` to list
 and restore kept versions on either side (ADR 0013, create-if-absent). `jumelle watch` is event-driven (§7.5): it follows changes with native
-watchers and targeted rounds that propagate edits and deletions too. Not yet implemented:
-the journal and intent log of §11 (the state is a single snapshot saved after each
-completed round), per-path conflict rules, the `resolve` and `approve` commands, and the
-daemon. The remaining guarantees and milestones below are design targets. This
+watchers and targeted rounds that propagate edits and deletions too. The state store of
+§11 (ADR 0016): a snapshot plus an append-only journal, an intent flushed before any
+round changes a side, entries recorded as the Windows side's actions land, recovery of an
+interrupted round by re-checking both sides, compaction, versioned formats with the 0.3
+snapshot migrated. Not yet implemented: per-path conflict rules, the `resolve` and
+`approve` commands, and the daemon. The remaining guarantees and milestones below are design targets. This
 document is the source of truth for scope, guarantees and architecture. When code and
 spec disagree, fix one of them in the same change and say which in the commit message.
 
@@ -540,6 +543,36 @@ The path guard, used for every write, rename, trash and conflict placement:
   journal.
 - Versioned format with explicit migrations; unknown future versions are refused.
 - Tree identity: random 128-bit id written in each root's staging area and in the state.
+
+> Implemented (ADR 0016) in `jumelle::journal` (pure) and `jumelle::state` (files), as
+> `<pair>.state` (snapshot, format 2: the format of 0.3 plus the last journal sequence it
+> includes; format 1 is read as is and rewritten at the next compaction) and
+> `<pair>.journal`. Journal records carry *agreed entries* (a path and the state both
+> sides held there), each written only once true, so any prefix of the journal is a safe
+> agreed state. Granularity: one **intent per round** (its sequence number is the lot
+> id), flushed before the plan reaches the peer and before the first Windows action; it
+> lists the entries the round records if everything succeeds and counts its actions.
+> **Progress** records (not flushed) carry the entries the Windows side completes: after
+> its displacements, moves and folder steps, then per 512 files copied to Windows. The
+> WSL side's outcomes arrive at the end of a round (protocol 4); a **commit** (not
+> flushed) records what the round settled and closes the lot. No fsync and no round trip
+> per file. Restart: a lot without a commit is open; the next full round, after the
+> identity check (I7), records each of its targets that both scans show and leaves every
+> other path at its entry, so the reconciliation redoes or undoes what remains (a version
+> moved aside whose replacement never landed is "modified against deleted" and is copied
+> again); nothing is ever moved or deleted by recovery itself (I1), and every deletion it
+> leads to passes the mass-deletion guard again (I6). Reading stops at the first torn,
+> damaged or out-of-sequence record; the next write cuts it off. Compaction runs at a
+> commit when the journal is larger than both 1 MiB and the snapshot, and no lot is
+> open; a crash between the snapshot's rename and the journal's truncation leaves records
+> the snapshot includes, which are skipped. A first sync's intent makes the replayed state
+> "none" (an interrupted first sync starts over) and its commit is a snapshot. A snapshot
+> or journal of a newer format is an error (exit code 2); a damaged snapshot reads as no
+> state. Measured cost
+> ([docs/measurements/2026-12-18-journal.md](docs/measurements/2026-12-18-journal.md)):
+> within noise everywhere except rounds applying thousands of Windows-side operations
+> (+21 % for 5 000 moves), caused by the intent's flush preceding them; options are in
+> ADR 0016.
 
 ---
 

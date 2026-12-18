@@ -8,9 +8,18 @@
 //! documented order with the real preconditions (displace or move only the expected
 //! version, move and publish without replacing, remove a folder only if empty,
 //! case-insensitive names on Windows),
-//! then `next_agreed`. Faults: a crash applies a random prefix of the actions and keeps
-//! the previous agreed state; a concurrent change lands between the scan and the apply;
-//! the agreed state is sometimes lost (reset).
+//! then `next_agreed`. The agreed state is persisted through the real journal and snapshot
+//! code ([`StateStore`] on an in-memory disk, ADR 0016): recovery of interrupted rounds,
+//! an intent before the actions, progress records for the Windows side as its actions
+//! complete, a commit or a compaction after the round. Both sides' actions interleave at
+//! random (each side keeps its order).
+//!
+//! Faults: a crash stops the round at a random point (before or after the intent is
+//! written, between any two actions, after the last action, inside the commit or the
+//! compaction), possibly cutting the journal write in progress at any byte; the state is
+//! then read back from the disk, as a restarted controller would, and the next full round
+//! recovers the interrupted lot. A concurrent change lands between the scan and the
+//! apply; the agreed state is sometimes reset (`--reset-state`).
 //!
 //! Checked after every round:
 //!
@@ -21,7 +30,11 @@
 //!   keep a folder from being removed: that folder is released from the agreed state
 //!   ([`released_folders`]), as the controller does, and reported;
 //! * **I6**: no side loses more files than the threshold unless approved;
-//! * **0.2 compatibility**: without agreed state, the files decided match `plan()`.
+//! * **0.2 compatibility**: without agreed state, the files decided match `plan()`;
+//! * **journal**: after a completed round the files read back exactly as the state in
+//!   memory; after a crash every agreed entry read back is one the path had before the
+//!   round, one the round intended, or one recovery recorded (nothing is invented), and
+//!   the entries a round records give `next_agreed`.
 //!
 //! And on a copy of the world, with no more outside changes:
 //!
@@ -37,15 +50,20 @@
 
 use crate::{
     Direction, Side, SkipReason, Skipped,
-    apply::NOT_EMPTY,
+    apply::{Applied, NOT_EMPTY},
+    journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
+    protocol::{DisplaceReply, MoveReply},
+    reconcile::Entry,
     reconcile::{
         Actions, Agreed, Displace, Inputs, MassDelete, Move, Policy, SideView, Store, next_agreed,
         reconcile, released_folders,
     },
     scan::Manifest,
     scope::{Pending, Scope},
-    settle::KEPT_FOLDER,
+    settle::{KEPT_FOLDER, View},
+    state::{MemDisk, Saved, StateStore},
+    transfer::Outcome,
     tree::Version,
 };
 use std::{
@@ -70,6 +88,15 @@ struct Stats {
     refused_concurrent: AtomicUsize,
     one_sided_checked: AtomicUsize,
     released: AtomicUsize,
+    /// Crashes by point: before the first action (recovery or intent write), during the
+    /// apply, after the last action (commit or compaction).
+    crash_early: AtomicUsize,
+    crash_apply: AtomicUsize,
+    crash_commit: AtomicUsize,
+    torn: AtomicUsize,
+    lots_recovered: AtomicUsize,
+    entries_recovered: AtomicUsize,
+    progress_records: AtomicUsize,
 }
 
 static STATS: Stats = Stats {
@@ -86,7 +113,34 @@ static STATS: Stats = Stats {
     refused_concurrent: AtomicUsize::new(0),
     one_sided_checked: AtomicUsize::new(0),
     released: AtomicUsize::new(0),
+    crash_early: AtomicUsize::new(0),
+    crash_apply: AtomicUsize::new(0),
+    crash_commit: AtomicUsize::new(0),
+    torn: AtomicUsize::new(0),
+    lots_recovered: AtomicUsize::new(0),
+    entries_recovered: AtomicUsize::new(0),
+    progress_records: AtomicUsize::new(0),
 };
+
+/// The tree identities of the simulated roots.
+const IDS: ([u8; 16], [u8; 16]) = ([1; 16], [2; 16]);
+
+fn saved(agreed: Agreed) -> Saved {
+    Saved {
+        agreed,
+        windows_id: IDS.0,
+        wsl_id: IDS.1,
+    }
+}
+
+fn agreed_state(agreed: Option<&Agreed>, path: &str) -> Option<Entry> {
+    let agreed = agreed?;
+    match agreed.files.get(path) {
+        Some(v) => Some(Entry::File(*v)),
+        None if agreed.dirs.contains(path) => Some(Entry::Dir),
+        None => None,
+    }
+}
 
 fn count(counter: &AtomicUsize, n: usize) {
     counter.fetch_add(n, Relaxed);
@@ -270,9 +324,13 @@ impl ModelSide {
         (files, dirs)
     }
 
-    fn derived_dirs(&self) -> BTreeSet<String> {
+    /// The folders of the files `protection` does not cover: a folder that holds only
+    /// protected files is still created on the other side, which `plan()` (files only)
+    /// does not model.
+    fn dirs_of_unprotected(&self, protection: &Protection) -> BTreeSet<String> {
         self.files
             .keys()
+            .filter(|p| !protection.covers(p))
             .flat_map(|p| ancestors(p).map(str::to_owned))
             .collect()
     }
@@ -420,7 +478,14 @@ fn toggle_case(path: &str) -> String {
 struct World {
     w: ModelSide,
     l: ModelSide,
+    /// The agreed state of the running controller.
     agreed: Option<Agreed>,
+    /// Its snapshot and journal, on a simulated disk.
+    store: StateStore<MemDisk>,
+    /// Interrupted lots read back after a crash, recovered by the next full round.
+    open: Vec<OpenLot>,
+    /// Progress entries buffered before a write (the controller uses 512).
+    progress_batch: usize,
     policy: Policy,
     protection: Rc<Protection>,
     mass: MassDelete,
@@ -478,6 +543,14 @@ impl World {
             },
             l: ModelSide::default(),
             agreed: None,
+            store: {
+                let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+                // Small, so that compactions happen often.
+                store.compact_at = rng.below(4000) as u64;
+                store
+            },
+            open: Vec::new(),
+            progress_batch: 1 + rng.below(3),
             policy,
             protection: Rc::new(Protection::new(&["jumelle.toml"]).unwrap()),
             mass: MassDelete {
@@ -717,6 +790,30 @@ impl World {
         // The scan consumes the hints; a crash before the state is saved keeps them.
         let old_hints = std::mem::take(&mut self.hints);
         let ((wf, wd), (lf, ld)) = (self.w.view(scope.as_ref()), self.l.view(scope.as_ref()));
+        // What the disk holds before the round (after a reset, the state forgotten in
+        // memory is still there until the round writes).
+        let on_disk = self.read_back()?.0;
+        let before = self.agreed.clone();
+        // Recovery of interrupted lots, after full scans (as the controller does).
+        let mut recovered: Vec<Change> = Vec::new();
+        let mut closes = 0;
+        if scope.is_none()
+            && let (Some(last), Some(agreed)) = (self.open.last(), self.agreed.as_mut())
+        {
+            closes = last.lot;
+            let view = |files: &Manifest, dirs: &BTreeSet<String>| View {
+                files: files.clone(),
+                dirs: dirs.clone(),
+            };
+            recovered = journal::recover(&self.open, agreed, &view(&wf, &wd), &view(&lf, &ld));
+            count(&STATS.lots_recovered, self.open.len());
+            count(&STATS.entries_recovered, recovered.len());
+            self.log.push(format!(
+                "  recovered {:?}: {recovered:?}",
+                self.open.iter().map(|l| l.lot).collect::<Vec<_>>()
+            ));
+            self.open.clear();
+        }
         let agreed = self.agreed.clone();
         let protection = Rc::clone(&self.protection);
         let inputs = Inputs {
@@ -765,8 +862,8 @@ impl World {
 
         if scope.is_none()
             && self.agreed.is_none()
-            && wd == self.w.derived_dirs()
-            && ld == self.l.derived_dirs()
+            && wd == self.w.dirs_of_unprotected(&protection)
+            && ld == self.l.dirs_of_unprotected(&protection)
         {
             let p = plan(&wf, &lf, round.direction, &protection);
             count(&STATS.first_sync_compared, 1);
@@ -821,24 +918,60 @@ impl World {
             return Err("displacement or move without agreed state".into());
         }
 
+        // The journal, as the controller writes it: recovery, then the intent before any
+        // action. A crash may hit any write or fall between any two actions.
+        let total = action_count(&actions);
+        if round.crash {
+            let events = total + 3 + actions.pull.len() / self.progress_batch;
+            let disk = self.store.disk_mut();
+            disk.crash_in = Some(rng.below(events + 1));
+            disk.tear = rng.next();
+        }
+        let first = agreed.is_none();
+        let targets = if first {
+            Vec::new()
+        } else {
+            journal::changes(agreed.as_ref(), &actions, &HashSet::new())
+        };
+        let (mut early, now) = Early::new(&actions, &targets);
+        let mut crash: Option<&AtomicUsize> = None;
+        if self.store.progress(closes, &recovered).is_err() {
+            crash = Some(&STATS.crash_early);
+        }
+        let mut lot = None;
+        if crash.is_none() && total > 0 {
+            let intent = Intent {
+                first,
+                mass_approved: round.allow,
+                summary: Summary::of(&actions),
+                targets: targets.clone(),
+            };
+            match self
+                .store
+                .begin(agreed.clone().map(saved).as_ref(), &intent, &now)
+            {
+                Ok(l) => lot = Some(l),
+                Err(_) => crash = Some(&STATS.crash_early),
+            }
+        }
+
         if round.concurrent {
             let windows = rng.chance(50);
             self.outside(rng, windows);
             self.log.push("  (concurrent with the round)".into());
         }
         let strict = !round.concurrent;
-        let total = action_count(&actions);
-        let limit = if round.crash {
-            rng.below(total + 1)
+        let tracker = (lot.is_some() && !first).then_some(&mut early);
+        let outcome = if crash.is_some() {
+            None
         } else {
-            total
-        };
-        let (failed, reported) = self.apply(&actions, limit, strict).map_err(|e| {
-            let ids = |m: &Manifest| -> Vec<(String, u64)> {
-                m.iter().map(|(p, v)| (p.clone(), v.len)).collect()
-            };
-            format!(
-                "{e}
+            self.apply(&actions, strict, rng, tracker, lot.unwrap_or(0))
+                .map_err(|e| {
+                    let ids = |m: &Manifest| -> Vec<(String, u64)> {
+                        m.iter().map(|(p, v)| (p.clone(), v.len)).collect()
+                    };
+                    format!(
+                        "{e}
  scope {:?}
  real windows {:?} {:?}
  real wsl {:?} {:?}
@@ -846,49 +979,75 @@ impl World {
  wsl {:?} {:?}
  agreed {:?}
  actions {:?}",
-                scope,
-                self.w.files,
-                self.w.dirs,
-                self.l.files,
-                self.l.dirs,
-                ids(&wf),
-                wd,
-                ids(&lf),
-                ld,
-                agreed.as_ref().map(|a| (ids(&a.files), &a.dirs)),
-                (
-                    &actions.displace_windows,
-                    &actions.displace_wsl,
-                    &actions.move_windows,
-                    &actions.move_wsl,
-                    &actions.rmdir_windows,
-                    &actions.rmdir_wsl,
-                    &actions.mkdir_windows,
-                    &actions.mkdir_wsl,
-                    ids(&actions.pull.iter().cloned().collect()),
-                    ids(&actions.push.iter().cloned().collect()),
-                    &actions.skipped
-                ),
-            )
-        })?;
-        count(&STATS.crashes, usize::from(round.crash));
-        // Reported as the controller does (a released folder only this once).
-        actions.skipped.extend(reported);
-        count(&STATS.refused_concurrent, failed.len());
+                        scope,
+                        self.w.files,
+                        self.w.dirs,
+                        self.l.files,
+                        self.l.dirs,
+                        ids(&wf),
+                        wd,
+                        ids(&lf),
+                        ld,
+                        agreed.as_ref().map(|a| (ids(&a.files), &a.dirs)),
+                        (
+                            &actions.displace_windows,
+                            &actions.displace_wsl,
+                            &actions.move_windows,
+                            &actions.move_wsl,
+                            &actions.rmdir_windows,
+                            &actions.rmdir_wsl,
+                            &actions.mkdir_windows,
+                            &actions.mkdir_wsl,
+                            ids(&actions.pull.iter().cloned().collect()),
+                            ids(&actions.push.iter().cloned().collect()),
+                            &actions.skipped
+                        ),
+                    )
+                })?
+        };
+        if outcome.is_none() && crash.is_none() {
+            crash = Some(&STATS.crash_apply);
+        }
+        let mut next = None;
+        let mut failed = HashSet::new();
+        if let Some((done_failed, reported)) = outcome {
+            failed = done_failed;
+            // Reported as the controller does (a released folder only this once).
+            actions.skipped.extend(reported);
+            count(&STATS.refused_concurrent, failed.len());
+            let entries = journal::changes(agreed.as_ref(), &actions, &failed);
+            let n = next_agreed(&inputs, &actions, &failed);
+            let mut check = agreed.clone().unwrap_or_default();
+            journal::apply(&mut check, &entries);
+            if check != n {
+                return Err(format!(
+                    "journal: the round's entries {entries:?} do not give next_agreed"
+                ));
+            }
+            if self
+                .store
+                .commit(first, lot, closes, &entries, &saved(n.clone()))
+                .is_err()
+            {
+                crash = Some(&STATS.crash_commit);
+            }
+            next = Some(n);
+        }
+        self.store.disk_mut().crash_in = None;
         self.log.push(format!(
-            "round {:?}{} allow={} crash={} -> {} actions{}{}",
+            "round {:?}{} allow={} -> {} actions, lot {lot:?}{}{}",
             round.direction,
             match &scope {
                 Some(s) => format!(" scope {:?} {:?}", s.shallow, s.deep),
                 None => String::new(),
             },
             round.allow,
-            round.crash,
             total,
-            if round.crash {
-                format!(" (crashed after {limit})")
-            } else {
-                String::new()
+            match crash {
+                Some(c) if std::ptr::eq(c, &STATS.crash_early) => " (crashed before the actions)",
+                Some(c) if std::ptr::eq(c, &STATS.crash_apply) => " (crashed during the apply)",
+                Some(_) => " (crashed after the actions)",
+                None => "",
             },
             if failed.is_empty() {
                 String::new()
@@ -896,17 +1055,88 @@ impl World {
                 format!(" failed {failed:?}")
             }
         ));
-        if round.crash {
-            self.hints.merge(&old_hints);
-        } else {
-            self.agreed = Some(next_agreed(&inputs, &actions, &failed));
+        match crash {
+            Some(point) => {
+                count(&STATS.crashes, 1);
+                count(point, 1);
+                self.hints.merge(&old_hints);
+                // A restarted controller reads the state back from the disk.
+                let (back, open, store, torn) = self.read_back()?;
+                count(&STATS.torn, usize::from(torn));
+                check_read_back(
+                    back.as_ref(),
+                    first,
+                    [on_disk.as_ref(), before.as_ref()],
+                    &targets,
+                    &recovered,
+                    next.as_ref(),
+                )?;
+                self.log.push(format!(
+                    "  read back: open lots {:?}",
+                    open.iter().map(|l| l.lot).collect::<Vec<_>>()
+                ));
+                self.agreed = back;
+                self.open = open;
+                self.store = store;
+            }
+            None => {
+                self.agreed = next;
+                let (back, open, store, _) = self.read_back()?;
+                if back != self.agreed {
+                    return Err(format!(
+                        "journal: read back {back:?}, in memory {:?}",
+                        self.agreed
+                    ));
+                }
+                let lots = |o: &[OpenLot]| o.iter().map(|l| l.lot).collect::<Vec<_>>();
+                if lots(&open) != lots(&self.open) {
+                    return Err(format!(
+                        "journal: open lots read back {:?}, in memory {:?}",
+                        lots(&open),
+                        lots(&self.open)
+                    ));
+                }
+                // Sometimes the controller restarts between rounds.
+                if rng.chance(20) {
+                    self.store = store;
+                }
+            }
         }
         self.w.check_no_loss("windows")?;
         self.l.check_no_loss("wsl")?;
-        if !round.crash && !round.concurrent && round.direction == Direction::Both {
+        if crash.is_none() && !round.concurrent && round.direction == Direction::Both {
             self.check_conflict_winners(&actions, &wf, &lf, agreed.is_none())?;
         }
         Ok(actions)
+    }
+
+    /// Reads the state back from the simulated disk, as a restarted controller would:
+    /// the agreed state, the open lots, a store to continue with, and whether something
+    /// was ignored (a torn or damaged tail).
+    fn read_back(&self) -> Result<ReadBack, String> {
+        let mut disk = self.store.clone().into_disk();
+        disk.crash_in = None;
+        let (mut store, loaded) =
+            StateStore::open(disk).map_err(|e| format!("journal: state unreadable: {e}"))?;
+        store.compact_at = self.store.compact_at;
+        if let Some(s) = &loaded.saved
+            && (s.windows_id, s.wsl_id) != IDS
+        {
+            return Err("journal: tree identities changed".into());
+        }
+        let torn = loaded.note.is_some();
+        Ok((loaded.saved.map(|s| s.agreed), loaded.open, store, torn))
+    }
+
+    /// `--reset-state`: no agreed state in memory; the files are only replaced by the
+    /// next round's writes.
+    fn reset_state(&mut self) {
+        let compact_at = self.store.compact_at;
+        let disk = self.store.clone().into_disk();
+        self.store = StateStore::open_fresh(disk).unwrap();
+        self.store.compact_at = compact_at;
+        self.agreed = None;
+        self.open.clear();
     }
 
     /// A file conflict decided by the policy leaves the winner on both sides and the
@@ -961,13 +1191,18 @@ impl World {
         Ok(())
     }
 
-    /// Applies the first `limit` actions in the documented order.
+    /// Applies the actions in the documented order on each side, the two sides
+    /// interleaved at random (they run concurrently), and journals the Windows side's
+    /// progress like the controller: once its steps before copies are done, then per
+    /// batch of copies to Windows. `Ok(None)`: a crash stopped it.
     fn apply(
         &mut self,
         a: &Actions,
-        limit: usize,
         strict: bool,
-    ) -> Result<(HashSet<String>, Vec<Skipped>), String> {
+        rng: &mut Rng,
+        mut tracker: Option<&mut Early>,
+        lot: u64,
+    ) -> Result<Option<Executed>, String> {
         enum Op<'a> {
             Displace(bool, &'a Displace),
             Move(bool, &'a Move),
@@ -975,32 +1210,62 @@ impl World {
             Mkdir(bool, &'a str),
             Publish(bool, &'a str, &'a Version),
         }
-        let ops = (a.displace_windows.iter().map(|d| Op::Displace(true, d)))
-            .chain(a.displace_wsl.iter().map(|d| Op::Displace(false, d)))
-            .chain(a.move_windows.iter().map(|m| Op::Move(true, m)))
-            .chain(a.move_wsl.iter().map(|m| Op::Move(false, m)))
-            .chain(
-                a.rmdir_windows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| Op::Rmdir(true, i, p)),
-            )
-            .chain(
-                a.rmdir_wsl
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| Op::Rmdir(false, i, p)),
-            )
-            .chain(a.mkdir_windows.iter().map(|p| Op::Mkdir(true, p)))
-            .chain(a.mkdir_wsl.iter().map(|p| Op::Mkdir(false, p)))
-            .chain(a.pull.iter().map(|(p, v)| Op::Publish(true, p, v)))
-            .chain(a.push.iter().map(|(p, v)| Op::Publish(false, p, v)));
+        let side_ops = |w: bool| -> Vec<Op> {
+            let (displace, moves, rmdir, mkdir, copies) = if w {
+                (
+                    &a.displace_windows,
+                    &a.move_windows,
+                    &a.rmdir_windows,
+                    &a.mkdir_windows,
+                    &a.pull,
+                )
+            } else {
+                (
+                    &a.displace_wsl,
+                    &a.move_wsl,
+                    &a.rmdir_wsl,
+                    &a.mkdir_wsl,
+                    &a.push,
+                )
+            };
+            (displace.iter().map(|d| Op::Displace(w, d)))
+                .chain(moves.iter().map(|m| Op::Move(w, m)))
+                .chain(rmdir.iter().enumerate().map(|(i, p)| Op::Rmdir(w, i, p)))
+                .chain(mkdir.iter().map(|p| Op::Mkdir(w, p)))
+                .chain(copies.iter().map(|(p, v)| Op::Publish(w, p, v)))
+                .collect()
+        };
+        let (mut windows_ops, mut wsl_ops) =
+            (side_ops(true).into_iter(), side_ops(false).into_iter());
+        let mut ops = Vec::new();
+        loop {
+            let op = if rng.chance(50) {
+                windows_ops.next().or_else(|| wsl_ops.next())
+            } else {
+                wsl_ops.next().or_else(|| windows_ops.next())
+            };
+            match op {
+                Some(op) => ops.push(op),
+                None => break,
+            }
+        }
+        let structural = a.displace_windows.len()
+            + a.move_windows.len()
+            + a.rmdir_windows.len()
+            + a.mkdir_windows.len();
+        // Outcomes of the Windows steps, as `apply` returns them to the controller.
+        let mut applied = Applied::default();
+        let mut pending: Vec<Change> = Vec::new();
+        let mut pulls_left = a.pull.len();
         let mut failed = HashSet::new();
         // Per side (`[windows, wsl]`): removals refused because the folder is not empty.
         let mut not_empty: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
         // What the controller reports for the failures that hidden entries cause.
         let mut reported = Vec::new();
-        for op in ops.take(limit) {
+        for op in ops {
+            if self.store.disk_mut().tick() {
+                return Ok(None);
+            }
             let windows = match op {
                 Op::Displace(w, _)
                 | Op::Move(w, _)
@@ -1026,7 +1291,36 @@ impl World {
                 Op::Mkdir(w, p) => (p, self.side(w).mkdir(p)),
                 Op::Publish(w, p, v) => (p, self.side(w).publish(p, v)),
             };
-            if let Err(e) = result {
+            if windows {
+                let outcome: Outcome = result
+                    .as_ref()
+                    .err()
+                    .map(|e| (SkipReason::Changed, e.clone()));
+                match op {
+                    Op::Displace(..) => applied.displaced.push(match &result {
+                        Ok(()) => DisplaceReply::Moved(String::new()),
+                        Err(e) => DisplaceReply::Failed(SkipReason::Changed, e.clone()),
+                    }),
+                    Op::Move(..) => applied.moved.push(match &result {
+                        Ok(()) => MoveReply::Moved,
+                        Err(e) => MoveReply::Failed(SkipReason::Changed, e.clone()),
+                    }),
+                    Op::Rmdir(..) => applied.rmdir.push(outcome),
+                    Op::Mkdir(..) => applied.mkdir.push(outcome),
+                    Op::Publish(..) => {
+                        pulls_left -= 1;
+                        if result.is_ok()
+                            && let Some(entry) = tracker.as_ref().and_then(|t| t.after_pull(path))
+                        {
+                            pending.push(entry);
+                        }
+                    }
+                }
+            }
+            'refused: {
+                let Err(e) = result else {
+                    break 'refused;
+                };
                 let s = usize::from(!windows);
                 let list = if windows {
                     &a.rmdir_windows
@@ -1042,7 +1336,7 @@ impl World {
                         return Err(format!("planned action refused: {e}"));
                     }
                     not_empty[s].push(i);
-                    continue;
+                    break 'refused;
                 }
                 // Planned at or below a folder that stays (in any spelling on Windows).
                 let kept = not_empty[s].iter().any(|&i| {
@@ -1063,6 +1357,37 @@ impl World {
                     ));
                 }
                 failed.insert(path.to_owned());
+            }
+            // The controller's progress records.
+            let Some(t) = tracker.as_deref_mut() else {
+                continue;
+            };
+            let done = applied.displaced.len()
+                + applied.moved.len()
+                + applied.rmdir.len()
+                + applied.mkdir.len();
+            if windows && structural > 0 && done == structural && !matches!(op, Op::Publish(..)) {
+                let entries = t.after_apply(a, &applied);
+                if !entries.is_empty() {
+                    count(&STATS.progress_records, 1);
+                    if self.store.progress(lot, &entries).is_err() {
+                        return Ok(None);
+                    }
+                }
+            }
+            if windows
+                && matches!(op, Op::Publish(..))
+                && (pending.len() >= self.progress_batch
+                    || (pulls_left == 0 && !pending.is_empty()))
+            {
+                count(&STATS.progress_records, 1);
+                if self
+                    .store
+                    .progress(lot, &std::mem::take(&mut pending))
+                    .is_err()
+                {
+                    return Ok(None);
+                }
             }
         }
         // As the controller does (`settle`): release what only hidden entries keep.
@@ -1087,7 +1412,7 @@ impl World {
             }
         }
         count(&STATS.released, released);
-        Ok((failed, reported))
+        Ok(Some((failed, reported)))
     }
 
     /// Paths both trees may differ on, from a round's report.
@@ -1146,6 +1471,67 @@ impl World {
             && agreed.dirs == self.l.dirs
     }
 }
+
+/// After a crash, every agreed entry read back must be one the path had before the round
+/// (in memory or on disk), one the round intended, or one recovery recorded: the journal
+/// invents nothing. A first sync reads back as no state, or the state on disk before it,
+/// or the round's complete result.
+fn check_read_back(
+    back: Option<&Agreed>,
+    first: bool,
+    before: [Option<&Agreed>; 2],
+    targets: &[Change],
+    recovered: &[Change],
+    next: Option<&Agreed>,
+) -> Result<(), String> {
+    if first {
+        return if back.is_none() || back == before[0] || back == next {
+            Ok(())
+        } else {
+            Err(format!(
+                "journal: an interrupted first sync read back as {back:?}"
+            ))
+        };
+    }
+    let Some(back) = back else {
+        return if before[0].is_none() {
+            Ok(())
+        } else {
+            Err("journal: the agreed state was lost".into())
+        };
+    };
+    let targets: BTreeMap<&str, Option<Entry>> =
+        targets.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let recovered: BTreeMap<&str, Option<Entry>> =
+        recovered.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    let mut paths: BTreeSet<&str> = back
+        .files
+        .keys()
+        .chain(&back.dirs)
+        .map(String::as_str)
+        .collect();
+    for a in before.into_iter().flatten() {
+        paths.extend(a.files.keys().chain(&a.dirs).map(String::as_str));
+    }
+    for path in paths {
+        let now = agreed_state(Some(back), path);
+        let allowed = before.iter().any(|a| agreed_state(*a, path) == now)
+            || targets.get(path) == Some(&now)
+            || recovered.get(path) == Some(&now);
+        if !allowed {
+            return Err(format!(
+                "journal: {path} read back as {now:?}, never intended"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a restarted controller reads: agreed state, open lots, a store to continue with,
+/// and whether something was ignored.
+type ReadBack = (Option<Agreed>, Vec<OpenLot>, StateStore<MemDisk>, bool);
+/// What an apply that ran to its end gives: the failed paths and what to report.
+type Executed = (HashSet<String>, Vec<Skipped>);
 
 type SideSnapshot = (BTreeMap<String, u32>, BTreeSet<String>, usize, usize);
 type Snapshot = (SideSnapshot, SideSnapshot, Option<Agreed>);
@@ -1275,8 +1661,8 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             }
         }
         if rng.chance(2) {
-            world.agreed = None;
-            world.log.push("-- agreed state lost".into());
+            world.reset_state();
+            world.log.push("-- agreed state reset".into());
         }
         let direction = match rng.below(10) {
             0 => Direction::ToWsl,
@@ -1325,8 +1711,10 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     eprintln!(
         "reconcile sim: {} rounds ({} compared with plan), {} actions, {} trashed, \
          {} to conflicts, {} moves, {} folder removals, {} conflicts, {} held by the mass guard, \
-         {} crashes, {} actions refused under concurrent changes, {} one-sided checks, \
-         {} folders released",
+         {} crashes ({} before the actions, {} during the apply, {} after them), \
+         {} torn or damaged journals read back, {} lots recovered ({} entries), \
+         {} progress records, {} actions refused under concurrent changes, \
+         {} one-sided checks, {} folders released",
         n(&s.rounds),
         n(&s.first_sync_compared),
         n(&s.actions),
@@ -1337,6 +1725,13 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.conflicts),
         n(&s.mass_held),
         n(&s.crashes),
+        n(&s.crash_early),
+        n(&s.crash_apply),
+        n(&s.crash_commit),
+        n(&s.torn),
+        n(&s.lots_recovered),
+        n(&s.entries_recovered),
+        n(&s.progress_records),
         n(&s.refused_concurrent),
         n(&s.one_sided_checked),
         n(&s.released),

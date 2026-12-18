@@ -17,6 +17,21 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Changed
 
+- The agreed state is now a snapshot plus a journal (ADR 0016): `<pair>.state` (format 2)
+  and a new `<pair>.journal` in the state folder. Each sync writes and flushes an intent
+  before it changes either side, records changes as they land and ends with a commit, so
+  a sync killed part-way (or after a power cut) is recovered by the next one, which
+  re-checks both folders instead of forgetting what was done: changes made after the
+  interruption are no longer mistaken for conflicts. A round that changes nothing no
+  longer rewrites the state, and a round that changes a few files writes a few records
+  instead of the whole state.
+- The 0.3 state is migrated automatically: it is read as it is and rewritten in format 2
+  at the first compaction; no `--reset-state` needed. Going back to 0.3 afterwards makes
+  the next 0.3 sync a first sync (nothing deleted).
+- A state written by a newer Jumelle is refused with an error (exit code 2) naming the
+  file, instead of being read as "no state"; `--reset-state` starts over.
+- If the intent cannot be written (disk full, permissions), the sync stops before
+  changing anything (exit code 2).
 - Dependencies: cap-std and cap-fs-ext 4.0.3 (the confinement layer: no change in how paths
   are resolved or links refused), getrandom 0.4, windows-sys 0.101. MSRV stays 1.88.
 - CI actions: checkout 7, upload-artifact 7, download-artifact 8, action-gh-release 3.
