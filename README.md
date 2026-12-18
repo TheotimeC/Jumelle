@@ -85,6 +85,8 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
   reported and skipped; the rest of the tree still syncs.
 - ⚙️ **Configurable.** A `jumelle.toml`, gitignore-style exclusions, one-way modes,
   durability, size and entry limits, worker count, JSON output, and a Rust library API.
+- 📡 **Observable.** Each pair has a `status.json` (state, conflicts, blocked paths, a
+  heartbeat) and an optional `events.jsonl` for UIs and scripts; `jumelle status` reads it.
 
 ## 📖 Contents
 
@@ -93,6 +95,7 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 - [Configuration](#%EF%B8%8F-configuration)
 - [What a sync does](#-what-a-sync-does)
 - [Restore a file](#%EF%B8%8F-restore-a-file)
+- [Status for UIs and scripts](#-status-for-uis-and-scripts)
 - [Use it as a library](#-use-it-as-a-library)
 - [Performance](#-performance)
 - [Troubleshooting](#-troubleshooting)
@@ -150,6 +153,7 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle doctor` | Checks WSL, the peer version (an older protocol fails with the `install-peer` hint), both folders and runs a dry-run sync. |
 | `jumelle restore --list [PATH-PREFIX]` | Lists the versions kept in `.jumelle/trash` and `.jumelle/conflicts` on both sides, newest first, with an ID for each. |
 | `jumelle restore <ID\|PATH> [--to NEW-PATH]` | Puts a kept version back on its side, without replacing anything ([details](#%EF%B8%8F-restore-a-file)). |
+| `jumelle status [--json]` | What the running (or last) `sync`/`watch` of the pair reports: state, last round, conflicts, blocked paths, held deletions. Reads a file only. Exit code `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status ([details](#-status-for-uis-and-scripts)). |
 
 Common flags for `sync`, `watch` and `doctor` (`restore` takes the folder, `--config`,
 `--distro`, `--peer`, `--transport` and `--json` ones):
@@ -164,6 +168,7 @@ Common flags for `sync`, `watch` and `doctor` (`restore` takes the folder, `--co
 | `-i, --ignore PATTERN` | Extra exclusion, gitignore syntax (repeatable). |
 | `--fast` | Skip power-loss flushes (see [durability](#durability)). |
 | `--json` | Machine-readable report on stdout. |
+| `--events` | Also append events to the pair's `events.jsonl` ([details](#-status-for-uis-and-scripts)). |
 | `-v, --verbose` / `-q, --quiet` | Every path / nothing when in sync. |
 | `-d, --distro NAME` | WSL distribution (default: the WSL default). |
 | `--max-file-size 2GiB`, `--max-entries N`, `--workers N` | Limits and parallelism. |
@@ -200,6 +205,12 @@ debounce = "100ms"                    # quiet time after the last change
 max-delay = "1s"                      # longest wait after the first change of a burst
 rescan = "5m"                         # full scan this often; "never" to disable
 interval = "2s"                       # poll interval without events
+
+[status]
+events = false                        # true: write events.jsonl (or --events)
+events-max-size = "8MiB"              # rotate events.jsonl above this size
+events-keep = 3                       # rotated files kept
+heartbeat = "5s"                      # status.json rewritten at least this often (max 5s)
 ```
 
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
@@ -364,6 +375,36 @@ jumelle restore src/lib.rs --to src/lib.old.rs
 - An ID can exist on both sides: add `--side windows` or `--side wsl`. A path kept on both
   sides also needs `--side` (times from the two sides are never compared).
 - `--json` prints the list or the result as JSON. Exit code `0` done, `2` error.
+
+## 📡 Status for UIs and scripts
+
+While `jumelle sync` or `jumelle watch` runs, it keeps a `status.json` for its pair next to
+the pair's state (`%LOCALAPPDATA%\jumelle\state\<pair>.status.json`): the state
+(`synced`, `syncing`, `pending`, `conflict`, `error`, `offline`), the last and current
+round, conflicts with ids, blocked paths with their reasons, deletions held by the
+mass-deletion guard, and a heartbeat rewritten at least every 5 s. With `--events` (or
+`[status] events = true`) it also appends one JSON line per round, conflict, blocked path,
+held deletion, peer connection or loss and error to `<pair>.events.jsonl`, rotated by size.
+
+```text
+> jumelle status
+pending: watch (pid 18244), updated 2 s ago
+pair: C:\work\app <-> Ubuntu:~/app
+last round: 2026-12-18T09:31:00.398Z (148 ms, changes, targeted), ok: copied 0 to Windows, 2 to WSL; deleted 0/0; moved 0/0; 0 conflict(s) resolved
+files: 1250 on Windows, 1250 in WSL
+blocked (1):
+  node_modules/.bin/tsc (WSL): Symlink (symbolic link or reparse point)
+status file: C:\Users\me\AppData\Local\jumelle\state\0f3a….status.json
+```
+
+- `jumelle status --json` prints the same document; `state` is what you should show, and
+  `recorded_state` what the session wrote.
+- A session that stopped, crashed or whose heartbeat is older than three intervals is
+  `offline`; after a one-shot `jumelle sync`, its result stays in `recorded_state`.
+- Paths from WSL are capped and control characters escaped in both files, so printing
+  them is safe.
+- The schema is versioned and only grows; see
+  [docs/status-and-events.md](docs/status-and-events.md) before writing a reader.
 
 ## 📦 Use it as a library
 

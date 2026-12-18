@@ -1,12 +1,12 @@
 # Jumelle — Specification v0.1
 
 > Jumelle ships a Rust library and the `jumelle` command (ADRs 0003 and 0006). Commands in
-> the target CLI and config examples of §12 that do not exist yet (`jumelle run`, the daemon,
-> `status.json`) describe the design, not the current command line.
+> the target CLI and config examples of §12 that do not exist yet (`jumelle run`, the daemon)
+> describe the design, not the current command line.
 
 Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
 detection of ADR 0012 and the `restore` command of ADR 0013; unreleased: the journal and
-intent log of ADR 0016).
+intent log of ADR 0016; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018).
 Implemented: the `jumelle` CLI and the library; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
@@ -21,7 +21,8 @@ watchers and targeted rounds that propagate edits and deletions too. The state s
 §11 (ADR 0016): a snapshot plus an append-only journal, an intent flushed before any
 round changes a side, entries recorded as the Windows side's actions land, recovery of an
 interrupted round by re-checking both sides, compaction, versioned formats with the 0.3
-snapshot migrated. Not yet implemented: per-path conflict rules, the `resolve` and
+snapshot migrated. Status and events (§12.3, ADR 0018): `status.json` per pair with a
+heartbeat, optional rotated `events.jsonl`, and `jumelle status [--json]`. Not yet implemented: per-path conflict rules, the `resolve` and
 `approve` commands, and the daemon. The remaining guarantees and milestones below are design targets. This
 document is the source of truth for scope, guarantees and architecture. When code and
 spec disagree, fix one of them in the same change and say which in the commit message.
@@ -601,6 +602,11 @@ Jumelle peer --root <path> [--staging <path>]   (run by the transport on Linux)
 
 Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 
+> Implemented today: `sync`, `watch`, `init`, `install-peer`, `doctor`, `restore`, and
+> `jumelle status [--json]` (ADR 0018), which reads the pair's `status.json` without the
+> daemon (no lock, no peer); exit code 0 synced, 1 syncing, pending, conflict or offline,
+> 2 error or no readable status.
+
 ### 12.2 Config (`jumelle.toml`)
 
 ```toml
@@ -644,6 +650,28 @@ compression = "auto"
 - `events.jsonl` (optional, append-only, rotated): one JSON object per notable event
   (cycle, conflict, blocked path, guard triggered, peer restarted).
 - A UI must treat a heartbeat older than 3× the interval as `offline`.
+
+> Implemented (ADR 0018, schema 1, reference in
+> [docs/status-and-events.md](docs/status-and-events.md)) by `jumelle::status`: a
+> `Reporter` that `sync` and `watch` attach once they hold the pair lock, writing from its
+> own thread, so rounds do no reporting I/O. `<pair>.status.json` sits next to
+> `<pair>.state` and is replaced atomically (temporary file, rename; not fsynced) after
+> each round, after 0.5 s of a running round (copy progress in `current_cycle`), on
+> connection and failure, and at least every heartbeat (default and maximum 5 s,
+> `[status] heartbeat`). The written `state` is derived from engine facts alone, first
+> rule first: round running → `syncing`; lost connection → `offline`; other failure →
+> `error`; unresolved conflicts → `conflict`; blocked paths (held deletions included) →
+> `pending`; else `synced`. Readers add liveness: `running: false`, a process that no
+> longer exists, or a heartbeat older than 3 intervals reads as `offline`, the written
+> state kept as `recorded_state`. Blocked paths carry the ADR 0004 reasons; conflicts a
+> stable id (hash of the full path); `held_lots` the journal lot id (ADR 0016) of the
+> round that held the deletions. `events.jsonl` (off by default; `[status] events` or
+> `--events`): one JSON object per line (`schema`, `time`, `pid`, `seq`, `event`),
+> appended in flushed batches without fsync, a cut tail removed before appending, rotated
+> by size (`events-max-size`, `events-keep`). Paths are capped at 1024 bytes, texts at
+> 512, lists at 100 with totals, `status.json` at 256 KiB, and both files escape control
+> and bidirectional characters so they are safe to print raw. Schema evolution is
+> additive within a major version; readers ignore unknown fields.
 
 ---
 
