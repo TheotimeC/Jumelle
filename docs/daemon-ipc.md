@@ -76,8 +76,9 @@ first word that names no registered session is the Windows folder.
 - If the daemon runs this pair, `run` refuses with a message naming the session;
   `--take-over` asks the daemon to release it (after its own final flush) and runs it
   here. The daemon waits until this run owns the pair (its `status.json` names a live
-  process) and then until it ends, and takes the pair back; a run that does not own the
-  pair within 2 minutes (it failed to start, or keeps no status) gives it back sooner.
+  process) and then until it ends (or finds it already ended), and takes the pair back;
+  if no run reports within 2 minutes (it failed to start, or keeps no status), the daemon
+  takes the pair back then.
 - The peer (`wsl.exe`) runs in a hidden console of its own, so Ctrl+C reaches only
   Jumelle, which still has a peer for its final flush.
 
