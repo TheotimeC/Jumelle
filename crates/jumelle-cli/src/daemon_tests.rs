@@ -411,8 +411,12 @@ fn after_a_take_over_the_daemon_waits_for_a_slow_foreground_run_to_come_and_go()
             Arc::new(Log::open(None)),
         )
         .with_hold_off(Duration::from_secs(600))
-        .with_owner(Arc::new(move |_: &Resolved| {
-            seen.load(Ordering::SeqCst).then_some(4242)
+        .with_owner(Arc::new(move |_: &Resolved, _| {
+            if seen.load(Ordering::SeqCst) {
+                Foreground::Running(4242)
+            } else {
+                Foreground::NotSeen
+            }
         })),
     );
     host.load().unwrap();
@@ -451,6 +455,80 @@ fn after_a_take_over_the_daemon_waits_for_a_slow_foreground_run_to_come_and_go()
 }
 
 #[test]
+fn a_foreground_run_that_came_and_went_between_two_looks_gives_the_pair_back_at_once() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    // Its status.json, at the daemon's first look: started after the take-over, stopped.
+    let host = Arc::new(
+        Host::new(
+            world.registry.clone(),
+            connector(&world.state),
+            Arc::new(Log::open(None)),
+        )
+        .with_hold_off(Duration::from_secs(600))
+        .with_owner(Arc::new(|_: &Resolved, _| Foreground::Ended)),
+    );
+    host.load().unwrap();
+    running(&host, "a");
+    let reply = Daemon { host: host.clone() }.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    running(&host, "a");
+    host.stop_all();
+}
+
+#[test]
+fn a_status_tells_a_foreground_run_that_came_and_went() {
+    use jumelle::status::Heartbeat;
+    let since = Timestamp(1_000_000);
+    let other = std::process::id().wrapping_add(1);
+    let run = |running: bool, started: u64| Status {
+        schema: 1,
+        running,
+        pid: other,
+        started: Timestamp(started),
+        heartbeat: Heartbeat {
+            at: Timestamp(since.millis() + 500),
+            interval_ms: 5000,
+        },
+        ..Status::default()
+    };
+    let now = Timestamp(since.millis() + 1000);
+    assert_eq!(
+        foreground_of(&run(true, since.millis() + 100), now, Some(true), since),
+        Foreground::Running(other)
+    );
+    assert_eq!(
+        foreground_of(&run(false, since.millis() + 100), now, Some(true), since),
+        Foreground::Ended
+    );
+    // The file of a run from before the take-over (the daemon's own, or an older run).
+    assert_eq!(
+        foreground_of(&run(false, since.millis() - 100), now, Some(true), since),
+        Foreground::NotSeen
+    );
+    let mine = Status {
+        pid: std::process::id(),
+        ..run(false, since.millis() + 100)
+    };
+    assert_eq!(
+        foreground_of(&mine, now, Some(true), since),
+        Foreground::NotSeen
+    );
+    // A run that died without saying so: its heartbeat went stale.
+    let late = Timestamp(since.millis() + 3_600_000);
+    assert_eq!(
+        foreground_of(&run(true, since.millis() + 100), late, Some(true), since),
+        Foreground::Ended
+    );
+}
+
+#[test]
 fn a_foreground_run_that_never_shows_up_gives_the_pair_back_after_the_hold_off() {
     let world = World::new();
     let a = world.config("a", "");
@@ -462,7 +540,7 @@ fn a_foreground_run_that_never_shows_up_gives_the_pair_back_after_the_hold_off()
             Arc::new(Log::open(None)),
         )
         .with_hold_off(Duration::from_millis(300))
-        .with_owner(Arc::new(|_: &Resolved| None)),
+        .with_owner(Arc::new(|_: &Resolved, _| Foreground::NotSeen)),
     );
     host.load().unwrap();
     running(&host, "a");

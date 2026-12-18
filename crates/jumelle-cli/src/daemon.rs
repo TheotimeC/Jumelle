@@ -471,8 +471,48 @@ pub fn wsl_connector() -> Connector {
     })
 }
 
-/// Who owns a pair besides the daemon: [`foreign_owner`] (tests use their own).
-pub type OwnerProbe = Arc<dyn Fn(&Resolved) -> Option<u32> + Send + Sync>;
+/// What the pair's `status.json` says of a foreground run since a take-over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Foreground {
+    /// No run has reported since.
+    NotSeen,
+    /// A live process runs the pair (its pid).
+    Running(u32),
+    /// A run that started reporting since has stopped (or died: its heartbeat is stale).
+    Ended,
+}
+
+/// How the daemon sees a foreground run after a take-over at the given time:
+/// [`foreground`] (tests use their own).
+pub type OwnerProbe = Arc<dyn Fn(&Resolved, Timestamp) -> Foreground + Send + Sync>;
+
+/// [`Foreground`] from the pair's `status.json`.
+fn foreground(r: &Resolved, since: Timestamp) -> Foreground {
+    let Some(status) = r
+        .state_dir
+        .as_ref()
+        .and_then(|dir| r.pair.status_file(dir).ok())
+        .and_then(|file| read_status(&file).ok())
+    else {
+        return Foreground::NotSeen;
+    };
+    foreground_of(&status, Timestamp::now(), process_alive(status.pid), since)
+}
+
+/// [`Foreground`] from a status read at `now`. A run that came and went between two looks
+/// is told by its `started`, later than the take-over (both are this machine's clock).
+fn foreground_of(
+    status: &Status,
+    now: Timestamp,
+    alive: Option<bool>,
+    since: Timestamp,
+) -> Foreground {
+    match live_owner(status, now, alive) {
+        Some(pid) => Foreground::Running(pid),
+        None if status.pid != std::process::id() && status.started >= since => Foreground::Ended,
+        None => Foreground::NotSeen,
+    }
+}
 
 /// The pid of another live process whose status.json says it runs this pair.
 fn foreign_owner(r: &Resolved) -> Option<u32> {
@@ -593,7 +633,7 @@ impl Host {
             log,
             stopping: AtomicBool::new(false),
             hold_off: HOLD_OFF,
-            owner: Arc::new(foreign_owner),
+            owner: Arc::new(foreground),
             changes: Mutex::new(()),
         }
     }
@@ -949,11 +989,17 @@ impl Worker {
         let _ = woken.recv_timeout(d);
     }
 
-    /// After a take-over: waits until the foreground run owns the pair and then until it
-    /// ended, or `longest` if it never shows up. Starting the daemon's peer as soon as a
-    /// fixed delay ran out would race a foreground run that is still starting (a cold
-    /// WSL, a first scan) and take the pair from it.
-    fn wait_for_foreground(&self, r: &Resolved, woken: &mpsc::Receiver<()>, longest: Duration) {
+    /// After a take-over (at `since`): waits until the foreground run owns the pair and
+    /// then until it ended, or `longest` if it never shows up. Starting the daemon's peer
+    /// as soon as a fixed delay ran out would race a foreground run that is still starting
+    /// (a cold WSL, a first scan) and take the pair from it.
+    fn wait_for_foreground(
+        &self,
+        r: &Resolved,
+        since: Timestamp,
+        woken: &mpsc::Receiver<()>,
+        longest: Duration,
+    ) {
         self.set_note(format!(
             "{} (taken over by a foreground run)",
             crate::route::WAITING
@@ -961,27 +1007,31 @@ impl Worker {
         let started = Instant::now();
         let mut seen = false;
         while !self.control.is_stopped() {
-            match (self.owner)(r) {
-                Some(pid) if !seen => {
+            match (self.owner)(r, since) {
+                Foreground::Running(pid) if !seen => {
                     seen = true;
                     self.log.line(
                         &self.name,
                         &format!("the foreground run (pid {pid}) owns the pair"),
                     );
                 }
-                Some(_) => {}
-                None if seen => {
+                Foreground::Running(_) => {}
+                Foreground::Ended => {
                     self.log.line(&self.name, "the foreground run ended");
                     return;
                 }
-                None if started.elapsed() >= longest => {
+                Foreground::NotSeen if seen => {
+                    self.log.line(&self.name, "the foreground run ended");
+                    return;
+                }
+                Foreground::NotSeen if started.elapsed() >= longest => {
                     self.log.line(
                         &self.name,
                         "no foreground run took the pair in time: syncing it again",
                     );
                     return;
                 }
-                None => {}
+                Foreground::NotSeen => {}
             }
             match woken.recv_timeout(OWNER_POLL) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -992,6 +1042,8 @@ impl Worker {
     }
 
     fn run(self, woken: &mpsc::Receiver<()>, hold_off: Option<Duration>) {
+        // Taken before the take-over's reply goes out: a foreground run starts after it.
+        let since = Timestamp::now();
         let mut hold_off = hold_off;
         if hold_off.is_some() {
             self.set_note(format!(
@@ -1024,7 +1076,7 @@ impl Worker {
                 continue;
             }
             if let Some(longest) = hold_off.take() {
-                self.wait_for_foreground(&r, woken, longest);
+                self.wait_for_foreground(&r, since, woken, longest);
                 if self.control.is_stopped() {
                     break;
                 }
