@@ -345,7 +345,7 @@ fn log_tail(path: &Path) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------------------
-// Reply bodies (ADR 0020; a stable interface, documented in docs/daemon-ipc.md).
+// Reply bodies (ADR 0020): a stable interface, documented in docs/daemon-ipc.md.
 
 /// `flush`, `checkpoint`, `pull-now`, `resolve`, `approve`.
 #[derive(Debug, Serialize, Deserialize)]

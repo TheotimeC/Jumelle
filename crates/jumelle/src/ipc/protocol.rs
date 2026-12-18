@@ -117,21 +117,21 @@ pub enum Request {
         #[serde(default)]
         session: Option<String>,
     },
-    /// Publish everything pending now, waiting at most `timeout_ms`.
+    /// Run a full round now in the session's mode, waiting at most `timeout_ms`.
     Flush {
         #[serde(default)]
         session: Option<String>,
         #[serde(default = "default_timeout")]
         timeout_ms: u64,
     },
-    /// Flush, then report a converged point (SPEC §12.1).
+    /// A full round in both directions now, whatever the mode (SPEC §4.1).
     Checkpoint {
         #[serde(default)]
         session: Option<String>,
         #[serde(default = "default_timeout")]
         timeout_ms: u64,
     },
-    /// Rescan the WSL side now and bring its changes over.
+    /// Bring the Windows side's changes to WSL now (alpha → beta, SPEC §4.1).
     PullNow {
         #[serde(default)]
         session: Option<String>,

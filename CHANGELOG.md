@@ -7,6 +7,33 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Added
 
+- `jumelle run [SESSION]` (ADR 0020): keeps a pair in sync in the foreground until Ctrl+C
+  (or the end of its input with `--stop-on-eof`), then runs a final flush; exit code `0`
+  converged, `1` paths remain unpublished, `2` error. It refuses a pair the daemon runs
+  unless `--take-over`, which asks the daemon to hand it over.
+- The per-user daemon: `jumelle daemon start|stop|status`. It runs every registered
+  session in the background, each with its own peer, restarts a crashed session and
+  reconnects a lost peer with backoff, logs to `%LOCALAPPDATA%\jumelle\daemon`, and
+  flushes every session when stopped (exit code `1` if paths stay unpublished). No
+  autostart is installed; the README lists per-user ways to start it at logon.
+- Sessions: `jumelle session add|remove|list` name `jumelle.toml` files in
+  `%LOCALAPPDATA%\jumelle\sessions.json`; `--session NAME` (or a positional session)
+  selects one wherever the folders are taken.
+- Direction modes `two-way`, `push-only`, `pull-only` and `paused` (`mode` in
+  `jumelle.toml`, `--mode`, `jumelle mode` for a daemon session): changes are still
+  detected and queued until the mode allows them. Triggers `jumelle flush`,
+  `jumelle checkpoint` and `jumelle pull-now [--timeout]`.
+- `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve` and `session`
+  go through the daemon when it runs the pair, with the same output and exit codes as
+  without it. The daemon's replies and the new `--json` outputs are documented in
+  [docs/daemon-ipc.md](docs/daemon-ipc.md).
+- `jumelle repair`: re-hashes every file on both sides and reconciles them in both
+  directions, deleting nothing (deletions found are held as a lot for `jumelle approve`).
+- `status.json`: `mode`, `counts.queued_to_windows`, `counts.queued_to_wsl` (queued
+  changes make the state `pending`); round causes `mode`, `flush`, `checkpoint`,
+  `pull-now`, `resolve`, `approve`, `final-flush`; event `mode-changed`. `--json` reports
+  list `queued`.
+
 - `status.json` per folder pair (SPEC §12.3, ADR 0018), next to its state in
   `%LOCALAPPDATA%\jumelle\state`: state (`synced`, `syncing`, `pending`, `conflict`,
   `error`, `offline`), counts, the last and current round, conflicts with ids, blocked
@@ -39,6 +66,11 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Fixed
 
+- `jumelle resolve` and `jumelle approve` now update `status.json`: the conflict or held
+  lot no longer stays listed until the next round.
+- `jumelle daemon start` no longer keeps its caller's output pipe open while the daemon
+  runs.
+
 - Lot ids (journal sequence numbers) are never reused, even after a damaged journal record,
   a gap or an interrupted first sync; numbers above 2^62 read as damage instead of
   risking an overflow.
@@ -56,6 +88,18 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   (`docs/measurements/2026-12-18-fuzzing.md`).
 
 ### Changed
+
+- `jumelle watch` is now `jumelle run` under its old name: Ctrl+C runs a final flush before
+  it exits (a second Ctrl+C stops at once), and its exit code says whether the pair
+  converged.
+- Sides are written `"windows"` and `"wsl"` in every JSON output (`status.json`,
+  `events.jsonl`, `--json` reports, `conflicts --json`), as `conflicts.jsonl` and
+  `restore --json` already did; the earlier `"Windows"`/`"Wsl"` are still read.
+  `conflicts --json` and `sync --json` escape control and bidirectional characters as
+  `status.json` does.
+- `wsl.exe` (the peer) runs in a hidden console of its own: Ctrl+C reaches only Jumelle,
+  which can still flush over it, and no console window opens for a background session.
+- `direction` in `jumelle.toml` is now the older name of `mode`; setting both is an error.
 
 - The agreed state is now a snapshot plus a journal (ADR 0016): `<pair>.state` (format 2)
   and a new `<pair>.journal` in the state folder. Each sync writes and flushes an intent

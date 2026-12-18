@@ -611,12 +611,16 @@ fn session_remove(name: &str, json: bool) -> io::Result<u8> {
             },
         )?;
         failure(&reply)?;
-        if json {
-            println!("{}", jumelle::status::to_safe_json(&reply.body));
-        } else {
-            println!("{reply}");
-        }
-        let _ = reply.body_as::<StopBody>();
+        let body: StopBody = reply
+            .body_as()
+            .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
+        let stopped = body.sessions.into_iter().next();
+        let removed = stopped.as_ref().map_or(name, |s| s.name.as_str());
+        print_line(
+            json,
+            &serde_json::json!({"name": removed, "removed": true, "final_flush": stopped}),
+            &reply.to_string(),
+        );
         return Ok(reply.exit.code());
     }
     let mut registry = Registry::load_default()?;
@@ -624,7 +628,7 @@ fn session_remove(name: &str, json: bool) -> io::Result<u8> {
     registry.save_default()?;
     print_line(
         json,
-        &serde_json::json!({"name": entry.name, "removed": true}),
+        &serde_json::json!({"name": entry.name, "removed": true, "final_flush": null}),
         &format!("session {} removed", entry.name),
     );
     Ok(0)

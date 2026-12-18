@@ -1,13 +1,16 @@
 # Jumelle — Specification v0.1
 
 > Jumelle ships a Rust library and the `jumelle` command (ADRs 0003 and 0006). Commands in
-> the target CLI and config examples of §12 that do not exist yet (`jumelle run`, the daemon)
-> describe the design, not the current command line.
+> the target CLI and config examples of §12 that do not exist yet (`jumelle peer` as a
+> subcommand, the `[session]` and `[transport]` tables) describe the design, not the
+> current command line; the "as built" notes say what exists.
 
 Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
 detection of ADR 0012 and the `restore` command of ADR 0013; unreleased: the journal and
 intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` and
-`approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018).
+`approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
+the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and
+`jumelle repair` of ADR 0020).
 Implemented: the `jumelle` CLI and the library; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
@@ -25,8 +28,12 @@ round changes a side, entries recorded as the Windows side's actions land, recov
 interrupted round by re-checking both sides, compaction, versioned formats with the 0.3
 snapshot migrated. `jumelle conflicts` lists what waits for a decision (ADR 0017). Status and
 events (§12.3, ADR 0018): `status.json` per pair with a heartbeat, optional rotated
-`events.jsonl`, and `jumelle status [--json]`. Not yet implemented: the daemon. The remaining
-guarantees and milestones below are design targets. This
+`events.jsonl`, and `jumelle status [--json]`. Controller (§5.4, ADR 0020): `jumelle run` in
+the foreground with a final flush, the per-user daemon hosting registered sessions over the
+named pipe of ADR 0019, direction modes and triggers (§4.1) decided in the core, and the
+same commands with and without the daemon. Not yet implemented: autostart at logon
+(documented manual options). The remaining guarantees and milestones below are design
+targets. This
 document is the source of truth for scope, guarantees and architecture. When code and
 spec disagree, fix one of them in the same change and say which in the commit message.
 
@@ -125,6 +132,17 @@ agent works; call `pull-now` (blocking, bounded) right before each agent turn st
 call `flush` when the turn ends. Alpha edits made during a turn reach beta at the next
 turn; the agent never sees files change under it mid-turn. This is a policy built from the
 primitives above, not a special code path.
+
+> As built (ADR 0020): a mode is a `Direction` of the core (`paused` is the new
+> `Neither`). Reconciliation lists each path a forbidden side would have received in
+> `queued` and keeps its agreed entry, so the first round whose mode allows it applies it;
+> widening the mode runs a full round at once. Queued changes do not make a round
+> unconverged (exit 0 when what the mode allows is published); `status.json` shows them
+> (`mode`, `counts.queued_to_windows|wsl`, state `pending`). `flush` is a full round in
+> the mode, `checkpoint` one in both directions, `pull-now` one alpha → beta; `resolve`
+> and `approve` run in the mode, and `approve` is refused while `paused`. The final flush
+> on stop is a round in the mode (a paused session applies nothing). Set by
+> `mode = "..."` in `jumelle.toml`, `--mode`, or `jumelle mode` for a daemon session.
 
 ### 4.2 Reconciliation rules
 
@@ -257,7 +275,8 @@ Jumelle (controller)                            Jumelle peer
 
 Rules:
 - **One daemon per Windows user**, running as that user, no admin, no Windows service.
-  Optional autostart at logon through a per-user mechanism (later milestone).
+  Optional autostart at logon through a per-user mechanism (not built; documented manual
+  options: a shortcut in `shell:startup`, a `HKCU` Run value, a per-user scheduled task).
 - The CLI talks to the daemon over a **named pipe** whose ACL grants access to the current
   user only (`\\.\pipe\jumelle-<user SID>`). Commands (`status`, `flush`, `mode`,
   `resolve`…) go through the daemon when it runs.
@@ -269,7 +288,28 @@ Rules:
 - Stopping either way does a final flush and refuses to report success if paths remain
   unpublished (exit code 1).
 
-> IPC (as built, ADR 0019, `jumelle::ipc`; the daemon and CLI that use it come next).
+> As built (ADR 0020; reference `docs/daemon-ipc.md`). `jumelle run [SESSION]` and
+> `jumelle watch` (its 0.3 name) and each daemon session run one engine loop under a
+> `Control` (mode, triggers, stop, stop-after-final-flush). `run` stops with a final flush
+> on Ctrl+C, Ctrl+Break, the console's close event, or the end of standard input with
+> `--stop-on-eof` (a launcher's pipe); exit 0 converged, 1 unpublished or not flushed, 2
+> error. The peer runs in a hidden console of its own, so Ctrl+C reaches only the
+> controller. `--take-over` sends `take-over`: the daemon stops the session with a final
+> flush and takes it back once the run ends (10 s hold-off, then it waits while another
+> live process's `status.json` holds the pair). Sessions are names for `jumelle.toml`
+> files in `%LOCALAPPDATA%\jumelle\sessions.json` (`version` 1, atomic writes, typed errors
+> on damage). `jumelle daemon start` spawns `jumelle daemon serve` detached (no console,
+> own process group, outside the caller's job when allowed) and waits for a `ping`; each
+> session runs on its own thread with its own long-lived peer and pair lock; a lost peer
+> is reconnected with backoff, a crashed session restarted with backoff, both reported in
+> `status.json` and the log (`%LOCALAPPDATA%\jumelle\daemon\daemon.log`, rotated at
+> 1 MiB). `daemon stop` flushes every session in parallel (exit 1 if one stays
+> unpublished). `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve`
+> and `session` go through the daemon when it runs the pair (by name or by its
+> `status.json` path), else run locally with the same output and exit codes. Idle cost
+> measured at 0.10 % of one core with one session.
+
+> IPC (as built, ADR 0019, `jumelle::ipc`).
 > The pipe's descriptor is `O:<SID>D:P(A;;GA;;;<SID>)S:(ML;;NWNR;;;ME)` (`HI` when the
 > daemon runs elevated): the user only, no SYSTEM, and lower-integrity processes of the
 > same user can neither read nor write it. The first instance uses
@@ -657,6 +697,14 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > daemon (no lock, no peer); exit code 0 synced, 1 syncing, pending, conflict or offline,
 > 2 error or no readable status.
 >
+> As built (ADR 0020): `jumelle run [SESSION] [--take-over] [--stop-on-eof]`, `jumelle
+> daemon start|stop|status`, `jumelle session add|remove|list`, `jumelle flush|checkpoint|
+> pull-now [SESSION] [--timeout]`, `jumelle mode [MODE] [SESSION]` and `jumelle repair`
+> (one round in both directions that hashes everything again and holds every deletion as
+> a lot to approve: it never deletes). `--session NAME` selects a registered session
+> wherever the folders are taken; `status [--session]` reads through the daemon when it
+> runs the pair. `jumelle peer` is `jumelle-peer` (a separate binary).
+>
 > As built (ADR 0017): `jumelle conflicts [--json]` (exit 1 if a conflict is frozen),
 > `jumelle resolve <path> --keep alpha|beta` (`windows`/`wsl` accepted; exit 0 resolved,
 > 2 refused) and `jumelle approve <lot-id>` (exit codes of `sync`; 2 for a lot that is
@@ -664,6 +712,11 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > JSON has `held_lot`.
 
 ### 12.2 Config (`jumelle.toml`)
+
+> As built, the file is flat (see the README): `windows`, `linux`, `distro`, `mode`
+> (`two-way`, `push-only`, `pull-only`, `paused`; `direction` is the older name and the two
+> are exclusive), `conflicts`, `ignore`, `[watch]`, `[status]`... A session is a name for
+> such a file (`jumelle session add`), not a `[session]` table.
 
 ```toml
 [session]
@@ -838,6 +891,7 @@ All layers are required before a release.
 
 4. Windows ARM64 and Linux arm64 in v1?
 6. Autostart of the daemon at logon: per-user scheduled task, Run key, or documented only?
+   (For now documented only, ADR 0020.)
 
 ---
 

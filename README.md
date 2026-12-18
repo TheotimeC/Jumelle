@@ -96,6 +96,7 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 - [What a sync does](#-what-a-sync-does)
 - [Restore a file](#%EF%B8%8F-restore-a-file)
 - [Status for UIs and scripts](#-status-for-uis-and-scripts)
+- [Run in the background](#-run-in-the-background)
 - [Use it as a library](#-use-it-as-a-library)
 - [Performance](#-performance)
 - [Troubleshooting](#-troubleshooting)
@@ -147,7 +148,8 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | Command | What it does |
 |---|---|
 | `jumelle sync [WINDOWS] [LINUX]` | One pass. Exit code `0` in sync, `1` conflicts, skipped paths or deletions held by the mass-deletion guard, `2` error (including a [tree identity](#agreed-state-trash-and-conflicts) mismatch). |
-| `jumelle watch` | Follows changes on both sides with native notifications (inotify, `ReadDirectoryChangesExW`), scanning only the folders that changed. A full scan runs at start, after lost events and every 5 minutes. Reconnects with backoff if WSL restarts. Falls back to a full pass every `--interval 2s` if notifications are unavailable (or with `--poll`). Tune with `--debounce 100ms`, `--max-delay 1s`, `--rescan 5m` or a `[watch]` table. |
+| `jumelle run [SESSION]` | Keeps the pair in sync in the foreground (the same engine as `watch` and the daemon) until Ctrl+C, then runs a **final flush**: exit code `0` converged, `1` paths remain unpublished, `2` error. `--stop-on-eof` also stops it when its standard input ends (for a launcher that owns it). Refuses a pair the daemon runs unless `--take-over` ([details](#-run-in-the-background)). |
+| `jumelle watch` | `jumelle run` under its 0.3 name, with the folders as arguments. Follows changes on both sides with native notifications (inotify, `ReadDirectoryChangesExW`), scanning only the folders that changed. A full scan runs at start, after lost events and every 5 minutes. Reconnects with backoff if WSL restarts. Falls back to a full pass every `--interval 2s` if notifications are unavailable (or with `--poll`). Tune with `--debounce 100ms`, `--max-delay 1s`, `--rescan 5m` or a `[watch]` table. |
 | `jumelle init [WINDOWS] [LINUX]` | Writes a commented `jumelle.toml`. |
 | `jumelle install-peer` | Copies `jumelle-peer` into WSL (`~/.local/bin` by default) and checks its version. |
 | `jumelle doctor` | Checks WSL, the peer version (an older protocol fails with the `install-peer` hint), both folders and runs a dry-run sync. |
@@ -156,16 +158,24 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle status [--json]` | What the running (or last) `sync`/`watch` of the pair reports: state, last round, conflicts, blocked paths, held deletions. Reads a file only. Exit code `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status ([details](#-status-for-uis-and-scripts)). |
 | `jumelle conflicts` | Lists what waits for a decision, from the last sync: conflicts frozen by their policy (both sizes and hashes, the rule) and deletions held by the mass-deletion guard (lot id). Needs no WSL; works while `watch` runs. Exit code `1` if a conflict is frozen. |
 | `jumelle resolve <PATH> --keep alpha\|beta` | Resolves a frozen conflict: keeps the Windows (`alpha`) or WSL (`beta`) version on both sides; the other one goes to `.jumelle/conflicts/` first. Refused (exit code `2`) if either side changed the file since it was reported. |
-| `jumelle approve <LOT-ID>` | Applies the deletions the mass-deletion guard held, by the lot id the sync printed: only those whose files both sides still hold as they were. |
+| `jumelle approve <LOT-ID>` | Applies the deletions the mass-deletion guard held, by the lot id the sync printed: only those whose files both sides still hold as they were. Refused while the session is `paused`. |
+| `jumelle flush [SESSION]` | A full round now in the session's [mode](#modes), and wait (`--timeout`, default 10 min). Exit codes of `sync`; `1` also when no answer came in time. |
+| `jumelle checkpoint [SESSION]` | A full round in both directions now, whatever the mode, and wait. |
+| `jumelle pull-now [SESSION]` | Brings Windows' changes to WSL now and waits at most `--timeout` (default 15 s): call it before an agent's turn. |
+| `jumelle mode [MODE] [SESSION]` | Shows the mode, or changes it in a session the daemon runs: `two-way`, `push-only`, `pull-only`, `paused`. |
+| `jumelle session add\|remove\|list` | Names a `jumelle.toml` as a session for the daemon (`add NAME [--config FILE]`). |
+| `jumelle daemon start\|stop\|status` | The per-user background controller ([details](#-run-in-the-background)). |
+| `jumelle repair` | Hashes every file again on both sides and reconciles them, deleting nothing: deletions it finds are held as a lot for `jumelle approve`. |
 
-Common flags for `sync`, `watch` and `doctor` (`restore`, `conflicts`, `resolve` and
-`approve` take the folder, `--config`, `--distro`, `--peer`, `--transport` and `--json`
-ones):
+Common flags for `sync`, `run`, `watch`, `repair` and `doctor` (`restore`, `conflicts`,
+`resolve`, `approve`, `status`, `flush`, `checkpoint`, `pull-now` and `mode` take the
+folder, `--config`, `--session`, `--distro`, `--peer`, `--transport` and `--json` ones):
 
 | Flag | Meaning |
 |---|---|
 | `-n, --dry-run` | Plan only: show what would be copied, deleted or resolved; changes nothing and saves no state. |
-| `--direction to-wsl\|to-windows\|both` | One-way sync. |
+| `--mode two-way\|push-only\|pull-only\|paused` | Which directions apply ([modes](#modes)); `--direction to-wsl\|to-windows\|both` is the older form. |
+| `--session NAME` | The folders of a registered session (`jumelle session add`). |
 | `--conflicts alpha-wins\|beta-wins\|freeze` | Who wins when both sides changed a file: Windows (default), WSL, or nobody (both kept, reported until `jumelle resolve`). The loser is kept in `.jumelle/conflicts/`. Replaces the default policy only: per-path rules still apply. |
 | `--allow-mass-delete` | Apply every deletion the mass-deletion guard would hold, for this run (`jumelle approve` applies one reviewed lot instead). |
 | `--reset-state` | Forget the saved agreed state (after a tree identity error, or to start over); the next pass behaves like a first sync. |
@@ -190,7 +200,7 @@ linux = "~/app"                       # absolute or ~/...
 distro = "Ubuntu"                     # default: the WSL default distribution
 peer = "~/.local/bin/jumelle-peer"
 transport = "stdio"                   # or "tcp"
-direction = "both"                    # or "to-wsl", "to-windows"
+mode = "two-way"                      # or "push-only", "pull-only", "paused" (replaces `direction`)
 durability = "durable"                # or "fast"
 max-file-size = "2GiB"
 max-entries = 1000000
@@ -395,7 +405,7 @@ jumelle restore src/lib.rs --to src/lib.old.rs
 
 ## 📡 Status for UIs and scripts
 
-While `jumelle sync` or `jumelle watch` runs, it keeps a `status.json` for its pair next to
+While `jumelle sync`, `run`, `watch` or a daemon session runs, it keeps a `status.json` for its pair next to
 the pair's state (`%LOCALAPPDATA%\jumelle\state\<pair>.status.json`): the state
 (`synced`, `syncing`, `pending`, `conflict`, `error`, `offline`), the last and current
 round, conflicts with ids, blocked paths with their reasons, deletions held by the
@@ -422,6 +432,49 @@ status file: C:\Users\me\AppData\Local\jumelle\state\0f3a….status.json
   them is safe.
 - The schema is versioned and only grows; see
   [docs/status-and-events.md](docs/status-and-events.md) before writing a reader.
+
+## 🌙 Run in the background
+
+`jumelle run` keeps a pair in sync for as long as it runs. The **daemon** does the same
+for every registered session, in the background, until you stop it or log off:
+
+```powershell
+cd C:\work\app; jumelle session add app       # a name for .\jumelle.toml (both folders set)
+jumelle daemon start                            # detached; log in %LOCALAPPDATA%\jumelle\daemon
+jumelle daemon status                           # sessions, their mode and state
+jumelle flush app                               # commands go through the daemon when it runs
+jumelle daemon stop                             # final flush of each session; exit 1 if paths stay unpublished
+```
+
+- One daemon per Windows user, no admin. It talks to the CLI over a named pipe only your
+  user (at your integrity level) can open.
+- `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve` and `session`
+  give the same output and exit codes with or without it.
+- `jumelle run` on a pair the daemon runs is refused; `jumelle run --take-over` asks the
+  daemon to hand it over (after its final flush) and the daemon takes it back after the
+  run ends.
+- A lost WSL connection is retried with backoff; a session that crashes is restarted;
+  both show in `jumelle status` and the log.
+- Jumelle installs no autostart. To start the daemon at logon, put a shortcut to
+  `jumelle.exe daemon start` in `shell:startup` (or use a per-user Run key or scheduled
+  task); starting it twice does nothing.
+
+### Modes
+
+| Mode | Applies | Waits (queued) |
+|---|---|---|
+| `two-way` | both ways | nothing |
+| `push-only` | WSL → Windows | Windows' changes |
+| `pull-only` | Windows → WSL | WSL's changes |
+| `paused` | nothing | everything |
+
+Changes are still detected; a queued change applies as soon as the mode allows it.
+`jumelle status` shows the mode and how many changes wait. For an agent working in WSL:
+run the session `push-only`, call `jumelle pull-now` before each turn and `jumelle flush`
+after it, so files never change under the agent mid-turn.
+
+Details, JSON outputs and the daemon's replies:
+[docs/daemon-ipc.md](docs/daemon-ipc.md).
 
 ## 📦 Use it as a library
 
