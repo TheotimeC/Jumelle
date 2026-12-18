@@ -63,9 +63,7 @@ impl TreePath {
                 return Err(PathError::Length);
             }
             let upper = part.to_ascii_uppercase();
-            if matches!(upper.as_str(), ".GIT" | ".JUMELLE")
-                || upper.starts_with(".JUMELLE-TMP-")
-            {
+            if matches!(upper.as_str(), ".GIT" | ".JUMELLE") || upper.starts_with(".JUMELLE-TMP-") {
                 return Err(PathError::Protected);
             }
             let stem = upper
