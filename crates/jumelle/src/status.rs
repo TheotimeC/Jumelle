@@ -196,9 +196,10 @@ pub struct PeerStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Counts {
-    /// Files in the Windows folder at the last full round (after exclusions).
+    /// Files the scan of the last full round found in the Windows folder (after
+    /// exclusions), before that round copied or deleted anything.
     pub windows_files: Option<u64>,
-    /// Files in the WSL folder at the last full round (after exclusions).
+    /// Files the scan of the last full round found in the WSL folder, likewise.
     pub wsl_files: Option<u64>,
     /// Unresolved conflicts (all of them; `conflicts` lists the first ones).
     pub conflicts: u64,

@@ -13,7 +13,9 @@
 //! By default each sync is a fresh library session with no saved state (every sync is a
 //! first sync, as in 0.2). `--state` saves the agreed state and the Windows hash cache
 //! between syncs, as the `jumelle` command does. The rename and delete scenarios always
-//! do: they need an agreed state to propagate.
+//! do: they need an agreed state to propagate. `--status` (implies `--state`) also
+//! reports each sync to `status.json` and `events.jsonl` like the `jumelle` command
+//! (ADR 0018), to measure what reporting costs.
 
 #[cfg(not(windows))]
 fn main() {
@@ -44,6 +46,8 @@ mod windows {
     struct Args {
         /// Save the agreed state and the hash cache between syncs, like the CLI.
         state: bool,
+        /// Report each sync to status.json and events.jsonl, like the CLI with --events.
+        status: bool,
         distro: String,
         peer: String,
         runs: usize,
@@ -80,7 +84,7 @@ mod windows {
         format!(
             "usage: jumelle-bench --peer LINUX_PATH [--distro Ubuntu] [--runs 3] \
              [--scenario {}] [--transport stdio|tcp|both] [--small-files 5000] \
-             [--large-mib 512] [--state] [--label NAME] [--out results.md]",
+             [--large-mib 512] [--state] [--status] [--label NAME] [--out results.md]",
             SCENARIOS.join(",")
         )
     }
@@ -88,6 +92,7 @@ mod windows {
     fn parse() -> io::Result<Args> {
         let mut a = Args {
             state: false,
+            status: false,
             distro: std::env::var("JUMELLE_TEST_DISTRO").unwrap_or_else(|_| "Ubuntu".into()),
             peer: std::env::var("JUMELLE_TEST_PEER").unwrap_or_default(),
             runs: 3,
@@ -109,6 +114,10 @@ mod windows {
                 "--large-mib" => a.large_mib = value()?.parse().map_err(io::Error::other)?,
                 "--label" => a.label = value()?,
                 "--state" => a.state = true,
+                "--status" => {
+                    a.state = true;
+                    a.status = true;
+                }
                 "--out" => a.out = Some(value()?.into()),
                 "--scenario" => {
                     a.scenarios = value()?.split(',').map(str::to_owned).collect();
@@ -180,6 +189,8 @@ mod windows {
         pair: FolderPair,
         /// Options of every sync of the scenario.
         options: SyncOptions,
+        /// Report each sync to status.json and events.jsonl.
+        status: bool,
         local: PathBuf,
         sandbox: String,
     }
@@ -202,6 +213,7 @@ mod windows {
             Ok(Self {
                 distro: args.distro.clone(),
                 options: SyncOptions::default(),
+                status: args.status,
                 pair: FolderPair {
                     windows_root: local.join("root"),
                     distribution: args.distro.clone(),
@@ -301,11 +313,43 @@ mod windows {
         /// moves, deletions) or reported as conflicts.
         fn sync(&self, t: Transport) -> io::Result<(f64, usize)> {
             let start = Instant::now();
-            let r = self.pair.sync_with(t, &self.options)?;
+            let r = if self.status {
+                self.reported_sync(t)?
+            } else {
+                self.pair.sync_with(t, &self.options)?
+            };
             Ok((
                 start.elapsed().as_secs_f64(),
                 r.to_windows + r.to_wsl + r.conflicts.len() + r.moved.len() + r.deleted.len(),
             ))
+        }
+    }
+
+    impl Fixture {
+        /// One sync reported the way `jumelle sync --events` does it.
+        fn reported_sync(&self, t: Transport) -> io::Result<jumelle::SyncReport> {
+            use jumelle::status::{EventLogOptions, Reporter, ReporterOptions, SessionInfo};
+            let p = &self.pair;
+            let reporter = Reporter::new(
+                SessionInfo::new(
+                    "bench",
+                    &p.windows_root.display().to_string(),
+                    &p.linux_root,
+                    &p.distribution,
+                ),
+                ReporterOptions::default().events(Some(EventLogOptions::default())),
+            );
+            let options = self.options.clone().on_progress(reporter.progress_hook());
+            let mut session = p.connect(t, options)?;
+            if let Some(file) = session.status_file() {
+                reporter.attach(file);
+            }
+            reporter.connected();
+            let result = session.sync();
+            reporter.sync_result(&result);
+            reporter.finish();
+            drop(session);
+            result
         }
     }
 
@@ -455,7 +499,9 @@ mod windows {
             args.runs,
             args.small_files,
             args.large_mib,
-            if args.state {
+            if args.status {
+                "agreed state and hash cache saved between syncs, reported to status.json and events.jsonl"
+            } else if args.state {
                 "agreed state and hash cache saved between syncs"
             } else {
                 "no saved state (rename/delete scenarios save it)"

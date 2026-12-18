@@ -30,8 +30,10 @@ the Windows folder (its real path), the Linux folder as configured and the distr
 `FolderPair::status_file(state_dir)` or `Session::status_file()`.
 
 Who writes them: the process that owns the pair (it holds the pair lock), i.e. a running
-`jumelle sync` or `jumelle watch` (later `jumelle run` and the daemon). A process that
-cannot take the lock never touches them. A dry run (`--dry-run`) writes nothing.
+`jumelle sync` or `jumelle watch` (later `jumelle run` and the daemon). Writing starts once the session is
+connected and holds the lock, and ends (`"running": false`) before the lock is released.
+A process that cannot take the lock never touches them, a `sync` that cannot connect at
+all leaves them as they were, and a dry run (`--dry-run`) writes nothing.
 
 When:
 
@@ -121,8 +123,8 @@ schema version that added the field.
 | `peer.connected` | boolean | The controller has a working connection to the peer. | 1 |
 | `peer.connections` | integer | Connections made by this writer (more than 1: the peer was restarted). | 1 |
 | `peer.since` | timestamp \| null | When the current (or last) connection was made. | 1 |
-| `counts.windows_files` | integer \| null | Files in the Windows folder at the last full round (after exclusions). | 1 |
-| `counts.wsl_files` | integer \| null | Files in the WSL folder at the last full round. | 1 |
+| `counts.windows_files` | integer \| null | Files the scan of the last full round found in the Windows folder (after exclusions), before that round copied or deleted anything. | 1 |
+| `counts.wsl_files` | integer \| null | The same for the WSL folder. | 1 |
 | `counts.conflicts` | integer | Unresolved conflicts, all of them. | 1 |
 | `counts.blocked` | integer | Blocked paths, all of them (held deletions included). | 1 |
 | `counts.held_deletions` | integer | Deletions held back by the mass-deletion guard. | 1 |
