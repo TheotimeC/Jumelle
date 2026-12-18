@@ -1375,3 +1375,292 @@ mod unix {
         Ok(())
     }
 }
+
+/// Set in the child process of the crash loop: `<windows root>|<wsl root>|<state dir>`.
+const CRASH_CHILD: &str = "JUMELLE_CRASH_LOOP_CHILD";
+
+/// The options of every sync of the crash loop: a saved state and hash cache, like the
+/// CLI; deletions are not held back (the guard is not what this tests).
+fn crash_loop_options(state: &Path) -> SyncOptions {
+    SyncOptions::default()
+        .state_dir(Some(state.to_path_buf()))
+        .hash_cache_dir(Some(state.to_path_buf()))
+        .allow_mass_delete(true)
+}
+
+/// The child of `a_sync_killed_at_random_points_loses_nothing_and_converges`: one sync,
+/// controller and peer in this process, killed by the parent at a random moment. Does
+/// nothing in a normal test run.
+#[test]
+fn crash_loop_child() -> io::Result<()> {
+    let Ok(spec) = std::env::var(CRASH_CHILD) else {
+        return Ok(());
+    };
+    let parts: Vec<&str> = spec.split('|').collect();
+    let [local, remote, state] = parts[..] else {
+        panic!("bad {CRASH_CHILD}: {spec}");
+    };
+    let pair = Pair {
+        _tmp: tempfile::tempdir()?,
+        local: local.into(),
+        remote: remote.into(),
+    };
+    pair.sync(crash_loop_options(Path::new(state)))?;
+    Ok(())
+}
+
+/// A tiny deterministic generator for the crash loop.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n.max(1)
+    }
+}
+
+/// Every version id found in the files below `root` (first line of each file), with the
+/// kept versions of `.jumelle/trash` and `.jumelle/conflicts`.
+fn versions_below(root: &Path, out: &mut std::collections::BTreeSet<u64>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            versions_below(&path, out);
+        } else if let Ok(bytes) = fs::read(&path)
+            && let Some(id) = bytes
+                .split(|b| *b == b'\n')
+                .next()
+                .and_then(|line| std::str::from_utf8(line).ok())
+                .and_then(|line| line.strip_prefix("version "))
+                .and_then(|n| n.parse().ok())
+        {
+            out.insert(id);
+        }
+    }
+}
+
+/// Crash loop (SPEC §14 item 7, roadmap M3 "crash loop 200 iterations clean", ADR 0016):
+/// both trees change between syncs; each sync runs in a child process (controller and
+/// peer) that is killed at a random moment, in any phase (scan, intent, displacements,
+/// copies, commit, compaction), and the next one recovers. After every kill no version
+/// is lost: each one written is still in a tree, in a trash or conflicts store, or was
+/// removed by the test itself (kept aside). Once the kills stop, two syncs converge
+/// and a third has nothing to do.
+///
+/// `JUMELLE_CRASH_LOOP_ITERATIONS` (default 20) and `JUMELLE_CRASH_LOOP_SEED` (default 1).
+#[test]
+fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()> {
+    use std::{
+        collections::BTreeSet,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let iterations = env("JUMELLE_CRASH_LOOP_ITERATIONS", 20);
+    let seed = env("JUMELLE_CRASH_LOOP_SEED", 1);
+    let mut rng = Lcg(seed);
+    let p = Pair::new();
+    let base = p._tmp.path();
+    let (state, aside) = (base.join("state"), base.join("aside"));
+    fs::create_dir(&aside)?;
+    let written: std::cell::RefCell<BTreeSet<u64>> = Default::default();
+    let write_new = |rng: &mut Lcg, path: &Path| -> io::Result<()> {
+        let next = {
+            let mut w = written.borrow_mut();
+            let next = w.last().map_or(1, |n| n + 1);
+            w.insert(next);
+            next
+        };
+        // Mostly small files, some large enough for a copy to take a while.
+        let size = match rng.below(20) {
+            0 => 512 * 1024 + rng.below(1024 * 1024),
+            1..=4 => 16 * 1024 + rng.below(128 * 1024),
+            _ => rng.below(200),
+        };
+        let mut data = format!("version {next}\n").into_bytes();
+        data.resize(data.len() + size as usize, b'.');
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, data)
+    };
+    let random_path = |rng: &mut Lcg| {
+        let dir = ["", "a/", "b/", "a/c/"][rng.below(4) as usize];
+        format!("{dir}f{}", rng.below(8))
+    };
+    let mut aside_n = 0u64;
+    let mut put_aside = |from: &Path| -> io::Result<()> {
+        aside_n += 1;
+        user_rename(from, aside.join(aside_n.to_string()))
+    };
+    for side in [Side::Windows, Side::Wsl] {
+        for _ in 0..30 {
+            let path = p.path(side, &random_path(&mut rng));
+            if !path.exists() {
+                write_new(&mut rng, &path)?;
+            }
+        }
+    }
+
+    let exe = std::env::current_exe()?;
+    let spec = format!(
+        "{}|{}|{}",
+        p.local.display(),
+        p.remote.display(),
+        state.display()
+    );
+    let mut typical = Duration::from_millis(300);
+    let (mut killed, mut finished) = (0, 0);
+    // Where the kills landed, from the child's trace: before the plan was sent (scans,
+    // intent), during the apply, after it (commit, compaction); and recoveries.
+    let (mut before, mut during, mut after, mut recovered) = (0, 0, 0, 0);
+    for i in 0..iterations {
+        // Changes on both sides: new files, edits, deletions, renames.
+        for side in [Side::Windows, Side::Wsl] {
+            let root = p.path(side, "");
+            for _ in 0..rng.below(8) {
+                let files = listing(&root);
+                let target = p.path(side, &random_path(&mut rng));
+                let existing = (!files.is_empty())
+                    .then(|| p.path(side, &files[rng.below(files.len() as u64) as usize]));
+                match (rng.below(4), existing) {
+                    (1, Some(file)) => {
+                        // An edit: the old version is kept aside, a new one written.
+                        put_aside(&file)?;
+                        write_new(&mut rng, &file)?;
+                    }
+                    (2, Some(file)) => put_aside(&file)?,
+                    (3, Some(file)) if !target.exists() => {
+                        fs::create_dir_all(target.parent().unwrap())?;
+                        user_rename(&file, &target)?;
+                    }
+                    _ if !target.exists() => write_new(&mut rng, &target)?,
+                    _ => {}
+                }
+            }
+        }
+        let started = Instant::now();
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "crash_loop_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CRASH_CHILD, &spec)
+            .env("JUMELLE_TRACE", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if i % 4 == 3 {
+            let out = child.wait_with_output()?;
+            assert!(
+                out.status.success(),
+                "iteration {i}: sync failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            typical = started.elapsed();
+            finished += 1;
+        } else {
+            // Most kills late in the run, where the plan is applied (the start of a run is
+            // the process start and the scans).
+            let t = typical.as_micros() as u64;
+            let delay = if rng.below(10) < 3 {
+                rng.below(t * 5 / 4 + 1)
+            } else {
+                t * 6 / 10 + rng.below(t / 2 + 1)
+            };
+            std::thread::sleep(Duration::from_micros(delay));
+            let _ = child.kill();
+            let out = child.wait_with_output()?;
+            let trace = String::from_utf8_lossy(&out.stderr);
+            if trace.contains("interrupted round") {
+                recovered += 1;
+            }
+            // A sync that ended before the kill must have succeeded.
+            if out.status.success() {
+                finished += 1;
+            } else {
+                killed += 1;
+                if !trace.contains("sent lists") {
+                    before += 1;
+                } else if !trace.contains("peer outcomes") {
+                    during += 1;
+                } else {
+                    after += 1;
+                }
+            }
+        }
+        let mut found = BTreeSet::new();
+        for root in [&p.local, &p.remote, &aside] {
+            versions_below(root, &mut found);
+        }
+        let lost: Vec<u64> = written.borrow().difference(&found).copied().collect();
+        assert!(
+            lost.is_empty(),
+            "iteration {i} (seed {seed}): versions lost {lost:?}"
+        );
+    }
+    eprintln!(
+        "crash loop: {iterations} iterations (seed {seed}), {killed} killed ({before} before the plan, {during} during the apply, {after} after it), {finished} finished, {recovered} recoveries"
+    );
+
+    // No more kills: two syncs converge, a third does nothing.
+    let options = crash_loop_options(&state);
+    p.sync(options.clone())?;
+    let second = p.sync(options.clone())?;
+    assert!(second.skipped.is_empty(), "{:?}", second.skipped);
+    // A staging file left by a kill is never synced (its prefix is refused as a tree name).
+    let synced = |root: &Path| -> Vec<String> {
+        let staging = |f: &String| {
+            f.rsplit('/')
+                .next()
+                .is_some_and(|n| n.starts_with(".jumelle-tmp-"))
+        };
+        let (left, kept): (Vec<String>, Vec<String>) = listing(root).into_iter().partition(staging);
+        if !left.is_empty() {
+            eprintln!(
+                "crash loop: staging files left by kills in {}: {left:?}",
+                root.display()
+            );
+        }
+        kept
+    };
+    let (windows, wsl) = (synced(&p.local), synced(&p.remote));
+    assert_eq!(windows, wsl, "the trees differ after two syncs");
+    for file in &windows {
+        assert_eq!(
+            p.read(Side::Windows, file),
+            p.read(Side::Wsl, file),
+            "{file} differs after two syncs"
+        );
+    }
+    let third = p.sync(options)?;
+    assert!(
+        third.copied.is_empty()
+            && third.deleted.is_empty()
+            && third.moved.is_empty()
+            && third.resolved.is_empty()
+            && third.conflicts.is_empty()
+            && third.skipped.is_empty(),
+        "a third sync still acts: {third:?}"
+    );
+    let mut found = BTreeSet::new();
+    for root in [&p.local, &p.remote, &aside] {
+        versions_below(root, &mut found);
+    }
+    assert!(
+        written.borrow().is_subset(&found),
+        "versions lost after convergence"
+    );
+    Ok(())
+}
