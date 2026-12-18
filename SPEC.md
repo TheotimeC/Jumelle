@@ -731,8 +731,11 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > As built (ADR 0020): `jumelle run [SESSION] [--take-over] [--stop-on-eof]`, `jumelle
 > daemon start|stop|status`, `jumelle session add|remove|list`, `jumelle flush|checkpoint|
 > pull-now [SESSION] [--timeout]`, `jumelle mode [MODE] [SESSION]` and `jumelle repair`
-> (one round in both directions that hashes everything again and holds every deletion as
-> a lot to approve: it never deletes). `--session NAME` selects a registered session
+> (one round in the pair's mode, refused while `paused`, that hashes everything again and
+> holds every deletion as a lot to approve: it never deletes, and later rounds hold that
+> lot's deletions again whatever their threshold until it is approved). `jumelle approve`
+> is refused while the mode does not write a side the lot deletes on; a round in such a
+> mode keeps the lot while it only queues those deletions. `--session NAME` selects a registered session
 > wherever the folders are taken; `status [--session]` reads through the daemon when it
 > runs the pair. `jumelle peer` is `jumelle-peer` (a separate binary).
 >

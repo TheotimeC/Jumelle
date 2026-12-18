@@ -8,7 +8,9 @@ use crate::{
     SyncOptions, SyncReport,
     apply::{Applied, LocalPlan, apply},
     conflict_rules::Rules,
-    decisions::{Decided, Decisions, FrozenRecord, HeldChange, HeldLotRecord, held_change},
+    decisions::{
+        Decided, Decisions, FrozenRecord, HeldChange, HeldLotRecord, held_change, lot_pinned,
+    },
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     lock::{PairLock, acquire as acquire_lock},
     plan::Protection,
@@ -742,6 +744,7 @@ impl Session {
         let rules = self.rules(special.resolve.map(|(r, keep)| (r.path.as_str(), keep)))?;
         let only = special.resolve.map(|(r, _)| r.path.as_str());
         let approved = special.approve.map(HeldLotRecord::approved);
+        let pinned = self.decisions.held.as_ref().and_then(HeldLotRecord::pinned);
         let first = self.saved.is_none();
         // Pruning walks the trash: only after full rounds, not after every watch event.
         let prune = (!options.dry_run && scope.is_none()).then_some(TrashLimits {
@@ -913,6 +916,7 @@ impl Session {
             },
             allow_mass_delete: options.allow_mass_delete,
             approved: approved.as_ref(),
+            pinned: pinned.as_ref(),
         };
         let actions = reconcile(&inputs);
         report.queued = actions
@@ -1093,6 +1097,11 @@ impl Session {
         // Without a journal lot (no state folder), ids continue after every id issued,
         // those of a store this session used before included: never backwards.
         let issued = self.decisions.last_lot;
+        let pinned = lot_pinned(
+            self.decisions.held.as_ref(),
+            &actions.held,
+            self.options.hold_for_approval,
+        );
         let memory_lots = &mut self.memory_lots;
         let new_id = || {
             lot.unwrap_or_else(|| {
@@ -1102,7 +1111,7 @@ impl Session {
         };
         let changed = self
             .decisions
-            .record_round(rules, actions, held, new_id, created, decided)
+            .record_round(rules, actions, held, new_id, created, pinned, decided)
             || self.decisions_dirty;
         if changed {
             self.decisions_dirty = match &mut self.store {

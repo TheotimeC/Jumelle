@@ -754,6 +754,19 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
             ),
         ));
     }
+    // In the pair's mode, like any round: a one-way mode repairs that way and queues the
+    // rest; paused applies nothing, so there is nothing to repair.
+    let direction = r.mode.direction();
+    if direction == Direction::Neither {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the pair is in mode {}: a repair would apply nothing (run it with \
+                 --mode two-way, or set another mode in jumelle.toml)",
+                r.mode
+            ),
+        ));
+    }
     let out = Output {
         json: r.json,
         verbose: r.verbose,
@@ -764,14 +777,14 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
         .options
         .clone()
         .rehash(true)
-        .mass_delete(0, 0.0)
+        .hold_for_approval(true)
         .allow_mass_delete(false);
-    let report = one_round(&r, "repair", Direction::Both, out)?;
+    let report = one_round(&r, "repair", direction, out)?;
     crate::print_report(&report, out);
     if let (Some(lot), false) = (report.held_lot, out.json) {
         println!(
-            "repair deleted nothing: the deletions it found are held as lot {lot}; apply them \
-             with `jumelle approve {lot}`"
+            "repair deleted nothing: the deletions it found are held as lot {lot}, which no \
+             later sync applies unasked; apply them with `jumelle approve {lot}`"
         );
     }
     Ok(if report.is_converged() { 0 } else { 1 })

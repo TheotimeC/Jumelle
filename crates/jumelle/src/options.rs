@@ -255,6 +255,7 @@ pub struct SyncOptions {
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) hash_cache_dir: Option<std::path::PathBuf>,
     pub(crate) rehash: bool,
+    pub(crate) hold_for_approval: bool,
     pub(crate) state_dir: Option<std::path::PathBuf>,
     pub(crate) reset_state: bool,
     pub(crate) conflicts: ConflictPolicy,
@@ -288,6 +289,7 @@ impl Default for SyncOptions {
             idle_timeout: Some(Duration::from_secs(120)),
             hash_cache_dir: None,
             rehash: false,
+            hold_for_approval: false,
             state_dir: None,
             reset_state: false,
             conflicts: ConflictPolicy::AlphaWins,
@@ -412,6 +414,19 @@ impl SyncOptions {
         self
     }
 
+    /// Holds every deletion the next rounds find (a threshold of 0), as a lot that later
+    /// rounds hold again whatever their threshold until it is approved
+    /// ([`Session::approve`](crate::Session::approve)): what `jumelle repair` finds is
+    /// never deleted unasked. Default false.
+    pub fn hold_for_approval(mut self, hold: bool) -> Self {
+        self.hold_for_approval = hold;
+        if hold {
+            self.mass_delete_count = 0;
+            self.mass_delete_fraction = 0.0;
+        }
+        self
+    }
+
     /// Saves the *agreed state* (what both folders held after the last sync, ADR 0011) in
     /// this folder, one file per folder pair, so that a later session knows which side
     /// changed, edited or deleted a file since. `None` (the default) keeps it in memory
@@ -529,6 +544,7 @@ impl fmt::Debug for SyncOptions {
             .field("idle_timeout", &self.idle_timeout)
             .field("hash_cache_dir", &self.hash_cache_dir)
             .field("rehash", &self.rehash)
+            .field("hold_for_approval", &self.hold_for_approval)
             .field("state_dir", &self.state_dir)
             .field("reset_state", &self.reset_state)
             .field("conflicts", &self.conflicts)

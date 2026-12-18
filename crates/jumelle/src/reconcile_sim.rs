@@ -82,7 +82,8 @@ use crate::{
     apply::{Applied, NOT_EMPTY},
     conflict_rules::Rules,
     decisions::{
-        Approved, Decided, Decisions, FrozenRecord, HeldChange, held_change, mode_refuses,
+        Approved, Decided, Decisions, FrozenRecord, HeldChange, held_change, lot_pinned,
+        mode_refuses,
     },
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
@@ -150,6 +151,10 @@ struct Stats {
     approvals_refused_mode: AtomicUsize,
     /// Full rounds in a restricted mode that kept a lot whose other deletions were queued.
     lots_kept_queued: AtomicUsize,
+    /// `jumelle repair` rounds (every deletion held, the lot pinned).
+    repairs: AtomicUsize,
+    /// Deletions of a pinned lot that a later round held again instead of applying.
+    pinned_kept: AtomicUsize,
     damaged: AtomicUsize,
 }
 
@@ -190,6 +195,8 @@ static STATS: Stats = Stats {
     frozen_kept_unreadable: AtomicUsize::new(0),
     approvals_refused_mode: AtomicUsize::new(0),
     lots_kept_queued: AtomicUsize::new(0),
+    repairs: AtomicUsize::new(0),
+    pinned_kept: AtomicUsize::new(0),
     damaged: AtomicUsize::new(0),
 };
 
@@ -660,6 +667,8 @@ struct Round {
     resolve: Option<(String, Side)>,
     /// Some paths may be unreadable to the scans.
     unreadable: bool,
+    /// `jumelle repair`: every deletion found is held, as a lot only an approval applies.
+    repair: bool,
 }
 
 impl Round {
@@ -674,6 +683,7 @@ impl Round {
             approve_lot: None,
             resolve: None,
             unreadable: false,
+            repair: false,
         }
     }
 }
@@ -1100,6 +1110,10 @@ impl World {
         if approved.is_some() {
             count(&STATS.approvals, 1);
         }
+        let pinned: Option<Approved> = self.decisions.held.as_ref().and_then(|h| h.pinned());
+        if round.repair {
+            count(&STATS.repairs, 1);
+        }
         let inputs = Inputs {
             agreed: agreed.as_ref(),
             windows: SideView {
@@ -1114,12 +1128,50 @@ impl World {
             rules: &rules,
             only,
             approved: approved.as_ref(),
+            pinned: pinned.as_ref(),
             protection: &protection,
             scope: scope.as_ref(),
-            mass: self.mass,
+            mass: if round.repair {
+                MassDelete {
+                    count: 0,
+                    fraction: 0.0,
+                }
+            } else {
+                self.mass
+            },
             allow_mass_delete: round.allow,
         };
         let mut actions = reconcile(&inputs);
+        // A deletion `jumelle repair` held is applied by an approval (or the option) only:
+        // while both sides hold what they held then, a round keeps it, whatever the
+        // threshold (a normal round would apply those below it).
+        if let Some(pinned) = &pinned
+            && approved.is_none()
+            && !round.allow
+        {
+            for ((side, path), states) in pinned {
+                let now = [scanned(&wf, &wd, path), scanned(&lf, &ld, path)];
+                if now != *states {
+                    continue;
+                }
+                let (displaced, held_side) = match side {
+                    Side::Windows => (&actions.displace_windows, Side::Windows),
+                    Side::Wsl => (&actions.displace_wsl, Side::Wsl),
+                };
+                if displaced.iter().any(|d| &d.path == path) {
+                    return Err(format!(
+                        "a deletion repair held was applied unapproved: {path} on {side:?}"
+                    ));
+                }
+                if actions
+                    .held
+                    .iter()
+                    .any(|h| h.side == held_side && &h.path == path)
+                {
+                    count(&STATS.pinned_kept, 1);
+                }
+            }
+        }
         count(&STATS.rounds, 1);
         count(&STATS.actions, action_count(&actions));
         count(&STATS.conflicts, actions.conflicts.len());
@@ -1407,8 +1459,9 @@ impl World {
                 lot.unwrap_or(0)
             };
             let decided = Decided::new(scope.as_ref(), only, unreadable.iter().map(String::as_str));
-            let changed =
-                d.record_round(&rules, &actions, held, new_id, 0, &decided) || self.decisions_dirty;
+            let pinned_now = lot_pinned(self.decisions.held.as_ref(), &actions.held, round.repair);
+            let changed = d.record_round(&rules, &actions, held, new_id, 0, pinned_now, &decided)
+                || self.decisions_dirty;
             if no_lot {
                 return Err("a new held lot without an intent".into());
             }
@@ -2464,6 +2517,7 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             } else {
                 40
             }),
+            repair: false,
         };
         let frozen: Vec<FrozenRecord> = world.decisions.frozen.values().cloned().collect();
         let mut changed_first = false;
@@ -2494,6 +2548,12 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             world
                 .log
                 .push(format!("-- approve {named} (held {held_id:?})"));
+        } else if rng.chance(4) {
+            // `jumelle repair`: a full round in the mode that holds every deletion.
+            round.repair = true;
+            round.allow = false;
+            round.scoped = false;
+            world.log.push("-- repair".into());
         } else if let Some(record) = rng.pick(&frozen).filter(|_| rng.chance(50)) {
             let path = record.path;
             let mut keep = if rng.chance(50) {
@@ -2584,6 +2644,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
             ("approvals refused (wrong lot id)", &s.approvals_refused),
             ("approvals refused (mode)", &s.approvals_refused_mode),
             ("lots kept while queued", &s.lots_kept_queued),
+            ("repairs", &s.repairs),
+            ("repair-held deletions kept", &s.pinned_kept),
             ("frozen conflicts", &s.frozen),
             ("resolves", &s.resolves),
             ("resolves refused", &s.resolves_refused),
@@ -2608,7 +2670,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          {} progress records ({} by the timer), {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
          ({} deletions approved, {} refused as naming another lot, {} by the mode), \
-         {} lots kept while a restricted mode queued them, {} frozen conflicts \
+         {} lots kept while a restricted mode queued them, {} repairs ({} held deletions \
+         kept unapproved), {} frozen conflicts \
          ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
          unexpected), {} crashes checked against the trees",
         n(&s.rounds),
@@ -2640,6 +2703,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.approvals_refused),
         n(&s.approvals_refused_mode),
         n(&s.lots_kept_queued),
+        n(&s.repairs),
+        n(&s.pinned_kept),
         n(&s.frozen),
         n(&s.frozen_kept_unreadable),
         n(&s.resolves),

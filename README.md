@@ -173,7 +173,7 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle mode [MODE] [SESSION]` | Shows the mode, or changes it in a session the daemon runs: `two-way`, `push-only`, `pull-only`, `paused`. |
 | `jumelle session add\|remove\|list` | Names a `jumelle.toml` as a session for the daemon (`add NAME [--config FILE]`). |
 | `jumelle daemon start\|stop\|status` | The per-user background controller ([details](#-run-in-the-background)). |
-| `jumelle repair` | Hashes every file again on both sides and reconciles them, deleting nothing: deletions it finds are held as a lot for `jumelle approve`. |
+| `jumelle repair` | Hashes every file again on both sides and reconciles them in the pair's mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot for `jumelle approve`, and no later sync applies them unasked, whatever the mass-deletion limit. |
 
 Common flags for `sync`, `run`, `watch`, `repair` and `doctor` (`restore`, `conflicts`,
 `resolve`, `approve`, `status`, `flush`, `checkpoint`, `pull-now` and `mode` take the

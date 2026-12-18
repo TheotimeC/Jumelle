@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! "JUMLDC\0" | version u8 (1) | u64 last lot id ever issued for the pair
-//! | u8 held lot present (0 or 1)
+//! | u8 held lot: 0 none, 1 a lot, 2 a lot `jumelle repair` held
 //!   [ u64 lot id | u64 created (seconds since 1970, controller clock)
 //!   | u64 paths | per path: u8 side (0 Windows, 1 WSL), u32 length, path,
 //!                           state on Windows, state in WSL ]
@@ -60,6 +60,9 @@ pub(crate) struct HeldLotRecord {
     pub created: u64,
     /// Sorted by side, then path.
     pub paths: Vec<HeldPath>,
+    /// Held by `jumelle repair`: its deletions wait for approval whatever the threshold of
+    /// later rounds (a normal round would apply those below it, unasked).
+    pub pinned: bool,
 }
 
 /// A conflict left in place by its policy (`freeze`): both versions as reported.
@@ -221,6 +224,19 @@ impl HeldLotRecord {
     pub(crate) fn count(&self, side: Side) -> usize {
         self.paths.iter().filter(|p| p.side == side).count()
     }
+
+    /// The deletions a round must hold whatever its threshold: those of a lot `jumelle
+    /// repair` held ([`Inputs::pinned`](crate::reconcile::Inputs::pinned)).
+    pub(crate) fn pinned(&self) -> Option<Approved> {
+        self.pinned.then(|| self.approved())
+    }
+}
+
+/// Whether the new lot a round holds (`now`) is one only an approval applies: held by
+/// `jumelle repair` (`repair`), or holding a deletion of such a lot (`current`), which
+/// must not lose that protection when the lot changes.
+pub(crate) fn lot_pinned(current: Option<&HeldLotRecord>, now: &[HeldPath], repair: bool) -> bool {
+    repair || current.is_some_and(|lot| lot.pinned && now.iter().any(|p| lot.paths.contains(p)))
 }
 
 /// What a round does to the held lot.
@@ -372,6 +388,7 @@ impl Decisions {
     /// Records what a committed round decided, after its commit: the change to the held
     /// lot and the frozen conflicts of `actions` where the round decided (`decided`). True
     /// if anything changed. The one place both the session and the simulation do it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_round(
         &mut self,
         rules: &crate::conflict_rules::Rules,
@@ -379,6 +396,7 @@ impl Decisions {
         held: HeldChange,
         new_id: impl FnOnce() -> u64,
         created: u64,
+        pinned: bool,
         decided: &Decided<'_>,
     ) -> bool {
         let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
@@ -389,21 +407,30 @@ impl Decisions {
                 rule: rules.label(f.rule),
             })
             .collect();
-        self.record(held, &actions.held, new_id, created, frozen, |path| {
-            decided.covers(path)
-        })
+        self.record(
+            held,
+            &actions.held,
+            new_id,
+            created,
+            pinned,
+            frozen,
+            |path| decided.covers(path),
+        )
     }
 
     /// Records what a committed round decided: the change to the held lot (`held`, with
-    /// the deletions it held and the id a new lot takes) and the frozen conflicts it found
-    /// where it decided (see [`update_frozen`](Self::update_frozen)). True if anything
-    /// changed. The session and the simulation share it.
+    /// the deletions it held, the id a new lot takes and whether only an approval applies
+    /// it, see [`lot_pinned`]) and the frozen conflicts it found where it decided (see
+    /// [`update_frozen`](Self::update_frozen)). True if anything changed. The session and
+    /// the simulation share it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
         held: HeldChange,
         held_now: &[HeldPath],
         new_id: impl FnOnce() -> u64,
         created: u64,
+        pinned: bool,
         frozen: Vec<FrozenRecord>,
         decided: impl Fn(&str) -> bool,
     ) -> bool {
@@ -415,6 +442,7 @@ impl Decisions {
                     id,
                     created,
                     paths: held_now.to_vec(),
+                    pinned,
                 });
                 self.last_lot = self.last_lot.max(id);
                 changed = true;
@@ -423,7 +451,17 @@ impl Decisions {
                 self.held = None;
                 changed = true;
             }
-            HeldChange::Same | HeldChange::Keep => {}
+            // Repair held the deletions of the lot waiting: only an approval applies them now.
+            HeldChange::Same => {
+                if pinned
+                    && let Some(lot) = &mut self.held
+                    && !lot.pinned
+                {
+                    lot.pinned = true;
+                    changed = true;
+                }
+            }
+            HeldChange::Keep => {}
         }
         self.update_frozen(frozen, decided) || changed
     }
@@ -452,7 +490,7 @@ impl Decisions {
         match &self.held {
             None => out.push(0),
             Some(lot) => {
-                out.push(1);
+                out.push(if lot.pinned { 2 } else { 1 });
                 out.extend_from_slice(&lot.id.to_le_bytes());
                 out.extend_from_slice(&lot.created.to_le_bytes());
                 out.extend_from_slice(&(lot.paths.len() as u64).to_le_bytes());
@@ -527,7 +565,7 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
     }
     let held = match r.u8()? {
         0 => None,
-        1 => {
+        flag @ (1 | 2) => {
             let id = r.u64()?;
             let created = r.u64()?;
             let n = r.count()?;
@@ -554,7 +592,12 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
             if id == 0 || id > last_lot || paths.windows(2).any(|w| w[0].key() >= w[1].key()) {
                 return None;
             }
-            Some(HeldLotRecord { id, created, paths })
+            Some(HeldLotRecord {
+                id,
+                created,
+                paths,
+                pinned: flag == 2,
+            })
         }
         _ => return None,
     };
@@ -624,6 +667,7 @@ pub(crate) fn sample() -> Decisions {
                     states: [Some(Entry::Dir), file(5)],
                 },
             ],
+            pinned: false,
         }),
         frozen: [(frozen.path.clone(), frozen)].into_iter().collect(),
     }
@@ -806,6 +850,31 @@ mod tests {
             held_change(Some(lot), &[], true, push, &queued_wsl),
             HeldChange::Clear
         );
+    }
+
+    #[test]
+    fn a_lot_repair_held_stays_pinned_and_round_trips() {
+        let mut d = sample();
+        let lot = d.held.as_mut().unwrap();
+        assert_eq!(lot.pinned(), None);
+        lot.pinned = true;
+        assert_eq!(lot.pinned(), Some(lot.approved()));
+        let bytes = d.encode();
+        assert_eq!(Decisions::decode(&bytes), Ok(Some(d.clone())));
+        let lot = d.held.as_ref().unwrap();
+        // A new lot that keeps one of its deletions keeps the protection; one that holds
+        // none of them does not, unless repair held it.
+        assert!(lot_pinned(Some(lot), &lot.paths[..1], false));
+        let other = HeldPath {
+            side: Side::Windows,
+            path: "z".into(),
+            states: [file(7), None],
+        };
+        assert!(!lot_pinned(Some(lot), std::slice::from_ref(&other), false));
+        assert!(lot_pinned(None, &[other], true));
+        let mut plain = lot.clone();
+        plain.pinned = false;
+        assert!(!lot_pinned(Some(&plain), &plain.paths, false));
     }
 
     #[test]

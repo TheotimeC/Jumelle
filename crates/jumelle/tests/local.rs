@@ -1158,6 +1158,39 @@ fn lot_ids_never_go_backwards_when_the_state_folder_is_dropped() -> io::Result<(
 }
 
 #[test]
+fn deletions_repair_held_wait_for_approval_across_sessions() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let normal = || SyncOptions::default().state_dir(Some(state.clone()));
+    for i in 0..4 {
+        p.write(Side::Windows, &format!("f{i}"), b"x");
+    }
+    p.sync(normal())?;
+    fs::remove_file(p.path(Side::Wsl, "f0"))?;
+    fs::remove_file(p.path(Side::Wsl, "f1"))?;
+    // Repair: every deletion held, whatever the threshold.
+    let r = p.sync(normal().rehash(true).hold_for_approval(true))?;
+    let lot = r.held_lot.expect("repair holds the deletions");
+    assert!(p.path(Side::Windows, "f0").exists());
+    // Normal syncs, in later sessions, under the default threshold: still held.
+    for _ in 0..2 {
+        let r = p.sync(normal())?;
+        assert!(deleted(&r).is_empty(), "{r:?}");
+        assert_eq!(r.held_lot, Some(lot), "the same lot waits");
+    }
+    // A deletion made after the repair is not repair-held: it is applied.
+    fs::remove_file(p.path(Side::Wsl, "f2"))?;
+    let r = p.sync(normal())?;
+    assert_eq!(deleted(&r), [("f2", Side::Windows)], "{r:?}");
+    let lot = r.held_lot.expect("the repaired deletions still wait");
+    let mut c = p.connect(normal())?;
+    let r = c.session.as_mut().unwrap().approve(lot)?;
+    assert_eq!(r.deleted_windows, 2, "{r:?}");
+    assert!(!p.path(Side::Windows, "f0").exists());
+    Ok(())
+}
+
+#[test]
 fn the_agreed_state_persists_across_sessions() -> io::Result<()> {
     let p = Pair::new();
     let state = p._tmp.path().join("state");
