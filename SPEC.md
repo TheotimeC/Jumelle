@@ -582,17 +582,23 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
 - The peer never executes anything derived from tree content (no git, no shell, no hooks).
 - Recommended deployment: the peer runs in a locked container (no network, read-only root
   filesystem, all capabilities dropped, only the beta root and its staging mounted).
-- **WSL interop must be off where the agent runs.** With interop enabled (the WSL
-  default), any process in the distribution can start Windows programs (`jumelle.exe`,
-  `cmd.exe`, `powershell.exe`) as the Windows user: such a process is a trusted client of
-  the daemon's pipe and has the user's rights on the Windows side, which bypasses every
-  guard in this section and §9.2. When the Linux side is hostile, disable interop in that
-  distribution (`/etc/wsl.conf`: `[interop]` `enabled=false`, then `wsl --terminate
-  <distro>`), and keep the agent from root there (root can edit `wsl.conf`), or run the
-  agent in a container without interop. `jumelle doctor` reads `/etc/wsl.conf` and the
-  `WSLInterop` registration inside the distribution (system files only, nothing from the
-  tree runs) and warns while interop is on. The distribution reports its own state, so
-  the check is advice: an agent with root there can lie to it.
+- **WSL interop must be off, and no Windows drive mounted, where the agent runs.** With
+  interop enabled (the WSL default), any process in the distribution can start Windows
+  programs (`jumelle.exe`, `cmd.exe`, `powershell.exe`) as the Windows user: such a process
+  is a trusted client of the daemon's pipe and has the user's rights on the Windows side.
+  Separately, WSL mounts the Windows drives (`C:` at `/mnt/c`, read-write, as the Windows
+  user) by default (`[automount]`, independent of interop): a process there can rewrite
+  `%LOCALAPPDATA%\jumelle` (sessions, state, decisions, session configurations) or put a
+  program in the Startup folder. Either bypasses every guard in this section and §9.2.
+  When the Linux side is hostile, in that distribution's `/etc/wsl.conf` set `[interop]`
+  `enabled=false` and `[automount]` `enabled=false`, mount no Windows drive from
+  `/etc/fstab` (or set `[automount]` `mountFsTab=false`), then `wsl --terminate <distro>`;
+  keep the agent from root there (root can edit `wsl.conf` and mount), or run the agent in
+  a container with neither interop nor Windows mounts. `jumelle doctor` reads
+  `/etc/wsl.conf`, the `WSLInterop` registration, `/proc/mounts` and `/etc/fstab` inside
+  the distribution (system files only, nothing from the tree runs) and warns while interop
+  is on or a Windows drive is mounted (or comes back at the next start). The distribution
+  reports its own state, so the check is advice: an agent with root there can lie to it.
 
 ### 9.2 Alpha side (trusted tree, untrusted names coming from beta)
 

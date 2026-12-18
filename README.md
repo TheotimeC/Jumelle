@@ -57,12 +57,16 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 ```
 
 > [!IMPORTANT]
-> **Security note: turn WSL interop off where an untrusted agent runs.** By default, any
-> process in a WSL distribution can start Windows programs (`cmd.exe`, `powershell.exe`,
-> `jumelle.exe`) as you, which goes around everything Jumelle checks. In that distribution
-> set `[interop]` `enabled=false` in `/etc/wsl.conf` and run `wsl --terminate <distro>`;
-> do not give the agent root there (or run it in a container). `jumelle doctor` warns
-> while interop is on ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
+> **Security note: turn WSL interop and the Windows drive mounts off where an untrusted
+> agent runs.** By default, any process in a WSL distribution can start Windows programs
+> (`cmd.exe`, `powershell.exe`, `jumelle.exe`) as you, and can read and rewrite your
+> Windows files through `/mnt/c` (including Jumelle's own state in `%LOCALAPPDATA%` and
+> your Startup folder), which goes around everything Jumelle checks. In that distribution
+> set `[interop]` `enabled=false` and `[automount]` `enabled=false` in `/etc/wsl.conf`,
+> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`; do not
+> give the agent root there (or run it in a container with no Windows mounts).
+> `jumelle doctor` warns while interop is on or a Windows drive is mounted
+> ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
 
 <div align="center">
 
