@@ -8,19 +8,28 @@
 //! documented order with the real preconditions (displace or move only the expected
 //! version, move and publish without replacing, remove a folder only if empty,
 //! case-insensitive names on Windows),
-//! then `next_agreed`. The agreed state is persisted through the real journal and snapshot
-//! code ([`StateStore`] on an in-memory disk, ADR 0016): recovery of interrupted rounds,
-//! an intent before the actions, progress records for the Windows side as its actions
-//! complete, a commit or a compaction after the round. Both sides' actions interleave at
-//! random (each side keeps its order).
+//! then the controller's `settle` on the outcomes (cross-checked with the model's own
+//! reading of them), then `next_agreed`. The agreed state is persisted through the real
+//! journal and snapshot code ([`StateStore`] on an in-memory disk, ADR 0016): recovery of
+//! interrupted rounds (`journal::recover_lots`, as the controller calls it), an intent
+//! before the actions, progress records for the Windows side as its actions complete
+//! (`journal::Early`), a commit or a compaction after the round. Both sides' actions
+//! interleave at random (each side keeps its order). `Session::round` itself is not run:
+//! it is bound to a real tree and the peer protocol; the simulation calls the pure steps
+//! it is made of, in its order.
 //!
 //! Faults: a crash stops the round at a random point (before or after the intent is
 //! written, between any two actions, after the last action, inside the commit or the
 //! compaction), possibly cutting the journal write in progress at any byte; the state is
 //! then read back from the disk, as a restarted controller would, and the next full round
 //! recovers the interrupted lot. A concurrent change lands between the scan and the
-//! apply; the agreed state is sometimes reset (`--reset-state`); the journal, the snapshot
-//! or the decisions file is sometimes damaged between rounds (a flipped byte, an outside
+//! apply, and an executor may then race with it (a displacement finds nothing to preserve,
+//! or preserves another version; a move renames another version); a crash part way
+//! through the Windows steps may first record what completed from partial outcomes. Some
+//! paths may be unreadable to a round's scans (held at their agreed entry with the
+//! controller's `hold_unreadable`, which keeps the lots that target them open). The
+//! agreed state is sometimes reset (`--reset-state`); the journal, the snapshot or the
+//! decisions file is sometimes damaged between rounds (a flipped byte, an outside
 //! truncation), and the controller restarts.
 //!
 //! Conflicts follow per-path rules (a random default and up to two gitignore rules, ADR
@@ -51,7 +60,10 @@
 //! * **journal**: after a completed round the files read back exactly as the state in
 //!   memory; after a crash every agreed entry read back is one the path had before the
 //!   round, one the round intended, or one recovery recorded (nothing is invented), and
-//!   the entries a round records give `next_agreed`.
+//!   the entries a round records give `next_agreed`; after a crash in a round without
+//!   concurrent changes, every entry read back that differs from the state before the
+//!   round is held by both trees (an entry is written only once it is true); the open
+//!   lots read back are the ones in memory.
 //!
 //! And on a copy of the world, with no more outside changes:
 //!
@@ -66,7 +78,7 @@
 //! `JUMELLE_RECONCILE_STEPS=<n>` steps each (default 50).
 
 use crate::{
-    Direction, Side, SkipReason, Skipped,
+    Direction, Side, SkipReason, Skipped, SyncReport,
     apply::{Applied, NOT_EMPTY},
     conflict_rules::Rules,
     decisions::{Approved, Decisions, FrozenRecord, HeldChange, held_change},
@@ -80,7 +92,7 @@ use crate::{
     },
     scan::Manifest,
     scope::{Pending, Scope},
-    settle::{KEPT_FOLDER, View, hold_unreadable},
+    settle::{Done, KEPT_FOLDER, View, hold_unreadable, settle},
     state::{MemDisk, Saved, StateStore},
     transfer::Outcome,
     tree::Version,
@@ -116,6 +128,9 @@ struct Stats {
     lots_recovered: AtomicUsize,
     lots_kept_open: AtomicUsize,
     unreadable: AtomicUsize,
+    partial_applied: AtomicUsize,
+    raced: AtomicUsize,
+    checked_true: AtomicUsize,
     entries_recovered: AtomicUsize,
     progress_records: AtomicUsize,
     lots_held: AtomicUsize,
@@ -148,6 +163,9 @@ static STATS: Stats = Stats {
     lots_recovered: AtomicUsize::new(0),
     lots_kept_open: AtomicUsize::new(0),
     unreadable: AtomicUsize::new(0),
+    partial_applied: AtomicUsize::new(0),
+    raced: AtomicUsize::new(0),
+    checked_true: AtomicUsize::new(0),
     entries_recovered: AtomicUsize::new(0),
     progress_records: AtomicUsize::new(0),
     lots_held: AtomicUsize::new(0),
@@ -399,25 +417,43 @@ impl ModelSide {
 
     // Executor operations. `Err` is a refused action.
 
-    fn displace(&mut self, d: &Displace) -> Result<(), String> {
-        if self.files.get(&d.path) != Some(&id_of(&d.expected)) {
-            return Err(format!("displace {}: not the expected version", d.path));
+    /// Moves the expected version into its store. Nothing at the path (in any spelling on
+    /// Windows): nothing to preserve (`Gone`). Another version there: refused, or, with
+    /// `race` (a change between the executor's check and its rename), that version is
+    /// preserved in the conflicts store instead (`Unexpected`).
+    fn displace(&mut self, d: &Displace, race: bool) -> Did {
+        let found = self.files.get(&d.path).copied();
+        if found != Some(id_of(&d.expected)) {
+            if !self.exists(&d.path) && !self.case_clash(&d.path) {
+                return Did::Gone;
+            }
+            return match found {
+                Some(id) if race => {
+                    self.files.remove(&d.path);
+                    self.conflicts.push((d.path.clone(), id));
+                    Did::Unexpected
+                }
+                _ => Did::Refused(format!("displace {}: not the expected version", d.path)),
+            };
         }
         let id = self.files.remove(&d.path).unwrap_or_default();
         match d.store {
             Store::Trash => self.trash.push((d.path.clone(), id)),
             Store::Conflicts => self.conflicts.push((d.path.clone(), id)),
         }
-        Ok(())
+        Did::Done
     }
 
     /// A rename by handle: only the expected version, never over an existing entry
     /// (case-insensitively on Windows, except the source itself), the destination's
-    /// folders created as needed.
-    fn mv(&mut self, m: &Move) -> Result<(), String> {
-        if self.files.get(&m.from) != Some(&id_of(&m.expected)) {
-            return Err(format!("move {}: not the expected version", m.from));
-        }
+    /// folders created as needed. With `race`, another version at the source is renamed
+    /// (`Unexpected`: it stays at the destination, and the next round decides).
+    fn mv(&mut self, m: &Move, race: bool) -> Did {
+        let unexpected = match self.files.get(&m.from) {
+            Some(id) if *id == id_of(&m.expected) => false,
+            Some(_) if race => true,
+            _ => return Did::Refused(format!("move {}: not the expected version", m.from)),
+        };
         let id = self.files.remove(&m.from).unwrap_or_default();
         let refused = if self.exists(&m.to) {
             Some("exists")
@@ -430,11 +466,15 @@ impl ModelSide {
         };
         if let Some(why) = refused {
             self.files.insert(m.from.clone(), id);
-            return Err(format!("move {} -> {}: {why}", m.from, m.to));
+            return Did::Refused(format!("move {} -> {}: {why}", m.from, m.to));
         }
         self.add_parents(&m.to);
         self.files.insert(m.to.clone(), id);
-        Ok(())
+        if unexpected {
+            Did::Unexpected
+        } else {
+            Did::Done
+        }
     }
 
     fn rmdir(&mut self, path: &str) -> Result<(), String> {
@@ -480,6 +520,26 @@ impl ModelSide {
         self.files.insert(path.to_owned(), id_of(v));
         self.ever.insert(id_of(v));
         Ok(())
+    }
+}
+
+/// What an executor step did, as the real executors report it.
+enum Did {
+    Done,
+    /// A displacement found nothing to preserve.
+    Gone,
+    /// Another version than the expected one was moved (see `ModelSide::displace` and
+    /// `ModelSide::mv`).
+    Unexpected,
+    Refused(String),
+}
+
+impl From<Result<(), String>> for Did {
+    fn from(r: Result<(), String>) -> Self {
+        match r {
+            Ok(()) => Did::Done,
+            Err(e) => Did::Refused(e),
+        }
     }
 }
 
@@ -1251,7 +1311,14 @@ impl World {
         }
         let mut next = None;
         let mut failed = HashSet::new();
+        // Folders released from the agreed state although they stay on one side.
+        let mut released: BTreeSet<String> = BTreeSet::new();
         if let Some((done_failed, reported)) = outcome {
+            released.extend(
+                (reported.iter())
+                    .filter(|k| k.detail == KEPT_FOLDER)
+                    .map(|k| k.path.clone()),
+            );
             failed = done_failed;
             count(&STATS.refused_concurrent, failed.len());
             // As the controller does after `settle`: an unreadable path keeps its entry.
@@ -1351,6 +1418,16 @@ impl World {
                     &recovered,
                     next.as_ref(),
                 )?;
+                if !round.concurrent && !first {
+                    count(&STATS.checked_true, 1);
+                    let (w, l) = (self.w.view(None), self.l.view(None));
+                    check_true(
+                        back.as_ref(),
+                        [on_disk.as_ref(), before.as_ref()],
+                        [(&w.0, &w.1), (&l.0, &l.1)],
+                        &released,
+                    )?;
+                }
                 self.log.push(format!(
                     "  read back: open lots {:?}",
                     open.iter().map(|l| l.lot).collect::<Vec<_>>()
@@ -1696,17 +1773,51 @@ impl World {
             + a.move_windows.len()
             + a.rmdir_windows.len()
             + a.mkdir_windows.len();
-        // Outcomes of the Windows steps, as `apply` returns them to the controller.
-        let mut applied = Applied::default();
+        // The outcomes of both sides, as the controller gets them (`Applied` from the
+        // Windows steps, the peer's lists), for `settle`.
+        let mut done = Done {
+            displaced: [Vec::new(), Vec::new()],
+            moved: [Vec::new(), Vec::new()],
+            rmdir: [Vec::new(), Vec::new()],
+            mkdir: [Vec::new(), Vec::new()],
+            copied: [Vec::new(), Vec::new()],
+        };
+        let applied = |done: &Done| Applied {
+            displaced: done.displaced[0].clone(),
+            moved: done.moved[0].clone(),
+            rmdir: done.rmdir[0].clone(),
+            mkdir: done.mkdir[0].clone(),
+        };
+        let structural_done = |done: &Done| {
+            done.displaced[0].len()
+                + done.moved[0].len()
+                + done.rmdir[0].len()
+                + done.mkdir[0].len()
+        };
         let mut pending: Vec<Change> = Vec::new();
         let mut pulls_left = a.pull.len();
+        // What the model expects `settle` to find.
         let mut failed = HashSet::new();
         // Per side (`[windows, wsl]`): removals refused because the folder is not empty.
         let mut not_empty: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        // What the controller reports for the failures that hidden entries cause.
-        let mut reported = Vec::new();
         for op in ops {
             if self.store.disk_mut().tick() {
+                // Sometimes the Windows steps stopped part way: what completed is
+                // recorded from the partial outcomes before the process dies (the
+                // controller's `Early::after_apply` handles steps without an outcome).
+                let so_far = structural_done(&done);
+                if let Some(t) = tracker.as_deref_mut()
+                    && so_far > 0
+                    && so_far < structural
+                    && rng.chance(50)
+                {
+                    let entries = t.after_apply(a, &applied(&done));
+                    count(&STATS.partial_applied, 1);
+                    if !entries.is_empty() {
+                        count(&STATS.progress_records, 1);
+                        let _ = self.store.progress(lot, &entries);
+                    }
+                }
                 return Ok(None);
             }
             let windows = match op {
@@ -1720,39 +1831,60 @@ impl World {
                 Op::Rmdir(_, i, _) => Some(i),
                 _ => None,
             };
-            let (path, result) = match op {
-                Op::Displace(w, d) => (d.path.as_str(), self.side(w).displace(d)),
+            // A race with a concurrent change, possible only when there is one.
+            let race = !strict && rng.chance(40);
+            let (path, did) = match op {
+                Op::Displace(w, d) => (d.path.as_str(), self.side(w).displace(d, race)),
                 Op::Move(w, m) => {
-                    let result = self.side(w).mv(m);
-                    if result.is_err() {
+                    let did = self.side(w).mv(m, race);
+                    if !matches!(did, Did::Done) {
                         // Both halves of a failed move keep their previous state.
                         failed.insert(m.to.clone());
+                        failed.insert(m.from.clone());
                     }
-                    (m.from.as_str(), result)
+                    (m.from.as_str(), did)
                 }
-                Op::Rmdir(w, _, p) => (p, self.side(w).rmdir(p)),
-                Op::Mkdir(w, p) => (p, self.side(w).mkdir(p)),
-                Op::Publish(w, p, v) => (p, self.side(w).publish(p, v)),
+                Op::Rmdir(w, _, p) => (p, self.side(w).rmdir(p).into()),
+                Op::Mkdir(w, p) => (p, self.side(w).mkdir(p).into()),
+                Op::Publish(w, p, v) => (p, self.side(w).publish(p, v).into()),
             };
-            if windows {
-                let outcome: Outcome = result
-                    .as_ref()
-                    .err()
-                    .map(|e| (SkipReason::Changed, e.clone()));
-                match op {
-                    Op::Displace(..) => applied.displaced.push(match &result {
-                        Ok(()) => DisplaceReply::Moved(String::new()),
-                        Err(e) => DisplaceReply::Failed(SkipReason::Changed, e.clone()),
-                    }),
-                    Op::Move(..) => applied.moved.push(match &result {
-                        Ok(()) => MoveReply::Moved,
-                        Err(e) => MoveReply::Failed(SkipReason::Changed, e.clone()),
-                    }),
-                    Op::Rmdir(..) => applied.rmdir.push(outcome),
-                    Op::Mkdir(..) => applied.mkdir.push(outcome),
-                    Op::Publish(..) => {
+            let s = usize::from(!windows);
+            let outcome: Outcome = match &did {
+                // Every refused removal of a folder that is not empty reads the same.
+                Did::Refused(e) if e.contains("not empty") => {
+                    Some((SkipReason::Changed, NOT_EMPTY.into()))
+                }
+                // The reasons the executors give (`apply::create_one`, publishing).
+                Did::Refused(e) if e.contains("case clash") => {
+                    Some((SkipReason::CaseCollision, e.clone()))
+                }
+                Did::Refused(e) if e.contains("a file is") => {
+                    Some((SkipReason::TypeConflict, e.clone()))
+                }
+                Did::Refused(e) if e.ends_with(": exists") => Some((SkipReason::Exists, e.clone())),
+                Did::Refused(e) => Some((SkipReason::Changed, e.clone())),
+                _ => None,
+            };
+            let kept = format!(".jumelle/conflicts/b/{path}");
+            match op {
+                Op::Displace(..) => done.displaced[s].push(match &did {
+                    Did::Done => DisplaceReply::Moved(kept),
+                    Did::Gone => DisplaceReply::Gone,
+                    Did::Unexpected => DisplaceReply::Unexpected(kept),
+                    Did::Refused(e) => DisplaceReply::Failed(SkipReason::Changed, e.clone()),
+                }),
+                Op::Move(..) => done.moved[s].push(match &did {
+                    Did::Done | Did::Gone => MoveReply::Moved,
+                    Did::Unexpected => MoveReply::Unexpected,
+                    Did::Refused(e) => MoveReply::Failed(SkipReason::Changed, e.clone()),
+                }),
+                Op::Rmdir(..) => done.rmdir[s].push(outcome),
+                Op::Mkdir(..) => done.mkdir[s].push(outcome),
+                Op::Publish(..) => {
+                    done.copied[s].push(outcome);
+                    if windows {
                         pulls_left -= 1;
-                        if result.is_ok()
+                        if matches!(did, Did::Done)
                             && let Some(entry) = tracker.as_ref().and_then(|t| t.after_pull(path))
                         {
                             pending.push(entry);
@@ -1760,11 +1892,14 @@ impl World {
                     }
                 }
             }
+            if let Did::Unexpected = did {
+                // Preserved, but not the version planned for: the next round decides.
+                failed.insert(path.to_owned());
+            }
             'refused: {
-                let Err(e) = result else {
+                let Did::Refused(e) = did else {
                     break 'refused;
                 };
-                let s = usize::from(!windows);
                 let list = if windows {
                     &a.rmdir_windows
                 } else {
@@ -1791,26 +1926,18 @@ impl World {
                 if strict && !kept {
                     return Err(format!("planned action refused: {e}"));
                 }
-                if kept {
-                    reported.push(Skipped::new(
-                        path,
-                        side_of(windows),
-                        SkipReason::TypeConflict,
-                        e,
-                    ));
-                }
                 failed.insert(path.to_owned());
             }
             // The controller's progress records.
             let Some(t) = tracker.as_deref_mut() else {
                 continue;
             };
-            let done = applied.displaced.len()
-                + applied.moved.len()
-                + applied.rmdir.len()
-                + applied.mkdir.len();
-            if windows && structural > 0 && done == structural && !matches!(op, Op::Publish(..)) {
-                let entries = t.after_apply(a, &applied);
+            if windows
+                && structural > 0
+                && structural_done(&done) == structural
+                && !matches!(op, Op::Publish(..))
+            {
+                let entries = t.after_apply(a, &applied(&done));
                 if !entries.is_empty() {
                     count(&STATS.progress_records, 1);
                     if self.store.progress(lot, &entries).is_err() {
@@ -1833,29 +1960,41 @@ impl World {
                 }
             }
         }
-        // As the controller does (`settle`): release what only hidden entries keep.
-        let mut released = 0;
+        // Release what only hidden entries keep (the model's own reading of the
+        // outcomes), then cross-check it with the controller's `settle`, whose failures
+        // and report the round uses.
         for (s, list) in [&a.rmdir_windows, &a.rmdir_wsl].into_iter().enumerate() {
             let free = released_folders(list, |i| not_empty[s].contains(&i), &failed);
             for &i in &not_empty[s] {
-                let (detail, side) = (
-                    if free.contains(&i) {
-                        KEPT_FOLDER
-                    } else {
-                        NOT_EMPTY
-                    },
-                    side_of(s == 0),
-                );
-                reported.push(Skipped::new(&list[i], side, SkipReason::Changed, detail));
-                if free.contains(&i) {
-                    released += 1;
-                } else {
+                if !free.contains(&i) {
                     failed.insert(list[i].clone());
                 }
             }
         }
-        count(&STATS.released, released);
-        Ok(Some((failed, reported)))
+        let mut report = SyncReport::default();
+        let mut settled = HashSet::new();
+        settle(a, &done, &mut report, &mut settled);
+        if settled != failed {
+            return Err(format!(
+                "settle: failed {settled:?}, the model expects {failed:?}"
+            ));
+        }
+        count(
+            &STATS.released,
+            (report.skipped.iter())
+                .filter(|k| k.detail == KEPT_FOLDER)
+                .count(),
+        );
+        count(
+            &STATS.raced,
+            (done.displaced.iter().flatten())
+                .filter(|r| matches!(r, DisplaceReply::Gone | DisplaceReply::Unexpected(_)))
+                .count()
+                + (done.moved.iter().flatten())
+                    .filter(|r| **r == MoveReply::Unexpected)
+                    .count(),
+        );
+        Ok(Some((settled, report.skipped)))
     }
 
     /// Paths both trees may differ on, from a round's report.
@@ -1966,6 +2105,46 @@ fn check_read_back(
         if !allowed {
             return Err(format!(
                 "journal: {path} read back as {now:?}, never intended"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// After a crash in a round without concurrent changes: every agreed entry read back that
+/// differs from the state before the round (in memory and on disk) was written only once
+/// true, so both trees hold it now (the full views of each side at the crash). A folder
+/// the round released from the agreed state stays on its side (`released`).
+fn check_true(
+    back: Option<&Agreed>,
+    before: [Option<&Agreed>; 2],
+    views: [(&Manifest, &BTreeSet<String>); 2],
+    released: &BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(back) = back else {
+        return Ok(());
+    };
+    let mut paths: BTreeSet<&str> = back
+        .files
+        .keys()
+        .chain(&back.dirs)
+        .map(String::as_str)
+        .collect();
+    for a in before.into_iter().flatten() {
+        paths.extend(a.files.keys().chain(&a.dirs).map(String::as_str));
+    }
+    for path in paths {
+        let now = agreed_state(Some(back), path);
+        if before.iter().any(|a| agreed_state(*a, path) == now)
+            || (now.is_none() && released.contains(path))
+        {
+            continue;
+        }
+        let held = views.map(|(files, dirs)| scanned(files, dirs, path));
+        if held != [now, now] {
+            return Err(format!(
+                "journal: {path} read back as {now:?}, but the sides hold {held:?}: an \
+                 entry was written before it was true"
             ));
         }
     }
@@ -2097,12 +2276,20 @@ fn check_quiescent(world: &World, rng: &mut Rng) -> Result<(), String> {
             format!("one-sided change gave conflicts {conflicts:?}"),
         ));
     }
+    let kept_folder = |k: &Skipped| {
+        k.reason == SkipReason::Changed && [KEPT_FOLDER, NOT_EMPTY].contains(&k.detail.as_str())
+    };
     let skipped_ok = round.skipped.iter().all(|s| {
         matches!(
             s.reason,
             SkipReason::CaseCollision | SkipReason::Protected | SkipReason::TypeConflict
-        ) || (s.reason == SkipReason::Changed
-            && [KEPT_FOLDER, NOT_EMPTY].contains(&s.detail.as_str()))
+        ) || kept_folder(s)
+            // A file that cannot replace a folder kept by hidden entries.
+            || (s.reason == SkipReason::Exists
+                && round
+                    .skipped
+                    .iter()
+                    .any(|k| kept_folder(k) && k.side == s.side && k.path == s.path))
     });
     if !skipped_ok {
         return Err(ctx(&q, format!("unexpected skips {:?}", round.skipped)));
@@ -2246,7 +2433,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          {} progress records, {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
          ({} deletions approved), {} frozen conflicts, {} resolves ({} refused as changed), \
-         {} files damaged",
+         {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
+         unexpected), {} crashes checked against the trees",
         n(&s.rounds),
         n(&s.first_sync_compared),
         n(&s.actions),
@@ -2276,6 +2464,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.resolves),
         n(&s.resolves_refused),
         n(&s.damaged),
+        n(&s.partial_applied),
+        n(&s.raced),
+        n(&s.checked_true),
     );
 }
 
