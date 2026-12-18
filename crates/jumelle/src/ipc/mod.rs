@@ -64,10 +64,10 @@
 //! to local operation), and [`Server::bind`] fails with it.
 
 mod conn;
-mod protocol;
 /// The decoders and an in-memory stream, for `crate::fuzzing`.
 #[cfg(feature = "fuzzing")]
 pub(crate) mod fuzz;
+mod protocol;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, windows))]

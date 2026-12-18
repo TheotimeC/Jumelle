@@ -173,6 +173,8 @@ pub enum Request {
     },
     /// Stop the daemon: the handler flushes and releases its sessions; a reply other than
     /// a failure makes the server stop accepting and return once its connections end.
+    /// The server waits for the client to close after that reply (at most its write
+    /// timeout), so a client should drop its connection once it has read it.
     Stop,
 }
 
