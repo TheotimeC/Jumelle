@@ -949,6 +949,145 @@ fn the_mass_deletion_guard_holds_deletions_until_approved() -> io::Result<()> {
 }
 
 #[test]
+fn per_path_rules_freeze_and_resolve_across_sessions() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || {
+        SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .conflict_rule("*.lock", ConflictPolicy::Freeze)
+    };
+    p.write(Side::Windows, "Cargo.lock", b"agreed");
+    p.write(Side::Windows, "main.rs", b"agreed");
+    p.sync(options())?;
+    for (side, data) in [
+        (Side::Windows, &b"windows"[..]),
+        (Side::Wsl, &b"wsl edit"[..]),
+    ] {
+        p.write(side, "Cargo.lock", data);
+        p.write(side, "main.rs", data);
+    }
+    let r = p.sync(options())?;
+    assert_eq!(r.conflicts, ["Cargo.lock"]);
+    assert_eq!(r.resolved.len(), 1, "main.rs by the default policy");
+
+    // Another session (another process) sees what waits, and resolves it.
+    let mut c = p.connect(options())?;
+    let session = c.session.as_mut().unwrap();
+    let pending = session.pending_decisions();
+    assert_eq!(pending.frozen.len(), 1);
+    let f = &pending.frozen[0];
+    assert_eq!(
+        (f.path.as_str(), f.windows_size, f.wsl_size),
+        ("Cargo.lock", 7, 8)
+    );
+    assert_eq!(f.rule, r#"rules[0] "*.lock" (freeze)"#);
+    assert!(pending.held.is_empty());
+    let r = session.resolve("Cargo.lock", Side::Wsl)?;
+    assert_eq!(r.resolved[0].winner, Side::Wsl);
+    assert!(session.pending_decisions().frozen.is_empty());
+    drop(c);
+    assert_eq!(p.read(Side::Windows, "Cargo.lock").unwrap(), b"wsl edit");
+    assert_eq!(
+        kept(&p, Side::Windows, "conflicts"),
+        [("Cargo.lock".to_owned(), b"windows".to_vec())]
+    );
+    assert_eq!(
+        kept(&p, Side::Wsl, "conflicts"),
+        [("main.rs".to_owned(), b"wsl edit".to_vec())]
+    );
+    // The controller's log says which rule decided each conflict.
+    let log: String = fs::read_dir(&state)?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".conflicts.jsonl")
+        })
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect();
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert_eq!(lines[0]["path"], "main.rs");
+    assert_eq!(lines[0]["rule"], "default (alpha-wins)");
+    assert_eq!(
+        (lines[1]["path"].as_str(), lines[1]["rule"].as_str()),
+        (Some("Cargo.lock"), Some("resolve"))
+    );
+    assert_eq!(
+        (lines[1]["side"].as_str(), lines[1]["winner"].as_str()),
+        (Some("windows"), Some("wsl"))
+    );
+    assert_eq!(lines[1]["size"], 7);
+
+    // A direction that forbids writing the other side refuses the resolve.
+    p.write(Side::Windows, "Cargo.lock", b"windows again");
+    p.write(Side::Wsl, "Cargo.lock", b"wsl again");
+    p.sync(options())?;
+    let mut c = p.connect(options().direction(Direction::ToWsl))?;
+    let e = c
+        .session
+        .as_mut()
+        .unwrap()
+        .resolve("Cargo.lock", Side::Wsl)
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    // The session is still usable.
+    c.sync()?;
+    Ok(())
+}
+
+#[test]
+fn a_held_lot_is_approved_in_a_later_session() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || {
+        SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .mass_delete(2, 0.0)
+    };
+    for i in 0..5 {
+        p.write(Side::Windows, &format!("f{i}"), b"x");
+    }
+    p.sync(options())?;
+    for i in 0..3 {
+        fs::remove_file(p.path(Side::Wsl, &format!("f{i}")))?;
+    }
+    let r = p.sync(options())?;
+    let lot = r.held_lot.expect("a held lot");
+    assert!(
+        r.skipped[0]
+            .detail
+            .contains(&format!("jumelle approve {lot}")),
+        "{r:?}"
+    );
+    // The same deletions held again keep their lot.
+    assert_eq!(p.sync(options())?.held_lot, Some(lot));
+
+    let mut c = p.connect(options())?;
+    let session = c.session.as_mut().unwrap();
+    let held = session.held_lots();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].id, held[0].side, held[0].count),
+        (lot, Side::Windows, 3)
+    );
+    assert!(held[0].created > std::time::UNIX_EPOCH);
+    let e = session.approve(lot + 1).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    let r = session.approve(lot)?;
+    assert_eq!(r.deleted_windows, 3, "{r:?}");
+    assert!(r.is_converged());
+    assert!(session.held_lots().is_empty());
+    drop(c);
+    assert_eq!(listing(&p.local), ["f3", "f4"]);
+    Ok(())
+}
+
+#[test]
 fn the_agreed_state_persists_across_sessions() -> io::Result<()> {
     let p = Pair::new();
     let state = p._tmp.path().join("state");
