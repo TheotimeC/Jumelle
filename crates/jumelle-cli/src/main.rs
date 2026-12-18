@@ -1,11 +1,15 @@
 //! `jumelle`: sync a Windows folder with a WSL folder from the command line.
 
 mod config;
+mod restore;
 mod setup;
 
 use clap::{Args, Parser, Subcommand};
 use config::{Resolved, SyncArgs};
-use jumelle::{Progress, Session, Side, SyncReport, human_bytes};
+use jumelle::{
+    Progress, Session, Side, StopToken, SyncReport, WatchEvent, WatchMode, WatchOptions,
+    human_bytes, printable, watch,
+};
 use std::{
     io::{self, IsTerminal, Write},
     process::ExitCode,
@@ -19,7 +23,10 @@ use std::{
 /// Fast, safe file sync between a Windows folder and a WSL folder.
 ///
 /// Settings come from command-line flags, then from `jumelle.toml` in the current
-/// directory (or the file given with --config). Run `jumelle init` to create one.
+/// directory (or the file given with --config).
+///
+/// From your Windows project folder, run `jumelle watch --wsl '~/app'`.
+/// Run `jumelle install-peer` once for the WSL distribution you use.
 #[derive(Parser)]
 #[command(name = "jumelle", version, propagate_version = true)]
 struct Cli {
@@ -29,15 +36,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sync once and exit. Exit code: 0 converged, 1 conflicts or skipped paths, 2 error.
+    /// Sync once and exit: copies creations and edits, applies deletions (into
+    /// .jumelle/trash), resolves conflicts by policy. Exit code: 0 in sync (resolved
+    /// conflicts included), 1 unresolved conflicts or skipped paths (including deletions
+    /// held by the mass-deletion guard), 2 error (including a tree identity mismatch).
     Sync(SyncArgs),
-    /// Keep syncing: one round every --interval, reusing the same peer and caches.
+    /// Keep syncing as files change on either side, reusing the same peer and caches.
     Watch {
         #[command(flatten)]
         sync: SyncArgs,
-        /// Time between rounds, e.g. 500ms, 2s, 1m.
-        #[arg(long, default_value = "2s", value_parser = config::parse_duration)]
-        interval: Duration,
+        /// Time between full rounds when change events are off or unavailable, e.g. 500ms,
+        /// 2s, 1m.
+        #[arg(long, value_parser = config::parse_duration)]
+        interval: Option<Duration>,
+        /// Quiet time after the last change before syncing (default 100ms).
+        #[arg(long, value_parser = config::parse_duration)]
+        debounce: Option<Duration>,
+        /// Never wait longer than this after the first change of a burst (default 1s).
+        #[arg(long, value_parser = config::parse_duration)]
+        max_delay: Option<Duration>,
+        /// Full scan at least this often, as a safety net (default 5m; "never" disables).
+        #[arg(long, value_name = "TIME")]
+        rescan: Option<String>,
+        /// Do not use change events: one full round every --interval.
+        #[arg(long)]
+        poll: bool,
     },
     /// Write a commented jumelle.toml in the current directory.
     Init(InitArgs),
@@ -45,6 +68,14 @@ enum Command {
     InstallPeer(setup::InstallArgs),
     /// Check WSL, the peer and both folders, and explain what is wrong.
     Doctor(SyncArgs),
+    /// List the versions a sync deleted or replaced (kept in .jumelle/trash and
+    /// .jumelle/conflicts on each side), or put one back without replacing anything. A
+    /// restored file is copied to the other side by the next sync.
+    ///
+    /// Examples: `jumelle restore --list`, `jumelle restore --list src/`,
+    /// `jumelle restore src/main.rs`, `jumelle restore trash/<batch>/src/main.rs --to
+    /// src/main.old.rs`.
+    Restore(restore::RestoreArgs),
 }
 
 #[derive(Args)]
@@ -62,15 +93,46 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Sync(args) => run_sync(&args),
-        Command::Watch { sync, interval } => run_watch(&sync, interval),
+        Command::Watch {
+            sync,
+            interval,
+            debounce,
+            max_delay,
+            rescan,
+            poll,
+        } => {
+            let rescan = rescan
+                .map(|text| config::parse_rescan(&text))
+                .transpose()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+            rescan.and_then(|rescan| {
+                run_watch(&sync, |o: &mut WatchOptions| {
+                    if let Some(d) = interval {
+                        o.poll_interval = d;
+                    }
+                    if let Some(d) = debounce {
+                        o.debounce = d;
+                    }
+                    if let Some(d) = max_delay {
+                        o.max_delay = d;
+                    }
+                    if let Some(r) = rescan {
+                        o.rescan = r;
+                    }
+                    o.events &= !poll;
+                })
+            })
+        }
         Command::Init(args) => config::init(args.windows, args.linux, args.force).map(|()| 0),
         Command::InstallPeer(args) => setup::install_peer(&args).map(|()| 0),
         Command::Doctor(args) => setup::doctor(&args),
+        Command::Restore(args) => restore::run(&args),
     };
     match result {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("error: {e}");
+            // Errors can quote what the peer said: never let it drive the terminal.
+            eprintln!("error: {}", printable(&e.to_string()));
             ExitCode::from(2)
         }
     }
@@ -101,7 +163,7 @@ fn progress(quiet: bool, verbose: bool) -> impl Fn(&Progress<'_>) + Send + Sync 
             let sum = done.fetch_add(*bytes, Ordering::Relaxed) + bytes;
             if verbose {
                 let arrow = if *to == Side::Windows { "<-" } else { "->" };
-                eprintln!("  {arrow} {path}");
+                eprintln!("  {arrow} {}", printable(path));
             } else if tty {
                 let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
                 if last.elapsed() > Duration::from_millis(200) {
@@ -131,57 +193,91 @@ fn run_sync(args: &SyncArgs) -> io::Result<u8> {
     Ok(if report.is_converged() { 0 } else { 1 })
 }
 
-fn run_watch(args: &SyncArgs, interval: Duration) -> io::Result<u8> {
+fn run_watch(args: &SyncArgs, tune: impl FnOnce(&mut WatchOptions)) -> io::Result<u8> {
     let r = config::resolve(args)?;
+    let mut options = r.watch.clone();
+    tune(&mut options);
     if !r.quiet {
         eprintln!(
-            "watching {} <-> {} every {interval:?} (Ctrl+C to stop)",
+            "watching {} <-> {} (Ctrl+C to stop)",
             r.pair.windows_root.display(),
             r.pair.linux_root
         );
     }
-    let mut session: Option<Session> = None;
-    let mut backoff = interval;
-    let mut last_issues: Vec<String> = Vec::new();
-    loop {
-        let started = Instant::now();
-        let outcome = match session.as_mut() {
-            Some(s) => s.sync(),
-            None => connect(&r).and_then(|mut s| {
-                let report = s.sync();
-                session = Some(s);
-                report
-            }),
-        };
-        match outcome {
-            Ok(report) => {
-                backoff = interval;
+    // `--reset-state` applies to the first session only: a reconnection must not forget
+    // what the rounds since then agreed on.
+    // Both share one lock slot: a reconnection keeps the pair locked (ADR 0011).
+    let base = r.options.clone().keep_pair_lock();
+    let reset = base.clone();
+    let later = base.reset_state(false);
+    let first = std::cell::Cell::new(true);
+    let stop = StopToken::new();
+    let refused = std::cell::RefCell::new(None);
+    watch(
+        || {
+            let options = if first.replace(false) { &reset } else { &later };
+            let options = options.clone().on_progress(progress(r.quiet, r.verbose));
+            r.pair.connect(r.transport, options)
+        },
+        &options,
+        &stop,
+        |event| match event {
+            WatchEvent::Mode(mode) if !r.quiet => match mode {
+                WatchMode::Events => eprintln!(
+                    "following changes on both sides (settle {:?}, full rescan {})",
+                    options.debounce,
+                    options
+                        .rescan
+                        .map_or("never".to_owned(), |d| format!("every {d:?}")),
+                ),
+                WatchMode::Polling { reason } if reason.is_empty() => {
+                    eprintln!("polling every {:?}", options.poll_interval)
+                }
+                WatchMode::Polling { reason } => eprintln!(
+                    "{}; polling every {:?} instead of following changes",
+                    printable(reason),
+                    options.poll_interval
+                ),
+            },
+            WatchEvent::Round(round) => {
                 // Print when files moved or when the list of problems changed, so a
                 // persistent conflict is reported once, not every round.
-                let issues: Vec<String> = report
-                    .conflicts
-                    .iter()
-                    .map(ToString::to_string)
-                    .chain(report.skipped.iter().map(ToString::to_string))
-                    .collect();
-                let changed = report.to_windows + report.to_wsl > 0 || issues != last_issues;
-                last_issues = issues;
-                if r.json || changed || r.verbose {
-                    print_report(&report, &r);
+                let report = &round.report;
+                if r.json
+                    || r.verbose
+                    || report.to_windows + report.to_wsl > 0
+                    || !report.deleted.is_empty()
+                    || !report.resolved.is_empty()
+                    || !report.moved.is_empty()
+                    || round.issues_changed
+                {
+                    let mut shown = report.clone();
+                    // Problems found by earlier rounds still stand: list them all.
+                    shown.conflicts = round.conflicts.clone();
+                    shown.skipped = round.skipped.clone();
+                    print_report(&shown, &r);
                 }
             }
-            Err(e) => {
-                // WSL restarted, laptop resumed...: reconnect with a growing delay.
-                eprintln!("sync failed: {e}; retrying in {backoff:?}");
-                session = None;
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(60));
-                continue;
+            // Another sync or watch owns the pair: retrying would only wait for it.
+            WatchEvent::Disconnected { error, .. }
+                if error.kind() == io::ErrorKind::ResourceBusy =>
+            {
+                *refused.borrow_mut() = Some(io::Error::new(error.kind(), error.to_string()));
+                stop.stop();
             }
-        }
-        if let Some(rest) = interval.checked_sub(started.elapsed()) {
-            std::thread::sleep(rest);
-        }
+            WatchEvent::Disconnected { error, retry_in } => {
+                // WSL restarted, laptop resumed...: reconnected with a growing delay.
+                eprintln!(
+                    "sync failed: {}; retrying in {retry_in:?}",
+                    printable(&error.to_string())
+                );
+            }
+            _ => {}
+        },
+    )?;
+    match refused.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(0),
     }
 }
 
@@ -195,10 +291,47 @@ fn print_report(report: &SyncReport, r: &Resolved) {
     }
     println!("{report}");
     let limit = if r.verbose { usize::MAX } else { 20 };
+    if !report.deleted.is_empty() {
+        let verb = if report.dry_run {
+            "would delete"
+        } else {
+            "deleted (kept in .jumelle/trash)"
+        };
+        println!("{verb}:");
+        for d in report.deleted.iter().take(limit) {
+            println!("  {d}");
+        }
+        more(report.deleted.len(), limit);
+    }
+    if r.verbose && !report.moved.is_empty() {
+        println!(
+            "{}:",
+            if report.dry_run {
+                "would move"
+            } else {
+                "moved"
+            }
+        );
+        for m in &report.moved {
+            println!("  {m}");
+        }
+    }
+    if !report.resolved.is_empty() {
+        let verb = if report.dry_run {
+            "conflicts that would be resolved"
+        } else {
+            "conflicts resolved (losing version kept in .jumelle/conflicts)"
+        };
+        println!("{verb}:");
+        for c in report.resolved.iter().take(limit) {
+            println!("  {c}");
+        }
+        more(report.resolved.len(), limit);
+    }
     if !report.conflicts.is_empty() {
         println!("conflicts (different on both sides, both kept):");
         for c in report.conflicts.iter().take(limit) {
-            println!("  {c}");
+            println!("  {}", printable(c));
         }
         more(report.conflicts.len(), limit);
     }
@@ -214,7 +347,7 @@ fn print_report(report: &SyncReport, r: &Resolved) {
             println!(
                 "  would copy to {}: {} ({})",
                 c.to,
-                c.path,
+                printable(&c.path),
                 human_bytes(c.bytes)
             );
         }
@@ -224,5 +357,21 @@ fn print_report(report: &SyncReport, r: &Resolved) {
 fn more(total: usize, shown: usize) {
     if total > shown {
         println!("  ... and {} more (use --verbose or --json)", total - shown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_accepts_a_wsl_folder_without_a_windows_positional() {
+        let cli = Cli::try_parse_from(["jumelle", "watch", "--wsl", "~/agent project"]).unwrap();
+        let Command::Watch { sync, .. } = cli.command else {
+            panic!("expected watch");
+        };
+        assert!(sync.windows.is_none());
+        assert_eq!(sync.wsl.as_deref(), Some("~/agent project"));
+        assert!(Cli::try_parse_from(["jumelle", "watch", ".", "~/old", "--wsl", "~/new"]).is_err());
     }
 }

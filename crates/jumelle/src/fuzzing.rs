@@ -1,0 +1,250 @@
+//! Entry points for the fuzz targets of `fuzz/`, compiled only with the `fuzzing`
+//! feature. Not a stable API.
+//!
+//! Each function feeds arbitrary bytes to one decoder the controller runs on data it does
+//! not trust (what the peer sends, the files it keeps in `%LOCALAPPDATA%`), followed by
+//! the checks the controller applies to the result. None of them may panic, hang or
+//! allocate without bound, whatever the input.
+
+use crate::{
+    SyncOptions,
+    protocol::{DisplaceOutcome, Failure, MoveOutcome, Reply, RestoreReply, WireKept},
+    reconcile::{Displace, Store},
+    scan::HashCache,
+    scope::Scope,
+    session::{peer_kept, receive_manifest},
+    settle::{peer_displaced, peer_failures, peer_moved},
+    state::Saved,
+    wire::{FrameReader, check_magic},
+};
+use std::io;
+
+fn reader(data: &[u8]) -> FrameReader {
+    FrameReader::new(Box::new(io::Cursor::new(data.to_vec())))
+}
+
+/// What a peer sends during one round, after its magic: reply, identity, manifest
+/// (files, folders, skips), then the outcomes of a plan made from that manifest
+/// (displacements, moves, folder removals and creations, received files). The first byte
+/// chooses a full or a targeted round.
+pub fn peer_round(data: &[u8]) {
+    let Some((&mode, data)) = data.split_first() else {
+        return;
+    };
+    let mut r = reader(data);
+    let options = SyncOptions::default()
+        .max_entries(4096)
+        .max_file_size(1 << 20);
+    let mut scope = Scope::default();
+    scope.shallow.insert(String::new());
+    scope.deep.insert("a".into());
+    let scope = (mode & 1 == 1).then_some(&scope);
+    let Ok(remote) = receive_manifest(&mut r, &options, scope) else {
+        return;
+    };
+    let planned: Vec<Displace> = remote
+        .files
+        .iter()
+        .take(16)
+        .enumerate()
+        .map(|(i, (path, v))| Displace {
+            path: path.clone(),
+            expected: *v,
+            store: if i % 2 == 0 {
+                Store::Trash
+            } else {
+                Store::Conflicts
+            },
+        })
+        .collect();
+    let Ok(displaced) = r.list::<DisplaceOutcome>(planned.len()) else {
+        return;
+    };
+    let _ = peer_displaced(displaced, &planned);
+    let Ok(moved) = r.list::<MoveOutcome>(8) else {
+        return;
+    };
+    let _ = peer_moved(moved, 8);
+    for _ in 0..3 {
+        let Ok(failed) = r.list::<Failure>(8) else {
+            return;
+        };
+        let _ = peer_failures(failed, 8);
+    }
+}
+
+/// What a peer answers to `jumelle restore`: a reply and its list of kept versions, then
+/// the reply to a restore request.
+pub fn peer_restore(data: &[u8]) {
+    let mut r = reader(data);
+    if let Ok(Reply::Ready) = r.message::<Reply>()
+        && let Ok(listed) = r.list::<WireKept>(4096)
+    {
+        let _ = peer_kept(listed.clone(), None);
+        let _ = peer_kept(listed, Some("a/b"));
+    }
+    let _ = r.message::<RestoreReply>();
+}
+
+/// The peer's magic, then hint and pong frames as an idle controller reads them.
+pub fn peer_idle(data: &[u8]) {
+    if let Some((hello, rest)) = data.split_first_chunk::<8>() {
+        let _ = check_magic(hello);
+        let mut r = reader(rest);
+        for _ in 0..64 {
+            if r.idle().is_err() {
+                break;
+            }
+        }
+        let _ = r.take_hints();
+    }
+}
+
+/// The agreed state and hash cache files. The input is used as is, and also as a body
+/// whose checksum is appended, so the fuzzer reaches the parsers behind the checksum.
+pub fn saved_files(data: &[u8]) {
+    let mut sealed = data.to_vec();
+    sealed.extend_from_slice(blake3::hash(data).as_bytes());
+    for bytes in [data, &sealed[..]] {
+        let _ = Saved::decode(bytes);
+        let _ = HashCache::decode(bytes);
+    }
+}
+
+/// A well-formed round as a peer sends it, after its magic: a starting point for the
+/// fuzzer's corpus and for the mutation test below. The first byte selects a full round.
+pub fn sample_peer_round() -> Vec<u8> {
+    use crate::{
+        Side, SkipReason, Skipped,
+        protocol::{DisplaceReply, Identity, MoveReply},
+        tree::Version,
+        wire::SharedWriter,
+    };
+    let out = Capture::default();
+    let w = SharedWriter::new(Box::new(out.clone()));
+    let v = |n: u8| Version {
+        len: u64::from(n),
+        hash: [n; 32],
+    };
+    let steps = || -> io::Result<()> {
+        w.message(&Reply::Ready)?;
+        w.message(&Identity::Present([7; 16]))?;
+        w.list(&[("a/x".to_owned(), v(1)), ("b".to_owned(), v(2))])?;
+        w.list(&["a".to_owned(), "e".to_owned()])?;
+        w.list(&[Skipped::new("l", Side::Wsl, SkipReason::Symlink, "link")])?;
+        w.list::<DisplaceOutcome>(&[
+            (
+                0,
+                DisplaceReply::Moved(".jumelle/trash/20261214T153012Z-3fa9/a/x".into()),
+            ),
+            (
+                1,
+                DisplaceReply::Failed(SkipReason::Changed, "changed".into()),
+            ),
+        ])?;
+        w.list::<MoveOutcome>(&[(0, MoveReply::Moved), (3, MoveReply::Unexpected)])?;
+        for _ in 0..3 {
+            w.list::<Failure>(&[(2, SkipReason::Io, "denied".into())])?;
+        }
+        Ok(())
+    };
+    let _ = steps();
+    let mut bytes = vec![0];
+    bytes.extend(out.take());
+    bytes
+}
+
+/// A well-formed answer to a list request and to a restore request.
+pub fn sample_peer_restore() -> Vec<u8> {
+    use crate::wire::SharedWriter;
+    let out = Capture::default();
+    let w = SharedWriter::new(Box::new(out.clone()));
+    let steps = || -> io::Result<()> {
+        w.message(&Reply::Ready)?;
+        w.list::<WireKept>(&[
+            (
+                Store::Trash,
+                "20261214T153012Z-3fa9".into(),
+                "a/b/c".into(),
+                3,
+            ),
+            (
+                Store::Conflicts,
+                "20261213T010203Z-0000".into(),
+                "a/b".into(),
+                0,
+            ),
+        ])?;
+        w.message(&RestoreReply::Restored(3))
+    };
+    let _ = steps();
+    out.take()
+}
+
+/// A writer whose bytes can be taken back.
+#[derive(Clone, Default)]
+struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Capture {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl io::Write for Capture {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every truncation and many byte changes of well-formed streams.
+    #[test]
+    fn mutated_well_formed_streams_are_refused_cleanly() {
+        for (sample, run) in [
+            (sample_peer_round(), peer_round as fn(&[u8])),
+            (sample_peer_restore(), peer_restore as fn(&[u8])),
+        ] {
+            assert!(sample.len() > 64);
+            for len in 0..=sample.len() {
+                run(&sample[..len]);
+            }
+            for i in 0..sample.len() {
+                for x in [0x01, 0x80, 0xff] {
+                    let mut m = sample.clone();
+                    m[i] ^= x;
+                    run(&m);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entry_points_survive_garbage_and_truncations() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for len in 0..512 {
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            peer_round(&data);
+            peer_restore(&data);
+            peer_idle(&data);
+            saved_files(&data);
+        }
+    }
+}

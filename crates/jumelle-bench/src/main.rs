@@ -7,7 +7,13 @@
 //! ```text
 //! cargo run --release -p jumelle-bench -- --peer /home/me/.cargo/bin/jumelle-peer
 //! cargo run --release -p jumelle-bench -- --peer ... --scenario small_to_wsl,noop --runs 5
+//! cargo run --release -p jumelle-bench -- --peer ... --state --scenario rename_on_windows
 //! ```
+//!
+//! By default each sync is a fresh library session with no saved state (every sync is a
+//! first sync, as in 0.2). `--state` saves the agreed state and the Windows hash cache
+//! between syncs, as the `jumelle` command does. The rename and delete scenarios always
+//! do: they need an agreed state to propagate.
 
 #[cfg(not(windows))]
 fn main() {
@@ -25,7 +31,7 @@ fn main() {
 
 #[cfg(windows)]
 mod windows {
-    use jumelle::{FolderPair, Transport};
+    use jumelle::{FolderPair, SyncOptions, Transport};
     use std::{
         fmt::Write as _,
         fs,
@@ -36,6 +42,8 @@ mod windows {
     };
 
     struct Args {
+        /// Save the agreed state and the hash cache between syncs, like the CLI.
+        state: bool,
         distro: String,
         peer: String,
         runs: usize,
@@ -54,19 +62,32 @@ mod windows {
         "large_to_windows",
         "noop",
         "mixed",
+        "rename_on_windows",
+        "rename_on_wsl",
+        "delete_on_windows",
+        "delete_on_wsl",
+    ];
+
+    /// Scenarios that need an agreed state: they always run with `--state`.
+    const STATEFUL: &[&str] = &[
+        "rename_on_windows",
+        "rename_on_wsl",
+        "delete_on_windows",
+        "delete_on_wsl",
     ];
 
     fn usage() -> String {
         format!(
             "usage: jumelle-bench --peer LINUX_PATH [--distro Ubuntu] [--runs 3] \
              [--scenario {}] [--transport stdio|tcp|both] [--small-files 5000] \
-             [--large-mib 512] [--label NAME] [--out results.md]",
+             [--large-mib 512] [--state] [--label NAME] [--out results.md]",
             SCENARIOS.join(",")
         )
     }
 
     fn parse() -> io::Result<Args> {
         let mut a = Args {
+            state: false,
             distro: std::env::var("JUMELLE_TEST_DISTRO").unwrap_or_else(|_| "Ubuntu".into()),
             peer: std::env::var("JUMELLE_TEST_PEER").unwrap_or_default(),
             runs: 3,
@@ -87,6 +108,7 @@ mod windows {
                 "--small-files" => a.small_files = value()?.parse().map_err(io::Error::other)?,
                 "--large-mib" => a.large_mib = value()?.parse().map_err(io::Error::other)?,
                 "--label" => a.label = value()?,
+                "--state" => a.state = true,
                 "--out" => a.out = Some(value()?.into()),
                 "--scenario" => {
                     a.scenarios = value()?.split(',').map(str::to_owned).collect();
@@ -156,6 +178,8 @@ mod windows {
     struct Fixture {
         distro: String,
         pair: FolderPair,
+        /// Options of every sync of the scenario.
+        options: SyncOptions,
         local: PathBuf,
         sandbox: String,
     }
@@ -177,6 +201,7 @@ mod windows {
             )?;
             Ok(Self {
                 distro: args.distro.clone(),
+                options: SyncOptions::default(),
                 pair: FolderPair {
                     windows_root: local.join("root"),
                     distribution: args.distro.clone(),
@@ -271,17 +296,28 @@ mod windows {
         bytes: u64,
     }
 
-    fn timed_sync(pair: &FolderPair, t: Transport) -> io::Result<(f64, usize)> {
-        let start = Instant::now();
-        let r = pair.sync(t)?;
-        Ok((
-            start.elapsed().as_secs_f64(),
-            r.to_windows + r.to_wsl + r.conflicts.len(),
-        ))
+    impl Fixture {
+        /// One sync, timed; returns the time and the number of paths it changed (copies,
+        /// moves, deletions) or reported as conflicts.
+        fn sync(&self, t: Transport) -> io::Result<(f64, usize)> {
+            let start = Instant::now();
+            let r = self.pair.sync_with(t, &self.options)?;
+            Ok((
+                start.elapsed().as_secs_f64(),
+                r.to_windows + r.to_wsl + r.conflicts.len() + r.moved.len() + r.deleted.len(),
+            ))
+        }
     }
 
     fn scenario(args: &Args, base: &Path, name: &str, t: Transport) -> io::Result<Sample> {
-        let f = Fixture::new(args, base)?;
+        let mut f = Fixture::new(args, base)?;
+        if args.state || STATEFUL.contains(&name) {
+            f.options = SyncOptions::default()
+                .state_dir(Some(f.local.join("state")))
+                .hash_cache_dir(Some(f.local.join("hash-cache")))
+                // Deleting 2 000 files is above the mass-deletion guard on purpose.
+                .allow_mass_delete(true);
+        }
         let small = args.small_files;
         let size = 4096;
         let dirs = (small / 100).max(1);
@@ -311,19 +347,41 @@ mod windows {
             }
             "noop" => {
                 windows_files(&f.pair.windows_root, small * 2, size, dirs * 2)?;
-                timed_sync(&f.pair, t)?;
+                f.sync(t)?;
                 (0, 0)
+            }
+            "rename_on_windows" | "delete_on_windows" => {
+                let old = f.pair.windows_root.join("old");
+                windows_files(&old, small, size, dirs)?;
+                f.sync(t)?;
+                if name == "rename_on_windows" {
+                    fs::rename(&old, f.pair.windows_root.join("new"))?;
+                } else {
+                    fs::remove_dir_all(&old)?;
+                }
+                (small, 0)
+            }
+            "rename_on_wsl" | "delete_on_wsl" => {
+                f.linux_files("old", small, size, dirs)?;
+                f.sync(t)?;
+                let script = if name == "rename_on_wsl" {
+                    "import os, sys\nos.rename(sys.argv[1] + '/old', sys.argv[1] + '/new')"
+                } else {
+                    "import shutil, sys\nshutil.rmtree(sys.argv[1] + '/old')"
+                };
+                linux(&f.distro, script, &[&f.pair.linux_root])?;
+                (small, 0)
             }
             _ => unreachable!(),
         };
-        let (seconds, moved) = timed_sync(&f.pair, t)?;
+        let (seconds, moved) = f.sync(t)?;
         if moved != setup_files {
             return Err(io::Error::other(format!(
                 "{name}: expected {setup_files} transfers, got {moved}"
             )));
         }
         // A converged pair must stay converged.
-        let (_, again) = timed_sync(&f.pair, t)?;
+        let (_, again) = f.sync(t)?;
         if again != 0 {
             return Err(io::Error::other(format!(
                 "{name}: second sync moved {again}"
@@ -390,13 +448,18 @@ mod windows {
         writeln!(
             md,
             "canary: cpu {:.0} ms, io {:.0} ms; wsl.exe spawn p50 {:.0} ms; {} runs, median; \
-             small = {} x 4 KiB, large = {} MiB",
+             small = {} x 4 KiB, large = {} MiB; {}",
             cpu * 1e3,
             io_canary * 1e3,
             spawn * 1e3,
             args.runs,
             args.small_files,
-            args.large_mib
+            args.large_mib,
+            if args.state {
+                "agreed state and hash cache saved between syncs"
+            } else {
+                "no saved state (rename/delete scenarios save it)"
+            }
         )
         .ok();
         writeln!(md).ok();

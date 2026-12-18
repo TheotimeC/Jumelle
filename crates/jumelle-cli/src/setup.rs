@@ -2,7 +2,7 @@
 
 use crate::config::{self, DEFAULT_PEER, SyncArgs};
 use clap::Args;
-use jumelle::{PROTOCOL_VERSION, SyncOptions};
+use jumelle::{PROTOCOL_VERSION, SyncOptions, printable};
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -37,8 +37,10 @@ fn text(bytes: &[u8]) -> String {
     let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
     if bytes.len() >= 4 && zeros * 2 >= bytes.len() / 2 {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units).trim().to_owned()
     } else {
@@ -108,14 +110,34 @@ pub fn install_peer(args: &InstallArgs) -> io::Result<()> {
     let (name, version) = said.split_once('\n').unwrap_or(("", said.as_str()));
     println!(
         "installed {} at {} in {}",
-        version.trim(),
+        printable(version.trim()),
         args.to,
-        name.trim()
+        printable(name.trim())
     );
     if let Some(warning) = docker_warning(name.trim()) {
-        eprintln!("warning: {warning}");
+        eprintln!("warning: {}", printable(&warning));
     }
     Ok(())
+}
+
+/// How a peer's `--version` line compares with this controller.
+#[derive(Debug, PartialEq, Eq)]
+enum PeerCheck {
+    Same,
+    /// Same protocol, another release: works, but an unreleased protocol may have changed.
+    OtherRelease,
+    /// Another protocol (or not a jumelle peer): every sync is refused.
+    OtherProtocol,
+}
+
+fn peer_check(version: &str) -> PeerCheck {
+    if !version.contains(&format!("(protocol {PROTOCOL_VERSION})")) {
+        PeerCheck::OtherProtocol
+    } else if version.starts_with(&format!("jumelle-peer {} ", jumelle::VERSION)) {
+        PeerCheck::Same
+    } else {
+        PeerCheck::OtherRelease
+    }
 }
 
 struct Checks {
@@ -124,14 +146,14 @@ struct Checks {
 
 impl Checks {
     fn ok(&self, what: &str) {
-        println!("  ok    {what}");
+        println!("  ok    {}", printable(what));
     }
     fn warn(&self, what: &str) {
-        println!("  warn  {what}");
+        println!("  warn  {}", printable(what));
     }
     fn fail(&mut self, what: &str) {
         self.failed = true;
-        println!("  FAIL  {what}");
+        println!("  FAIL  {}", printable(what));
     }
 }
 
@@ -189,12 +211,15 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
     {
         Ok(out) if out.status.success() => {
             let version = text(&out.stdout);
-            if version.contains(&format!("(protocol {PROTOCOL_VERSION})")) {
-                c.ok(&format!("peer {peer}: {version}"));
-            } else {
-                c.fail(&format!(
-                    "peer {peer} is {version}, this jumelle needs protocol {PROTOCOL_VERSION}: run `jumelle install-peer`"
-                ));
+            match peer_check(&version) {
+                PeerCheck::Same => c.ok(&format!("peer {peer}: {version}")),
+                PeerCheck::OtherRelease => c.warn(&format!(
+                    "peer {peer} is {version}, built from another release than this jumelle                      ({}): run `jumelle install-peer` to install the matching one",
+                    jumelle::VERSION
+                )),
+                PeerCheck::OtherProtocol => c.fail(&format!(
+                    "peer {peer} is {version}, this jumelle needs protocol {PROTOCOL_VERSION}:                      run `jumelle install-peer`"
+                )),
             }
         }
         _ => c.fail(&format!(
@@ -284,4 +309,34 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
         println!("all good: run `jumelle sync`");
     }
     Ok(if c.failed { 2 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_peers_are_told_to_reinstall() {
+        let this = format!(
+            "jumelle-peer {} (protocol {PROTOCOL_VERSION})",
+            jumelle::VERSION
+        );
+        assert_eq!(peer_check(&this), PeerCheck::Same);
+        assert_eq!(
+            peer_check("jumelle-peer 0.2.0 (protocol 2)"),
+            PeerCheck::OtherProtocol
+        );
+        assert_eq!(
+            peer_check("jumelle-peer 0.2.9 (protocol 3)"),
+            PeerCheck::OtherProtocol
+        );
+        assert_eq!(
+            peer_check("bash: jumelle-peer: not found"),
+            PeerCheck::OtherProtocol
+        );
+        assert_eq!(
+            peer_check(&format!("jumelle-peer 0.0.1 (protocol {PROTOCOL_VERSION})")),
+            PeerCheck::OtherRelease
+        );
+    }
 }

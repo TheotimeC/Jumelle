@@ -3,6 +3,167 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
+## [0.3.0] - 2026-12-18
+
+### Upgrading from 0.2
+
+- Run `jumelle install-peer` (or `jumelle doctor`, which says so): the wire protocol is
+  now 4, and an older peer is refused with a message pointing to `install-peer`.
+- The first sync after upgrading has no agreed state yet and behaves like 0.2 once: it
+  copies what each side lacks, reports different contents as conflicts and deletes
+  nothing. From the second sync on, edits, deletions and renames propagate.
+- Each root gets a `.jumelle/` folder (tree identity, trash, conflicts). It is never
+  synced, but add `.jumelle/` to your `.gitignore` (`jumelle init` reminds you when the
+  Windows folder is a git checkout; it never edits your files).
+- New flags: `--conflicts`, `--allow-mass-delete`, `--reset-state`, `--no-hash-cache`
+  (`sync`, `watch`); `--wsl` (`sync`, `watch`, `doctor`, `restore`) for running from
+  the Windows project folder without a config file;
+  `--poll`, `--debounce`, `--max-delay`, `--rescan` (`watch`); the new
+  `jumelle restore` command. New `jumelle.toml` keys: `conflicts`, `mass-delete`,
+  `hash-cache`, `[watch]`.
+
+### Security
+
+- Settings files are never copied from WSL to Windows: `.jumelleignore`, the configured
+  ignore file, `jumelle.toml` at any depth, and a `--config` file inside the Windows
+  folder. A WSL agent could otherwise un-exclude files with negations, or choose the
+  program started in WSL. Such a file is reported as skipped with reason `Protected`.
+- A settings file deleted or changed in WSL is restored there from Windows (the WSL
+  version goes to `.jumelle/conflicts`), and reported as skipped with reason
+  `Protected`; it is never deleted or replaced on Windows.
+- Every list the peer sends is capped at 1 GiB in total (each message was already capped
+  at 16 MiB), and the peer's restore and listing replies are validated like its scans:
+  batch names, paths, duplicates and prefixes.
+- Fuzz targets for every protocol 4 message the controller decodes (a full round, a
+  scoped round, restore, idle frames) and for the saved state and hash cache decoders.
+- Text from the peer (skipped paths, details, stderr) is escaped before it is printed:
+  control and bidirectional formatting characters become `\u{..}`, so it cannot inject
+  terminal escape sequences.
+
+### Added
+
+- **`jumelle restore`** (ADR 0013): `jumelle restore --list [--side windows|wsl]
+  [PATH-PREFIX]` lists the versions kept in `.jumelle/trash` and `.jumelle/conflicts` on
+  both sides, newest first, with stable IDs (`trash/<batch>/<path>`). `jumelle restore
+  <ID|PATH> [--side ..] [--to NEW-PATH]` copies one back on its own side; it never
+  replaces a different file (use `--to`), and the next sync copies it to the other side.
+  Takes the pair lock; `--json` supported. Wire protocol 4 gains the `Preserved` and
+  `Restore` requests (reinstall the peer).
+- A folder deleted on one side that still holds excluded or unsyncable entries on the
+  other is kept there, dropped from the agreed state and reported once (reason
+  `Changed`), instead of being reported again at every sync.
+- `jumelle doctor` fails with the `install-peer` hint when the installed peer speaks
+  another protocol, and warns when it is another release.
+- `jumelle init` prints a hint when the Windows folder is a git checkout whose
+  `.gitignore` lacks `.jumelle`.
+- `jumelle-bench --state` and the `rename_on_windows`, `rename_on_wsl`,
+  `delete_on_windows`, `delete_on_wsl` scenarios.
+- **Edits, deletions and folders are propagated** (ADR 0011). Each sync compares each side
+  with the agreed state, what both folders held after the last completed sync, saved in
+  `%LOCALAPPDATA%\jumelle\state` (checksummed, written by temp file and rename, only after
+  a completed sync; never by a dry run). Renames, empty folders, folder deletions and
+  file/folder changes converge. A deletion against an edit keeps the edit.
+- A replaced or deleted file is moved to `.jumelle/trash/<batch>/` on its own side, a
+  conflict loser to `.jumelle/conflicts/<batch>/`. The trash is pruned after each full
+  sync (older than 7 days, then oldest first above 2 GiB); conflicts are kept. `.jumelle/`
+  is never scanned or synced.
+- Conflicts are decided by a policy: `--conflicts alpha-wins|beta-wins|freeze` and
+  `conflicts = "..."` in `jumelle.toml` (default `alpha-wins`: Windows wins, the loser is
+  kept). `freeze` keeps both and reports the conflict as before.
+- Tree identity (`.jumelle/id` in each root): a root that does not match the saved state
+  stops the sync with exit code `2` and a message pointing to `--reset-state`, instead of
+  reading an emptied or replaced folder as deletions.
+- Mass-deletion guard: a sync that would delete more than `max(count, fraction × synced
+  files)` on one side (default 1000 and 0.2) holds those deletions back, reported as
+  skipped with reason `MassDeletion` (exit code `1`). `--allow-mass-delete` applies them;
+  `mass-delete = { count = .., fraction = .. }` in `jumelle.toml` sets the threshold.
+- `--reset-state` forgets the saved state; the next sync behaves like a first sync.
+- One owner per pair of folders: a `sync` or `watch` holds an exclusive lock
+  (`<pair>.lock` next to the state file) for its whole run. A second one on the same pair
+  stops with exit code `2` and "another jumelle (sync or watch) is already running for
+  this pair of folders (lock: ...)", instead of racing on the state and applying the same
+  deletions twice. The lock is an OS lock (share mode on Windows, `flock` on Linux),
+  released when the process ends, even if killed. `watch` keeps it across reconnections.
+  Library: `SyncOptions::keep_pair_lock`; sessions without `state_dir` take no lock.
+- `--json` reports gain `deleted_windows`, `deleted_wsl`, `deleted` (`path`, `side`,
+  `kept`) and `resolved` (`path`, `winner`, `kept`).
+- **Renames and moves are renames** (ADR 0012): a file renamed or moved on one side (and
+  so a whole folder moved) is renamed on the other side, by handle and without replacing
+  anything, instead of being copied again and the old file trashed. Detected by content
+  (`Version`), paired in path order; a rename plus an edit is still a deletion plus a
+  copy. Moves are not deletions for the mass-deletion guard. Reports gain `moved`
+  (`from`, `to`, `side`), `moved_windows` and `moved_wsl` (library `SyncReport::moved`,
+  `Moved`; `--json` too), and the summary line "moved N on Windows, M in WSL". Wire
+  protocol 4 (unreleased) gains a move list and move outcomes: reinstall the peer.
+- Library: `SyncOptions::state_dir`, `reset_state`, `conflicts` (`ConflictPolicy`),
+  `allow_mass_delete`, `mass_delete`, `trash_retention`; `SyncReport::resolved`,
+  `deleted`, `deleted_windows`, `deleted_wsl`; `Resolved`, `Deleted`;
+  `SkipReason::MassDeletion`.
+- `jumelle watch` is event-driven: native watchers on both sides (inotify in the peer,
+  `ReadDirectoryChangesExW` on Windows) produce hints, batched by `--debounce` (100 ms) and
+  `--max-delay` (1 s), and each batch is a targeted round that scans only the changed
+  folders on both sides. Full scans at start, after reconnection, when a watcher reports
+  lost events, when the exclusions change and every `--rescan` (5 min). Transient failures
+  are retried without new events.
+- `[watch]` table in `jumelle.toml` (`events`, `debounce`, `max-delay`, `rescan`,
+  `interval`); `--poll` keeps the old timed behaviour. `--json` reports gain `targeted`.
+- Library: `jumelle::watch`, `WatchOptions`, `WatchEvent`, `StopToken`; `SyncReport::targeted`.
+
+- `SyncOptions::protect` and `protect_path`, `SkipReason::Protected` (`"Protected"` in
+  `--json`), `jumelle::printable`.
+- Persistent Windows hash cache (ADR 0009): `jumelle sync` no longer opens Windows files
+  that have not changed since the last run, so Defender does not scan them again. Stored
+  in `%LOCALAPPDATA%\jumelle\hash-cache`, checksummed, racy rule kept. `--no-hash-cache`
+  and `hash-cache = false` turn it off; `SyncOptions::hash_cache_dir` (off by default in
+  the library).
+
+### Performance
+
+- A file deleted in WSL is moved to the Windows trash by threads grouped by folder, like
+  moves: deleting 2 000 files in WSL took about 9 ms per file to apply on Windows, now
+  0.69 s in all (machine loaded).
+- A durable batch of one file (the tree identity on the first sync, a restore) is flushed
+  with `fdatasync` on that file instead of `syncfs`, which also wrote back whatever else
+  WSL held dirty: first sync of a freshly written 256 MiB file to Windows 3.3 s → 2.3 s.
+- With the agreed state and hash cache (the CLI), the no-op check of 4 000 files is
+  13–16 % faster than in 0.2; copies are within noise. Measurements:
+  `docs/measurements/2026-12-15-agreed-state.md`.
+
+- Files copied to Windows are written in an order that alternates between folders, since
+  NTFS serializes creations within one folder: 10 000 source files 28–32 s → 24–27 s.
+- Windows files are hashed by up to `4 × workers` threads (at most 32), which keeps more
+  Defender scans in flight: first sync of 10 000 source files to WSL 17.3–18.5 s →
+  13.6–14.6 s.
+- No-op check of 10 000 Windows files 0.38–0.41 s → 0.23–0.27 s (hash cache).
+  Measurements: `docs/measurements/2026-12-14-windows-hot-paths.md`.
+
+### Fixed
+
+- A folder that could not be created (for example a symlink in its place in WSL) is no
+  longer reported in addition to the file below it: one skip per cause.
+- The peer could run out of file descriptors with many workers (`EMFILE`, files reported
+  as skipped): it now raises its soft descriptor limit toward the hard limit, and bounds
+  the files a durable batch keeps open and the directory handles it caches.
+
+### Changed
+
+- Minimum supported Rust version is now 1.88 (needed by `ignore` 0.4.30).
+- **Wire protocol 4**: the peer reports its tree identity and folders, the controller
+  sends displacements and folder operations, the peer reports their outcomes. **Not
+  compatible with 2 or 3**: run `jumelle install-peer` after upgrading; an older peer is
+  refused with a message saying so.
+- The first sync after upgrading has no agreed state and behaves like 0.2 (copies what each
+  side lacks, reports different contents as conflicts, deletes nothing); later syncs
+  propagate edits and deletions, and resolve those conflicts by the policy.
+- Empty folders are now created on the other side.
+- A file that could not be read during a scan is held at its agreed state, never taken as
+  deleted.
+- Wire protocol 3 (hint and pong frames, `Watch`/`Ping`/`Unwatch` requests, scoped rounds).
+  **Not compatible with 2**: run `jumelle install-peer` after upgrading; an old peer is
+  refused with an explicit message. One-shot `sync` is otherwise unchanged.
+- `jumelle watch --interval` now means the poll interval used when events are off or
+  unavailable (it was the only mode).
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
@@ -17,6 +178,9 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   racy-git rule, directory handles).
 - Release workflow: `jumelle.exe` plus static Linux peers (x86_64, aarch64), checksums.
 - Benchmark harness `jumelle-bench` with canary; measurements in `docs/measurements`.
+- Stress and comparison harness `jumelle-stress` (scale, one huge folder, deep paths, 4 GiB
+  files, concurrent edits, hostile names; tar, robocopy, rsync, cp). Results in
+  `docs/measurements/stress-2026-12-12.md`.
 - `JUMELLE_TRACE=1` prints each phase of a round (forward it to the peer with
   `WSLENV=JUMELLE_TRACE/u`).
 - In-process end-to-end test suite (`tests/local.rs`) that runs on Windows and Linux CI.
@@ -53,8 +217,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - `Readme`/`README`-style case collisions no longer abort the pass.
 - Files were opened and read one at a time by the sending side, so a tree Defender had
   not scanned yet went at ~200 files/s: 100 000 fresh files to WSL took 505 s. Up to
-  `workers` threads (at most 32) now open and read ahead of the stream, in a bounded
-  window; the same run takes 78 s.
+  `workers` threads now open and read ahead of the stream, in a bounded window; the same
+  run takes 78 s.
 
 ### Known limitations
 
@@ -63,7 +227,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - Empty folders, permissions and timestamps are not replicated.
 - The hash cache lives in memory: each `jumelle sync` re-hashes both trees. A no-op
   check of 100 000 files took 3 s to 66 s in our runs, depending on whether Defender had
-  already scanned the files. `jumelle watch` keeps the cache between passes.
+  already scanned the files. `jumelle watch` keeps the cache between passes. (The Windows
+  cache is kept between runs since Unreleased.)
 
 ## [0.1.0]
 

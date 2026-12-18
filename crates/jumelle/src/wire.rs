@@ -12,11 +12,17 @@
 //! * `DATA`: up to [`CHUNK`] bytes of the file currently being transferred.
 //! * `END`: closes the current file; the payload is a postcard [`FileEnd`].
 //! * `KEEPALIVE`: empty; skipped by readers. Lets a busy peer prove it is alive.
+//! * `HINT`: a [`Pending`] set of directories that changed on the peer's side, sent by a
+//!   watching peer whenever it likes (also between rounds). Readers collect hints on the
+//!   side; they never interrupt what is being read.
+//! * `PONG`: the answer to [`Request::Ping`](crate::protocol::Request::Ping), sent only
+//!   while the peer is idle. It lets the controller end a blocking idle read.
 //!
 //! Lists that can be long (manifests, plans) are sent as several messages of at most
 //! [`LIST_CHUNK`] items, terminated by an empty one, so no message has to hold a whole
 //! tree.
 
+use crate::scope::Pending;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, BufReader, BufWriter, Read, Write},
@@ -24,9 +30,12 @@ use std::{
 };
 
 /// Protocol magic. The last byte is the protocol version.
-pub(crate) const MAGIC: &[u8; 8] = b"JUMELLE2";
-/// Protocol version carried by [`MAGIC`].
-pub(crate) const PROTOCOL: u8 = 2;
+pub(crate) const MAGIC: &[u8; 8] = b"JUMELLE4";
+/// Protocol version carried by [`MAGIC`]. 3 added change hints, targeted rounds and
+/// `Request::Watch`/`Ping`. 4 added the peer's folders and tree identity to its manifest,
+/// and displacements, folder removals and creations to a round (ADR 0011). Versions are
+/// not compatible with each other: the peer must be updated with the controller.
+pub(crate) const PROTOCOL: u8 = 4;
 const MAGIC_PREFIX: &[u8; 7] = b"JUMELLE";
 /// Size of the data frames files are streamed in.
 pub(crate) const CHUNK: usize = 256 << 10;
@@ -34,11 +43,17 @@ const MAX_MESSAGE: usize = 16 << 20;
 /// Items per list message. Paths are bounded to 4 KiB, so a list message stays under
 /// [`MAX_MESSAGE`].
 pub(crate) const LIST_CHUNK: usize = 2048;
+/// Most encoded bytes one list may take, whatever its item limit: a hostile peer could
+/// otherwise make the controller hold `limit / LIST_CHUNK` messages of 16 MiB each (8 GiB
+/// for a million entries). A real manifest of a million files is about 250 MiB.
+const MAX_LIST_BYTES: usize = 1 << 30;
 
 const MESSAGE: u8 = 1;
 const DATA: u8 = 2;
 const END: u8 = 3;
 const KEEPALIVE: u8 = 4;
+const HINT: u8 = 5;
+const PONG: u8 = 6;
 
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -63,7 +78,8 @@ pub(crate) fn check_magic(hello: &[u8; 8]) -> io::Result<()> {
             io::ErrorKind::Unsupported,
             format!(
                 "the Linux peer speaks protocol {} but this controller speaks protocol {}: \
-                 install the jumelle-peer built from the same release",
+                 run `jumelle install-peer` to install the jumelle-peer built from the \
+                 same release",
                 hello[7] as char, MAGIC[7] as char
             ),
         ));
@@ -114,6 +130,24 @@ impl SharedWriter {
     pub fn keepalive(&self) -> io::Result<()> {
         let mut w = self.lock();
         w.frame(KEEPALIVE, &[])?;
+        w.flush()
+    }
+
+    /// Tells the other side which directories changed.
+    pub fn hint(&self, pending: &Pending) -> io::Result<()> {
+        let bytes = postcard::to_stdvec(pending).map_err(|e| invalid(e.to_string()))?;
+        if bytes.len() > MAX_MESSAGE {
+            return Err(invalid("hint too large"));
+        }
+        let mut w = self.lock();
+        w.frame(HINT, &bytes)?;
+        w.flush()
+    }
+
+    /// Answers a ping.
+    pub fn pong(&self) -> io::Result<()> {
+        let mut w = self.lock();
+        w.frame(PONG, &[])?;
         w.flush()
     }
 
@@ -186,6 +220,14 @@ pub(crate) struct FrameReader {
     input: BufReader<Box<dyn Read + Send>>,
     /// Payload of the last `Message` or `Data` frame.
     pub payload: Vec<u8>,
+    /// Hints received since the last [`take_hints`](FrameReader::take_hints), merged.
+    hints: Pending,
+}
+
+/// What an idle controller waits for.
+pub(crate) enum Idle {
+    Hint,
+    Pong,
 }
 
 impl FrameReader {
@@ -193,6 +235,65 @@ impl FrameReader {
         Self {
             input: BufReader::with_capacity(CHUNK + 64, input),
             payload: Vec::with_capacity(CHUNK),
+            hints: Pending::default(),
+        }
+    }
+
+    /// The hints that arrived (in any read) since the last call.
+    pub fn take_hints(&mut self) -> Pending {
+        std::mem::take(&mut self.hints)
+    }
+
+    fn absorb_hint(&mut self) -> io::Result<()> {
+        let mut hint: Pending = decode(&self.payload)?;
+        hint.sanitize();
+        self.hints.merge(&hint);
+        Ok(())
+    }
+
+    /// Reads one frame header and payload, and returns the frame kind. `None` is a clean
+    /// end of stream between frames.
+    fn frame(&mut self) -> io::Result<Option<u8>> {
+        let mut header = [0u8; 5];
+        match self.input.read(&mut header[..1])? {
+            0 => return Ok(None),
+            _ => self.input.read_exact(&mut header[1..])?,
+        }
+        let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let limit = match header[0] {
+            MESSAGE | HINT => MAX_MESSAGE,
+            DATA => CHUNK,
+            END => 64 << 10,
+            KEEPALIVE | PONG => 0,
+            kind => return Err(invalid(format!("unknown frame kind {kind}"))),
+        };
+        if len > limit {
+            return Err(invalid(format!("frame of {len} bytes exceeds {limit}")));
+        }
+        self.payload.resize(len, 0);
+        self.input.read_exact(&mut self.payload)?;
+        Ok(Some(header[0]))
+    }
+
+    /// Waits, while no round is running, for the peer to say something: a hint or the
+    /// answer to a ping. Anything else is a protocol violation.
+    pub fn idle(&mut self) -> io::Result<Idle> {
+        loop {
+            match self.frame()? {
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the other side closed the connection",
+                    ));
+                }
+                Some(KEEPALIVE) => {}
+                Some(HINT) => {
+                    self.absorb_hint()?;
+                    return Ok(Idle::Hint);
+                }
+                Some(PONG) => return Ok(Idle::Pong),
+                Some(_) => return Err(invalid("unexpected data from an idle peer")),
+            }
         }
     }
 
@@ -202,32 +303,20 @@ impl FrameReader {
         check_magic(&hello)
     }
 
-    /// Reads the next frame, or `None` on a clean end of stream between frames.
+    /// Reads the next frame, or `None` on a clean end of stream between frames. Keepalives
+    /// and pongs never surface, and hints are set aside.
     pub fn next(&mut self) -> io::Result<Option<Frame>> {
         loop {
-            let mut header = [0u8; 5];
-            match self.input.read(&mut header[..1])? {
-                0 => return Ok(None),
-                _ => self.input.read_exact(&mut header[1..])?,
-            }
-            let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
-            let limit = match header[0] {
-                MESSAGE => MAX_MESSAGE,
-                DATA => CHUNK,
-                END => 64 << 10,
-                KEEPALIVE => 0,
-                kind => return Err(invalid(format!("unknown frame kind {kind}"))),
-            };
-            if len > limit {
-                return Err(invalid(format!("frame of {len} bytes exceeds {limit}")));
-            }
-            self.payload.resize(len, 0);
-            self.input.read_exact(&mut self.payload)?;
-            return Ok(Some(match header[0] {
-                MESSAGE => Frame::Message,
-                DATA => Frame::Data,
-                END => Frame::End(decode(&self.payload)?),
-                _ => continue,
+            return Ok(Some(match self.frame()? {
+                None => return Ok(None),
+                Some(MESSAGE) => Frame::Message,
+                Some(DATA) => Frame::Data,
+                Some(END) => Frame::End(decode(&self.payload)?),
+                Some(HINT) => {
+                    self.absorb_hint()?;
+                    continue;
+                }
+                Some(_) => continue,
             }));
         }
     }
@@ -256,10 +345,18 @@ impl FrameReader {
     /// Reads a list sent by [`SharedWriter::list`], refusing more than `limit` items.
     pub fn list<T: DeserializeOwned>(&mut self, limit: usize) -> io::Result<Vec<T>> {
         let mut all = Vec::new();
+        let mut bytes = 0usize;
         loop {
             let chunk: Vec<T> = self.message()?;
             if chunk.is_empty() {
                 return Ok(all);
+            }
+            bytes = bytes.saturating_add(self.payload.len());
+            if bytes > MAX_LIST_BYTES {
+                return Err(invalid(format!(
+                    "list exceeds {} MiB",
+                    MAX_LIST_BYTES >> 20
+                )));
             }
             if chunk.len() > LIST_CHUNK || all.len() + chunk.len() > limit {
                 return Err(invalid(format!("list exceeds {limit} items")));
@@ -380,12 +477,66 @@ mod tests {
         assert!(r.next().is_err());
         let mut r = FrameReader::new(Box::new(io::Cursor::new(vec![1, 4, 0, 0])));
         assert!(r.next().is_err(), "truncated header");
+        for old in [&b"JUMELLE2", &b"JUMELLE3"] {
+            let e = check_magic(old).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            let text = e.to_string();
+            assert!(
+                text.contains(&format!("protocol {}", old[7] as char)),
+                "{text}"
+            );
+            assert!(text.contains("protocol 4") && text.contains("jumelle install-peer"));
+        }
+        assert!(check_magic(MAGIC).is_ok());
+    }
+
+    #[test]
+    fn hints_are_collected_aside_cleaned_and_idle_waits_for_them() -> io::Result<()> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let w = SharedWriter::new(Box::new(Sink(buffer.clone())));
+        let mut first = Pending::default();
+        first.file("a/x");
+        first.scope.deep.insert("../escape".into());
+        w.hint(&first)?;
+        w.message(&7u32)?;
+        let mut second = Pending::default();
+        second.new_dir("b");
+        w.hint(&second)?;
+        w.pong()?;
+        let bytes = buffer.lock().unwrap().clone();
+        let mut r = FrameReader::new(Box::new(io::Cursor::new(bytes.clone())));
+        // During a round, hints never surface as frames: the message is read through them.
+        assert_eq!(r.message::<u32>()?, 7);
+        assert!(r.next()?.is_none());
+        let hints = r.take_hints();
+        assert!(hints.scope.shallow.contains("a") && hints.scope.deep.contains("b"));
         assert!(
-            check_magic(b"JUMELLE1")
-                .unwrap_err()
-                .to_string()
-                .contains("protocol 1")
+            !hints.scope.deep.contains("../escape"),
+            "hostile paths are dropped"
         );
+        assert!(r.take_hints().is_empty());
+        // Idle: each hint ends the wait, then the pong.
+        let mut r = FrameReader::new(Box::new(io::Cursor::new(bytes)));
+        assert!(matches!(r.idle()?, Idle::Hint));
+        assert!(r.take_hints().scope.shallow.contains("a"));
+        assert!(matches!(r.message::<u32>(), Ok(7)));
+        assert!(matches!(r.idle()?, Idle::Hint));
+        assert!(matches!(r.idle()?, Idle::Pong));
+        assert!(r.idle().is_err(), "end of stream while idle is an error");
+        // Data from an idle peer is a protocol violation.
+        let mut r = FrameReader::new(Box::new(io::Cursor::new(vec![1, 1, 0, 0, 0, 7])));
+        assert!(r.idle().is_err());
+        Ok(())
     }
 
     #[test]

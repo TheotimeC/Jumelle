@@ -104,7 +104,7 @@ fn behavior(t: Transport) -> io::Result<()> {
     f.peer(
         r#"(p/'identical').write_bytes(b'same')
 (p/'conflict').write_bytes(b'WXYZ')
-(p/'.jumelle').mkdir()
+(p/'.jumelle').mkdir(exist_ok=True)
 (p/'.jumelle/private').write_bytes(b'peer')
 (p/'empty-linux-directory').mkdir()
 for i in range(96):
@@ -122,10 +122,15 @@ for i in range(96):
             vec![i as u8; 65535 + i]
         );
     }
-    assert!(!f.local(".jumelle").exists());
-    assert!(!f.local("empty-linux-directory").exists());
+    // The peer's own .jumelle (planted content included) never reaches Windows, which
+    // has its own.
+    assert!(!f.local(".jumelle/private").exists());
+    assert!(f.local(".jumelle/id").is_file());
+    // Every `f.pair.sync` is a new session without a saved state, so a first sync: it
+    // copies what each side lacks, empty folders included, and deletes nothing.
+    assert!(f.local("empty-linux-directory").is_dir());
     assert_eq!(fs::read(f.local("conflict"))?, b"ABCD");
-    f.peer("assert (p/'nested/é/empty').read_bytes()==b'' and (p/'conflict').read_bytes()==b'WXYZ'\nassert not (p/'.git').exists() and not (p/'empty-directory').exists()",&[])?;
+    f.peer("assert (p/'nested/é/empty').read_bytes()==b'' and (p/'conflict').read_bytes()==b'WXYZ'\nassert not (p/'.git').exists() and (p/'empty-directory').is_dir()",&[])?;
     fs::remove_file(f.local("many/0/0"))?;
     f.peer("(p/'nested/é/empty').unlink()", &[])?;
     let r = f.pair.sync(t)?;
@@ -177,6 +182,7 @@ os.mkfifo(p/'fifo')
     let mut names: Vec<_> = fs::read_dir(&f.pair.windows_root)?
         .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
         .collect::<io::Result<_>>()?;
+    names.retain(|n| n != ".jumelle");
     names.sort();
     assert_eq!(names, ["ok", "sentinel"]);
     f.peer("assert (p/'sentinel').read_bytes()==b'keep'", &[])?;
@@ -234,7 +240,7 @@ print(wrapper)"#,&[&f.pair.peer])?;
     eprintln!("interrupted as expected: {err}");
     // Nothing partial is ever visible: `a` is complete or absent, `b` is absent.
     f.peer(
-        "assert sorted(c.name for c in p.iterdir()) in ([], ['a'])\nassert not (p/'a').exists() or (p/'a').read_bytes()==b'committed'",
+        "assert sorted(c.name for c in p.iterdir() if c.name != '.jumelle') in ([], ['a'])\nassert not (p/'a').exists() or (p/'a').read_bytes()==b'committed'",
         &[],
     )?;
     let retry = f.pair.sync(t)?;
@@ -356,6 +362,131 @@ fn entry_limit(t: Transport) -> io::Result<()> {
     Ok(())
 }
 
+/// Contents of `name` in every trash batch of the Windows folder.
+fn windows_trash(f: &Fixture, name: &str) -> io::Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    for batch in fs::read_dir(f.local(".jumelle/trash"))? {
+        if let Ok(data) = fs::read(batch?.path().join(name)) {
+            out.push(data);
+        }
+    }
+    Ok(out)
+}
+
+fn edits_deletions_and_folders(t: Transport) -> io::Result<()> {
+    let f = Fixture::new()?;
+    let mut s = f.pair.connect(t, SyncOptions::default())?;
+    fs::create_dir_all(f.local("win/dir"))?;
+    fs::write(f.local("win/dir/edit-me"), b"v1")?;
+    fs::write(f.local("win/delete-me"), b"bye")?;
+    f.peer(
+        "(p/'lin/dir').mkdir(parents=True); (p/'lin/dir/edit-me').write_bytes(b'l1')
+(p/'lin/delete-me').write_bytes(b'lbye'); (p/'lin/empty').mkdir()",
+        &[],
+    )?;
+    let r = s.sync()?;
+    assert!(r.is_converged(), "{r:?}");
+    assert!(f.local("lin/empty").is_dir(), "empty folders are copied");
+
+    // Each side edits one file and deletes another.
+    fs::write(f.local("win/dir/edit-me"), b"v2 windows")?;
+    fs::remove_file(f.local("win/delete-me"))?;
+    f.peer(
+        "(p/'lin/dir/edit-me').write_bytes(b'l2 wsl'); (p/'lin/delete-me').unlink()",
+        &[],
+    )?;
+    let r = s.sync()?;
+    assert!(r.is_converged(), "{r:?}");
+    assert_eq!((r.to_windows, r.to_wsl), (1, 1));
+    assert_eq!((r.deleted_windows, r.deleted_wsl), (1, 1));
+    assert_eq!(fs::read(f.local("lin/dir/edit-me"))?, b"l2 wsl");
+    assert!(!f.local("lin/delete-me").exists());
+    f.peer(
+        "assert (p/'win/dir/edit-me').read_bytes()==b'v2 windows'
+assert not (p/'win/delete-me').exists()
+import glob
+def kept(name): return [open(x,'rb').read() for x in glob.glob(str(p/'.jumelle/trash/*'/name))]
+assert kept('win/delete-me')==[b'bye'], kept('win/delete-me')
+assert kept('win/dir/edit-me')==[b'v1'], kept('win/dir/edit-me')",
+        &[],
+    )?;
+    assert_eq!(windows_trash(&f, "lin/delete-me")?, [b"lbye".to_vec()]);
+    assert_eq!(windows_trash(&f, "lin/dir/edit-me")?, [b"l1".to_vec()]);
+
+    // Folders: WSL deletes one with content, Windows deletes an empty one and adds one.
+    f.peer("import shutil; shutil.rmtree(p/'win/dir')", &[])?;
+    fs::remove_dir(f.local("lin/empty"))?;
+    fs::create_dir(f.local("win/new-empty"))?;
+    let r = s.sync()?;
+    assert!(r.is_converged(), "{r:?}");
+    assert!(!f.local("win/dir").exists());
+    assert_eq!(
+        windows_trash(&f, "win/dir/edit-me")?,
+        [b"v2 windows".to_vec()]
+    );
+    f.peer(
+        "assert not (p/'lin/empty').exists() and (p/'win/new-empty').is_dir()",
+        &[],
+    )?;
+    let r = s.sync()?;
+    assert!(
+        r.is_converged() && r.copied.is_empty() && r.deleted.is_empty(),
+        "{r:?}"
+    );
+
+    // Moves (ADR 0012): a rename and a folder move on each side become renames on the
+    // other side, with no data copied and nothing in the trash.
+    let only_moves = |r: &jumelle::SyncReport, side: Side, count: usize| {
+        assert!(r.is_converged(), "{r:?}");
+        assert!(r.copied.is_empty() && r.deleted.is_empty(), "{r:?}");
+        assert_eq!((r.bytes_to_windows, r.bytes_to_wsl), (0, 0));
+        assert_eq!(r.moved.len(), count, "{:?}", r.moved);
+        assert!(r.moved.iter().all(|m| m.side == side), "{:?}", r.moved);
+    };
+    fs::create_dir_all(f.local("win/tree/sub"))?;
+    fs::write(f.local("win/tree/a.txt"), b"tree a")?;
+    fs::write(f.local("win/tree/sub/b.txt"), b"tree b")?;
+    fs::write(f.local("win/name.txt"), b"named")?;
+    assert!(s.sync()?.is_converged());
+    let trash_before = f.peer(
+        "import glob; print(len(glob.glob(str(p/'.jumelle/trash/**'), recursive=True)))",
+        &[],
+    )?;
+    fs::rename(f.local("win/name.txt"), f.local("win/Renamed.txt"))?;
+    fs::rename(f.local("win/tree"), f.local("moved-tree"))?;
+    let r = s.sync()?;
+    only_moves(&r, Side::Wsl, 3);
+    f.peer(
+        "assert (p/'win/Renamed.txt').read_bytes()==b'named'
+assert (p/'moved-tree/a.txt').read_bytes()==b'tree a'
+assert (p/'moved-tree/sub/b.txt').read_bytes()==b'tree b'
+assert not (p/'win/tree').exists() and not (p/'win/name.txt').exists()
+import glob
+assert len(glob.glob(str(p/'.jumelle/trash/**'), recursive=True))==int(sys.argv[2])",
+        &[&trash_before],
+    )?;
+    // And back from WSL, including a case-only rename that Windows does in place.
+    f.peer(
+        "(p/'win/Renamed.txt').rename(p/'win/RENAMED.txt')
+(p/'lin').mkdir(exist_ok=True); (p/'moved-tree').rename(p/'lin/tree')",
+        &[],
+    )?;
+    let r = s.sync()?;
+    only_moves(&r, Side::Windows, 3);
+    let names: Vec<String> = fs::read_dir(f.local("win"))?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<io::Result<_>>()?;
+    assert!(names.contains(&"RENAMED.txt".to_owned()), "{names:?}");
+    assert_eq!(fs::read(f.local("lin/tree/sub/b.txt"))?, b"tree b");
+    assert!(!f.local("moved-tree").exists());
+    let r = s.sync()?;
+    assert!(
+        r.is_converged() && r.moved.is_empty() && r.copied.is_empty(),
+        "{r:?}"
+    );
+    Ok(())
+}
+
 macro_rules! matrix {
     ($module:ident,$transport:expr) => {
         mod $module {
@@ -394,6 +525,11 @@ macro_rules! matrix {
             #[ignore = "requires Windows and an ext4 WSL replica"]
             fn invalid_configuration() -> io::Result<()> {
                 configuration($transport)
+            }
+            #[test]
+            #[ignore = "requires Windows and an ext4 WSL replica"]
+            fn agreed_state() -> io::Result<()> {
+                edits_deletions_and_folders($transport)
             }
         }
     };

@@ -21,15 +21,17 @@ impl fmt::Display for Side {
     }
 }
 
-/// Which way files may be copied.
+/// Which side may be written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Direction {
-    /// Copy missing files both ways (default).
+    /// Apply changes both ways (default).
     #[default]
     Both,
-    /// Only copy Windows files that WSL lacks. Files only present in WSL stay there.
+    /// Only write the WSL side: Windows changes (creations, edits, deletions) go to WSL;
+    /// WSL changes stay queued until a round that allows them.
     ToWsl,
-    /// Only copy WSL files that Windows lacks. Files only present on Windows stay there.
+    /// Only write the Windows side: WSL changes go to Windows; Windows changes stay
+    /// queued.
     ToWindows,
 }
 
@@ -59,6 +61,24 @@ pub enum Durability {
     /// loss, files copied in the last seconds may be empty or truncated; the next sync
     /// then reports them as conflicts instead of overwriting anything.
     Fast,
+}
+
+/// How a conflict (a file changed differently on both sides since the last sync) is
+/// decided. The losing version is never destroyed: it is moved to the conflicts store
+/// (`.jumelle/conflicts/`) of its own side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConflictPolicy {
+    /// The Windows version wins and goes to WSL; the WSL version is kept in the WSL
+    /// conflicts store. (default)
+    #[default]
+    AlphaWins,
+    /// The WSL version wins and goes to Windows; the Windows version is kept in the
+    /// Windows conflicts store.
+    BetaWins,
+    /// Nothing is written: both versions stay in place and the path is reported in
+    /// [`SyncReport::conflicts`](crate::SyncReport::conflicts) until one side changes it
+    /// (the 0.2 behaviour).
+    Freeze,
 }
 
 /// Progress notifications, delivered from worker threads while a sync runs.
@@ -111,6 +131,7 @@ pub type ProgressFn = Arc<dyn Fn(&Progress<'_>) + Send + Sync>;
 pub struct SyncOptions {
     pub(crate) ignore: Vec<String>,
     pub(crate) ignore_file: Option<String>,
+    pub(crate) protect: Vec<String>,
     pub(crate) direction: Direction,
     pub(crate) durability: Durability,
     pub(crate) max_file_size: u64,
@@ -118,7 +139,17 @@ pub struct SyncOptions {
     pub(crate) workers: usize,
     pub(crate) dry_run: bool,
     pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) hash_cache_dir: Option<std::path::PathBuf>,
+    pub(crate) state_dir: Option<std::path::PathBuf>,
+    pub(crate) reset_state: bool,
+    pub(crate) conflicts: ConflictPolicy,
+    pub(crate) allow_mass_delete: bool,
+    pub(crate) mass_delete_count: usize,
+    pub(crate) mass_delete_fraction: f64,
+    pub(crate) trash_max_age: Duration,
+    pub(crate) trash_max_bytes: u64,
     pub(crate) progress: Option<ProgressFn>,
+    pub(crate) lock_slot: Option<crate::lock::LockSlot>,
 }
 
 /// Name of the optional exclusion file read at the root of the Windows folder.
@@ -129,6 +160,7 @@ impl Default for SyncOptions {
         Self {
             ignore: Vec::new(),
             ignore_file: Some(DEFAULT_IGNORE_FILE.into()),
+            protect: Vec::new(),
             direction: Direction::Both,
             durability: Durability::Durable,
             max_file_size: 2 << 30,
@@ -138,7 +170,17 @@ impl Default for SyncOptions {
                 .clamp(2, 8),
             dry_run: false,
             idle_timeout: Some(Duration::from_secs(120)),
+            hash_cache_dir: None,
+            state_dir: None,
+            reset_state: false,
+            conflicts: ConflictPolicy::AlphaWins,
+            allow_mass_delete: false,
+            mass_delete_count: 1000,
+            mass_delete_fraction: 0.2,
+            trash_max_age: Duration::from_secs(7 * 24 * 3600),
+            trash_max_bytes: 2 << 30,
             progress: None,
+            lock_slot: None,
         }
     }
 }
@@ -161,6 +203,30 @@ impl SyncOptions {
     /// disables it.
     pub fn ignore_file(mut self, name: Option<&str>) -> Self {
         self.ignore_file = name.map(Into::into);
+        self
+    }
+
+    /// Paths (gitignore syntax, matched as Windows matches names) that are never created
+    /// on the Windows side: a file the WSL side has there, or below, is not copied and is
+    /// reported as [`SkipReason::Protected`](crate::SkipReason::Protected). Copies to WSL
+    /// are not affected.
+    ///
+    /// Use it for files the Windows side reads as settings, so that the (untrusted) WSL
+    /// side cannot plant them. The ignore file (and [`.jumelleignore`](DEFAULT_IGNORE_FILE))
+    /// is always protected.
+    pub fn protect<I, S>(mut self, patterns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.protect.extend(patterns.into_iter().map(Into::into));
+        self
+    }
+
+    /// Protects exactly this file (and what is below it), relative to the Windows folder,
+    /// with no pattern syntax. See [`protect`](Self::protect).
+    pub fn protect_path(mut self, path: &str) -> Self {
+        self.protect.push(crate::plan::Protection::literal(path));
         self
     }
 
@@ -195,7 +261,8 @@ impl SyncOptions {
         self
     }
 
-    /// Plans without copying: the report lists what would be copied.
+    /// Plans without writing anything: the report lists what would be copied, deleted
+    /// and resolved. The agreed state is not changed.
     pub fn dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
         self
@@ -205,6 +272,84 @@ impl SyncOptions {
     /// Default 120 s.
     pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    /// Saves the Windows-side hash cache in this folder between runs, so that a new
+    /// session re-reads only files whose size or timestamps changed (racy-git rule) instead
+    /// of hashing the whole Windows folder again. One file per Windows folder; a missing or
+    /// damaged file is just an empty cache. `None` (the default) keeps the cache in memory,
+    /// for the life of the session.
+    pub fn hash_cache_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.hash_cache_dir = dir;
+        self
+    }
+
+    /// Saves the *agreed state* (what both folders held after the last sync, ADR 0011) in
+    /// this folder, one file per folder pair, so that a later session knows which side
+    /// changed, edited or deleted a file since. `None` (the default) keeps it in memory
+    /// for the life of the [`Session`](crate::Session): the first round of every session
+    /// then behaves like a first sync (union of both folders, nothing deleted).
+    pub fn state_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.state_dir = dir;
+        self
+    }
+
+    /// Lets sessions opened from clones of these options hand the folder pair's lock to
+    /// each other: when such a session is dropped, the pair stays locked for the next one,
+    /// so another process cannot take the pair between two connections of a watch. The
+    /// lock is released when the last clone of these options is dropped. Only matters
+    /// with [`state_dir`](Self::state_dir): a session that saves the agreed state holds an
+    /// exclusive lock on its pair for its whole life, and a second session on the same
+    /// pair fails with [`std::io::ErrorKind::ResourceBusy`].
+    pub fn keep_pair_lock(mut self) -> Self {
+        self.lock_slot = Some(crate::lock::LockSlot::default());
+        self
+    }
+
+    /// Ignores the saved agreed state when the session opens, as if the pair had never
+    /// been synced: the first round copies what each side lacks, reports different
+    /// contents as conflicts and deletes nothing, then records a new state. Use it after a
+    /// folder was replaced or re-created on purpose (tree identity error). Default false.
+    pub fn reset_state(mut self, reset: bool) -> Self {
+        self.reset_state = reset;
+        self
+    }
+
+    /// How conflicts are decided. Default [`ConflictPolicy::AlphaWins`].
+    pub fn conflicts(mut self, policy: ConflictPolicy) -> Self {
+        self.conflicts = policy;
+        self
+    }
+
+    /// Approves deletions above the mass-deletion threshold for the rounds run with
+    /// these options. Default false: such deletions are held back and reported as
+    /// [`SkipReason::MassDeletion`](crate::SkipReason::MassDeletion).
+    pub fn allow_mass_delete(mut self, allow: bool) -> Self {
+        self.allow_mass_delete = allow;
+        self
+    }
+
+    /// Mass-deletion threshold: a round may delete at most
+    /// `max(count, fraction × agreed files)` files on one side without approval.
+    /// Default 1 000 and 0.2. `fraction` is clamped to 0..=1.
+    pub fn mass_delete(mut self, count: usize, fraction: f64) -> Self {
+        self.mass_delete_count = count;
+        self.mass_delete_fraction = if fraction.is_nan() {
+            0.0
+        } else {
+            fraction.clamp(0.0, 1.0)
+        };
+        self
+    }
+
+    /// How long and how much the trash (`.jumelle/trash/` on each side) keeps: batches
+    /// older than `max_age` are deleted, then the oldest ones until at most `max_bytes`
+    /// remain. Pruned after full rounds. Default 7 days and 2 GiB. The conflicts store is
+    /// never pruned.
+    pub fn trash_retention(mut self, max_age: Duration, max_bytes: u64) -> Self {
+        self.trash_max_age = max_age;
+        self.trash_max_bytes = max_bytes;
         self
     }
 
@@ -226,6 +371,7 @@ impl fmt::Debug for SyncOptions {
         f.debug_struct("SyncOptions")
             .field("ignore", &self.ignore)
             .field("ignore_file", &self.ignore_file)
+            .field("protect", &self.protect)
             .field("direction", &self.direction)
             .field("durability", &self.durability)
             .field("max_file_size", &self.max_file_size)
@@ -233,7 +379,17 @@ impl fmt::Debug for SyncOptions {
             .field("workers", &self.workers)
             .field("dry_run", &self.dry_run)
             .field("idle_timeout", &self.idle_timeout)
+            .field("hash_cache_dir", &self.hash_cache_dir)
+            .field("state_dir", &self.state_dir)
+            .field("reset_state", &self.reset_state)
+            .field("conflicts", &self.conflicts)
+            .field("allow_mass_delete", &self.allow_mass_delete)
+            .field("mass_delete_count", &self.mass_delete_count)
+            .field("mass_delete_fraction", &self.mass_delete_fraction)
+            .field("trash_max_age", &self.trash_max_age)
+            .field("trash_max_bytes", &self.trash_max_bytes)
             .field("progress", &self.progress.is_some())
+            .field("keep_pair_lock", &self.lock_slot.is_some())
             .finish()
     }
 }

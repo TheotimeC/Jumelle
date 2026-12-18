@@ -1,26 +1,48 @@
-//! The controller side of a connection: scans the Windows folder, plans, transfers.
+//! The controller side of a connection: scans the Windows folder, reconciles both scans
+//! with the agreed state, applies the Windows side of the round, transfers.
 
 use crate::peer::Duplex;
 use crate::trace::trace;
 use crate::{
-    Copied, Progress, Side, SkipReason, Skipped, SyncOptions, SyncReport,
-    plan::plan,
-    protocol::{Entry, Failure, Reply, Request, RoundConfig},
-    scan::{HashCache, Manifest, ScanConfig, matcher, scan},
-    transfer::{parse, receive_files, send_files},
+    ConflictPolicy, DEFAULT_IGNORE_FILE, Progress, Side, SkipReason, Skipped, SyncOptions,
+    SyncReport,
+    apply::{Applied, LocalPlan, apply},
+    lock::{PairLock, acquire as acquire_lock},
+    plan::Protection,
+    protocol::{
+        DisplaceOutcome, Entry, Failure, Identity, MoveOutcome, PreservedQuery, Reply, Request,
+        RestoreReply, RestoreRequest, RoundConfig, TrashLimits, WatchConfig, WatchStatus,
+        WireDisplace, WireKept, WireMove,
+    },
+    reconcile::{Inputs, MassDelete, Policy, SideView, Store, next_agreed, reconcile},
+    report::printable,
+    restore::{Preserved, PreservedId, PreservedStore, RestoreOutcome},
+    scan::{HashCache, Manifest, ScanConfig, add_ancestors, matcher, scan},
+    scope::{Pending, Scope},
+    settle::{
+        Done, View, check_identity, hold_unreadable, peer_displaced, peer_failures, peer_moved,
+        planned, settle,
+    },
+    state::{Saved, TreeId, lock_file, pair_key, state_file},
+    store::{self, Bin, META_DIR, Meta, RestoreError, Restored, list_kept, restore_kept},
+    transfer::{Outcome, parse, receive_files, send_files},
     transport::Link,
     tree::Tree,
-    wire::{FrameReader, SharedWriter, invalid},
+    wire::{FrameReader, Idle, SharedWriter, invalid},
 };
 use std::{
+    collections::{BTreeSet, HashSet},
     io::{self, Read, Write},
-    path::Path,
-    time::Instant,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// A live connection to a peer. Each [`sync`](Session::sync) is one round; the peer
 /// process and the hash caches stay warm between rounds, so repeated syncs only read the
-/// files that changed.
+/// files that changed. The agreed state (what both folders held after the last completed
+/// round) is kept for the life of the session, and saved after every completed round when
+/// [`SyncOptions::state_dir`] names a folder.
 ///
 /// Created by [`FolderPair::connect`](crate::FolderPair::connect), or by
 /// [`Session::from_streams`] for a custom transport.
@@ -28,6 +50,19 @@ pub struct Session {
     tree: Tree,
     options: SyncOptions,
     cache: HashCache,
+    /// Where the cache is saved between runs, if anywhere.
+    cache_file: Option<PathBuf>,
+    /// Absolute path of the Windows folder.
+    root: PathBuf,
+    /// Identifies the folder pair, to name its state file.
+    state_key: Vec<u8>,
+    /// Where the agreed state is saved, if anywhere.
+    state_file: Option<PathBuf>,
+    /// Held while `state_file` is set: one owner per folder pair.
+    lock: Option<PairLock>,
+    /// The agreed state and both tree identities; `None` until a round completes (or
+    /// when no saved state could be read): the next round is then a first sync.
+    saved: Option<Saved>,
     reader: FrameReader,
     writer: SharedWriter,
     link: Option<Link>,
@@ -36,9 +71,19 @@ pub struct Session {
     pub(crate) duplex: Duplex,
 }
 
+/// What the peer sent before the plan.
+pub(crate) struct Remote {
+    pub identity: Identity,
+    pub files: Manifest,
+    pub dirs: BTreeSet<String>,
+    pub skipped: Vec<Skipped>,
+}
+
 impl Session {
     /// Connects to a peer already running at the other end of `input`/`output` (see
-    /// [`serve`](crate::serve)). `local_root` plays the Windows role in reports.
+    /// [`serve`](crate::serve)). `local_root` plays the Windows role in reports. The agreed
+    /// state, if [`SyncOptions::state_dir`] is set, is keyed by `local_root` alone: use one
+    /// `local_root` per peer folder.
     pub fn from_streams(
         local_root: impl AsRef<Path>,
         input: impl Read + Send + 'static,
@@ -51,22 +96,61 @@ impl Session {
             Box::new(output),
             options,
             None,
+            None,
         )
     }
 
+    /// `pair` is the Linux folder and the distribution, which identify the folder pair
+    /// together with the Windows folder.
     pub(crate) fn open(
         local_root: &Path,
         input: Box<dyn Read + Send>,
         output: Box<dyn Write + Send>,
         options: SyncOptions,
         link: Option<Link>,
+        pair: Option<(&str, &str)>,
     ) -> io::Result<Self> {
         let root = std::path::absolute(local_root)?;
         let tree = Tree::open(&root)?;
+        let cache_file = options
+            .hash_cache_dir
+            .as_deref()
+            .map(|dir| cache_file(dir, &root));
+        let cache = cache_file
+            .as_deref()
+            .map(HashCache::load)
+            .unwrap_or_default();
+        // The real path (letter case, links resolved), so that every spelling of a folder
+        // finds the same state.
+        let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let canonical = canonical.as_os_str().as_encoded_bytes();
+        let state_key = match pair {
+            Some((linux, distro)) => pair_key(&[canonical, linux.as_bytes(), distro.as_bytes()]),
+            None => pair_key(&[b"streams", canonical]),
+        };
+        let state_file = options
+            .state_dir
+            .as_deref()
+            .map(|dir| state_file(dir, &state_key));
+        // Before reading the state: another owner may be about to rewrite it.
+        let lock = state_file
+            .as_deref()
+            .map(|file| acquire_lock(&lock_file(file), options.lock_slot.as_ref()))
+            .transpose()?;
+        let saved = match (&state_file, options.reset_state) {
+            (Some(file), false) => Saved::load(file),
+            _ => None,
+        };
         let mut session = Self {
             tree,
             options,
-            cache: HashCache::default(),
+            cache,
+            cache_file,
+            root,
+            state_key,
+            state_file,
+            lock,
+            saved,
             reader: FrameReader::new(input),
             writer: SharedWriter::new(output),
             link,
@@ -84,22 +168,63 @@ impl Session {
         &self.options
     }
 
-    /// Replaces the options for the next rounds.
+    /// Replaces the options for the next rounds. The agreed state stays as it is (a new
+    /// [`SyncOptions::reset_state`] only applies to a new session).
     pub fn set_options(&mut self, options: SyncOptions) {
+        self.cache_file = options
+            .hash_cache_dir
+            .as_deref()
+            .map(|dir| cache_file(dir, &self.root));
+        self.state_file = options
+            .state_dir
+            .as_deref()
+            .map(|dir| state_file(dir, &self.state_key));
+        let wanted = self.state_file.as_deref().map(lock_file);
+        if wanted.as_deref() != self.lock.as_ref().map(PairLock::path) {
+            self.lock = None;
+            if let Some(path) = wanted {
+                match acquire_lock(&path, options.lock_slot.as_ref()) {
+                    Ok(lock) => self.lock = Some(lock),
+                    Err(e) => {
+                        // Without the lock, saving could race another owner: keep the
+                        // state in memory only, as if no folder had been given.
+                        trace!("controller", "agreed state not saved: {e}");
+                        self.state_file = None;
+                    }
+                }
+            }
+        }
         self.options = options;
     }
 
     /// Runs one sync round. After an error the session is closed; connect again.
     pub fn sync(&mut self) -> io::Result<SyncReport> {
+        self.sync_scoped(None)
+    }
+
+    /// Runs one round that looks only at `scope` (on both sides), or at everything.
+    pub(crate) fn sync_scoped(&mut self, scope: Option<&Scope>) -> io::Result<SyncReport> {
         if self.broken {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "this session failed earlier; open a new one",
             ));
         }
-        let result = self.round();
+        let result = self.round(scope);
+        // Cached folder handles would keep the user from renaming or deleting those
+        // folders on Windows until the next round.
+        self.tree.reset();
         if result.is_err() {
             self.broken = true;
+        } else if let (Some(file), true) = (&self.cache_file, self.cache.dirty) {
+            // Only a cache: failing to save it costs speed next time, not correctness.
+            if let Err(e) = self.cache.save(file) {
+                trace!(
+                    "controller",
+                    "hash cache not saved to {}: {e}",
+                    file.display()
+                );
+            }
         }
         result.map_err(|e| self.explain(e))
     }
@@ -111,7 +236,8 @@ impl Session {
         }
     }
 
-    fn patterns(&self) -> io::Result<Vec<String>> {
+    /// The exclusion patterns of the next round: the options plus the ignore file.
+    pub(crate) fn patterns(&self) -> io::Result<Vec<String>> {
         let mut patterns = self.options.ignore.clone();
         if let Some(name) = &self.options.ignore_file {
             match self.tree.root().read_to_string(name) {
@@ -123,18 +249,279 @@ impl Session {
         Ok(patterns)
     }
 
-    fn round(&mut self) -> io::Result<SyncReport> {
+    /// What may never be copied to Windows: the caller's list, the ignore file and
+    /// `.jumelleignore` (protected even when disabled, so enabling it later is safe).
+    fn protection(&self) -> io::Result<Protection> {
+        let mut patterns = self.options.protect.clone();
+        patterns.push(Protection::literal(DEFAULT_IGNORE_FILE));
+        if let Some(name) = &self.options.ignore_file {
+            patterns.push(Protection::literal(name));
+        }
+        Protection::new(&patterns)
+    }
+
+    /// The folder this session syncs, absolute.
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    /// The same folder as a capability handle.
+    pub(crate) fn tree_root(&self) -> &std::sync::Arc<cap_std::fs::Dir> {
+        self.tree.root()
+    }
+
+    /// Runs `f`; any failure closes the session, like a failed round.
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        if self.broken {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "this session failed earlier; open a new one",
+            ));
+        }
+        let result = f(self);
+        if result.is_err() {
+            self.broken = true;
+        }
+        result.map_err(|e| self.explain(e))
+    }
+
+    /// Asks the peer to watch its folder and send hints (replacing an earlier request).
+    pub(crate) fn start_watch(
+        &mut self,
+        patterns: Vec<String>,
+        keepalive: Option<Duration>,
+    ) -> io::Result<WatchStatus> {
+        self.guarded(|s| {
+            let keepalive_ms =
+                keepalive.map_or(0, |d| d.as_millis().clamp(1, u32::MAX as u128) as u32);
+            s.writer.message(&Request::Watch(WatchConfig {
+                ignore: patterns,
+                keepalive_ms,
+            }))?;
+            match s.reader.message::<Reply>()? {
+                Reply::Watching(status) => Ok(status),
+                Reply::Refused(why) => Ok(WatchStatus::Unavailable(why)),
+                Reply::Ready => Err(invalid("unexpected reply to a watch request")),
+            }
+        })
+    }
+
+    /// Tells the peer to stop watching.
+    pub(crate) fn stop_watch(&mut self) -> io::Result<()> {
+        self.guarded(|s| s.writer.message(&Request::Unwatch))
+    }
+
+    /// The hints that reached us during rounds, since the last call.
+    pub(crate) fn take_hints(&mut self) -> Pending {
+        self.reader.take_hints()
+    }
+
+    /// Runs `body` while a thread listens to the peer. `notify` is called from that
+    /// thread for every hint, and once if the connection fails. When `body` returns the
+    /// listener is stopped (the peer answers a ping, so a blocking read ends promptly) and
+    /// the session is ready for the next round.
+    pub(crate) fn idle<R>(
+        &mut self,
+        notify: impl Fn(IdleEvent) + Sync,
+        body: impl FnOnce() -> R,
+    ) -> io::Result<R> {
+        self.guarded(|s| {
+            let (reader, writer) = (&mut s.reader, &s.writer);
+            let ended = AtomicBool::new(false);
+            let (out, ping, listened) = std::thread::scope(|scope| {
+                let listener = scope.spawn(|| {
+                    let result: io::Result<()> = (|| loop {
+                        match reader.idle()? {
+                            Idle::Hint => notify(IdleEvent::Hint(reader.take_hints())),
+                            Idle::Pong => return Ok(()),
+                        }
+                    })();
+                    if let Err(e) = &result {
+                        notify(IdleEvent::Failed(io::Error::new(e.kind(), e.to_string())));
+                    }
+                    ended.store(true, Ordering::Release);
+                    result
+                });
+                let out = body();
+                let ping = if ended.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    writer.message(&Request::Ping)
+                };
+                let listened = listener
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("listener thread panicked")));
+                (out, ping, listened)
+            });
+            listened?;
+            ping?;
+            Ok(out)
+        })
+    }
+
+    /// Lists the versions kept in the trash and conflicts stores (`.jumelle/` of each
+    /// folder), on one side or both, newest first (by the time of the sync that kept them,
+    /// then side, then path). With `prefix`, only the versions of that path or of paths
+    /// below it. At most [`SyncOptions::max_entries`] versions per side; more is an error.
+    /// Nothing is created or changed. Call it between rounds.
+    pub fn preserved(
+        &mut self,
+        side: Option<Side>,
+        prefix: Option<&str>,
+    ) -> io::Result<Vec<Preserved>> {
+        let prefix = prefix
+            .map(|p| p.trim_matches('/').replace('\\', "/"))
+            .filter(|p| !p.is_empty());
+        if let Some(p) = &prefix {
+            parse(p)?;
+        }
+        self.guarded(|s| {
+            let limit = s.options.max_entries;
+            let mut all = Vec::new();
+            if side != Some(Side::Wsl) {
+                let kept = list_kept(&s.tree, prefix.as_deref(), limit);
+                s.tree.reset();
+                for k in kept? {
+                    all.push(preserved(
+                        Side::Windows,
+                        k.bin.into(),
+                        k.batch,
+                        k.path,
+                        k.size,
+                    ));
+                }
+            }
+            if side != Some(Side::Windows) {
+                s.writer.message(&Request::Preserved(PreservedQuery {
+                    prefix: prefix.clone(),
+                    limit: limit as u64,
+                }))?;
+                match s.reader.message::<Reply>()? {
+                    Reply::Ready => {}
+                    Reply::Refused(why) => {
+                        return Err(io::Error::other(format!(
+                            "the peer refused: {}",
+                            printable(&why)
+                        )));
+                    }
+                    Reply::Watching(_) => {
+                        return Err(invalid("unexpected reply to a list request"));
+                    }
+                }
+                let listed: Vec<WireKept> = s.reader.list(limit)?;
+                all.extend(peer_kept(listed, prefix.as_deref())?);
+            }
+            all.sort_by(|a, b| {
+                (b.id.batch.cmp(&a.id.batch))
+                    .then(a.side.cmp(&b.side))
+                    .then_with(|| a.id.path.cmp(&b.id.path))
+                    .then(a.id.store.cmp(&b.id.store))
+            });
+            Ok(all)
+        })
+    }
+
+    /// Copies the kept version `id` of `side` back into that side's folder, at its
+    /// original path or at `to` (a `/`-separated path inside the folder). Never replaces
+    /// anything: if something else is at the destination, nothing is written and the error
+    /// kind is [`io::ErrorKind::AlreadyExists`]; a version that does not exist gives
+    /// [`io::ErrorKind::NotFound`]. The kept version stays in its store. The next sync
+    /// copies the restored file to the other side like any new file. Call it between
+    /// rounds.
+    pub fn restore(
+        &mut self,
+        side: Side,
+        id: &PreservedId,
+        to: Option<&str>,
+    ) -> io::Result<RestoreOutcome> {
+        let to = to
+            .map(|t| t.trim_matches('/').replace('\\', "/"))
+            .unwrap_or_else(|| id.path.clone());
+        parse(&id.path)?;
+        parse(&to)?;
+        if store::parse_batch_name(&id.batch).is_none() {
+            return Err(invalid(format!("{:?} is not a batch name", id.batch)));
+        }
+        self.guarded(|s| {
+            let reply = match side {
+                Side::Windows => {
+                    let bin = match id.store {
+                        PreservedStore::Trash => Bin::Trash,
+                        PreservedStore::Conflicts => Bin::Conflicts,
+                    };
+                    let done =
+                        restore_kept(&s.tree, bin, &id.batch, &id.path, &to, s.options.durability);
+                    s.tree.reset();
+                    match done {
+                        Ok(Restored::Copied(bytes)) => RestoreReply::Restored(bytes),
+                        Ok(Restored::AlreadyThere) => RestoreReply::AlreadyThere,
+                        Err(RestoreError::NotFound) => RestoreReply::NotFound,
+                        Err(RestoreError::Exists) => RestoreReply::Exists,
+                        Err(RestoreError::Io(e)) => return Err(e),
+                    }
+                }
+                Side::Wsl => {
+                    s.writer.message(&Request::Restore(RestoreRequest {
+                        store: match id.store {
+                            PreservedStore::Trash => Store::Trash,
+                            PreservedStore::Conflicts => Store::Conflicts,
+                        },
+                        batch: id.batch.clone(),
+                        path: id.path.clone(),
+                        to: to.clone(),
+                        durability: s.options.durability,
+                    }))?;
+                    s.reader.message::<RestoreReply>()?
+                }
+            };
+            match reply {
+                RestoreReply::Restored(bytes) => Ok(RestoreOutcome::Restored { bytes }),
+                RestoreReply::AlreadyThere => Ok(RestoreOutcome::AlreadyThere),
+                RestoreReply::NotFound => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no kept version {id} in the {side} folder"),
+                )),
+                RestoreReply::Exists => Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{to} already exists in the {side} folder and differs from {id}; \
+                         nothing was replaced"
+                    ),
+                )),
+                RestoreReply::Failed(why) => Err(io::Error::other(format!(
+                    "{side} folder: {}",
+                    printable(&why)
+                ))),
+            }
+        })
+    }
+
+    /// One round (ADR 0011): identity, scans of both sides, reconciliation with the
+    /// agreed state, the Windows steps here while the peer does the WSL ones, copies, then
+    /// the new agreed state. The state is only replaced after a round that completed.
+    fn round(&mut self, scope: Option<&Scope>) -> io::Result<SyncReport> {
         let started = Instant::now();
         let options = self.options.clone();
         self.tree.reset();
         let patterns = self.patterns()?;
         let ignore = matcher(&patterns)?;
+        let protected = self.protection()?;
+        let first = self.saved.is_none();
+        // Pruning walks the trash: only after full rounds, not after every watch event.
+        let prune = (!options.dry_run && scope.is_none()).then_some(TrashLimits {
+            max_age_secs: options.trash_max_age.as_secs(),
+            max_bytes: options.trash_max_bytes,
+        });
         let config = RoundConfig {
             ignore: patterns,
             max_file_size: options.max_file_size,
             max_entries: options.max_entries as u64,
             durability: options.durability,
             workers: options.workers.min(u16::MAX as usize) as u16,
+            scope: scope.cloned(),
+            dry_run: options.dry_run,
+            create_identity: first,
+            prune,
         };
         self.writer.message(&Request::Sync(config))?;
 
@@ -143,215 +530,506 @@ impl Session {
             max_file_size: options.max_file_size,
             max_entries: options.max_entries,
             workers: options.workers,
+            scope: scope.cloned(),
         };
         // Scan locally while the peer scans its side.
         let (tree, cache, reader) = (&self.tree, &mut self.cache, &mut self.reader);
         let (local, remote) = std::thread::scope(|s| {
             let local = s.spawn(|| scan(tree, &scan_cfg, cache, Side::Windows));
-            let remote = receive_manifest(reader, &options);
+            let remote = receive_manifest(reader, &options, scope);
             let local = local
                 .join()
                 .unwrap_or_else(|_| Err(io::Error::other("scan thread panicked")));
             (local, remote)
         });
-        let (wsl, wsl_skipped) = remote?;
+        let remote = remote?;
         let local = local?;
         trace!(
             "controller",
             "scanned: {} local, {} remote",
             local.files.len(),
-            wsl.len()
+            remote.files.len()
         );
         options.notify(Progress::Scanned {
             windows_files: local.files.len(),
-            wsl_files: wsl.len(),
+            wsl_files: remote.files.len(),
         });
+        let saved = self.saved.take();
+        // Only now, so that a round that fails earlier leaves nothing on Windows.
+        let ids = self
+            .local_identity(first, options.dry_run)
+            .and_then(|(meta, windows_id)| {
+                check_identity(
+                    saved.as_ref(),
+                    windows_id,
+                    &remote.identity,
+                    options.dry_run,
+                )
+                .map(|ids| (meta, ids))
+            });
+        let (meta, ids) = match ids {
+            Ok(found) => found,
+            Err(e) => {
+                // Nothing is reconciled (I7); let the peer finish its round cleanly.
+                self.finish_empty()?;
+                self.saved = saved;
+                return Err(e);
+            }
+        };
 
-        let mut planned = plan(&local.files, &wsl, options.direction);
-        let bytes = planned
-            .pull
-            .iter()
-            .chain(&planned.push)
-            .map(|(_, v)| v.len)
-            .sum();
-        options.notify(Progress::Planned {
-            to_windows: planned.pull.len(),
-            to_wsl: planned.push.len(),
-            bytes,
-        });
         let mut report = SyncReport {
             windows_files: local.files.len(),
-            wsl_files: wsl.len(),
+            wsl_files: remote.files.len(),
             dry_run: options.dry_run,
-            conflicts: std::mem::take(&mut planned.conflicts),
+            targeted: scope.is_some(),
             ..SyncReport::default()
         };
         report.skipped.extend(local.skipped);
-        report.skipped.extend(wsl_skipped);
-        report.skipped.append(&mut planned.skipped);
-
-        let (pull, push) = if options.dry_run {
-            (Vec::new(), Vec::new())
-        } else {
-            (planned.pull.clone(), planned.push.clone())
+        report.skipped.extend(remote.skipped);
+        let mut windows = View {
+            files: local.files,
+            dirs: local.dirs,
         };
-        self.writer.list(&pull)?;
-        self.writer.list(&push)?;
+        let mut wsl = View {
+            files: remote.files,
+            dirs: remote.dirs,
+        };
+        let agreed = saved.as_ref().map(|s| &s.agreed);
+        hold_unreadable(
+            agreed,
+            &mut windows,
+            &mut wsl,
+            report.skipped.iter().map(|s| s.path.as_str()),
+        );
+        let inputs = Inputs {
+            agreed,
+            windows: SideView {
+                files: &windows.files,
+                dirs: &windows.dirs,
+            },
+            wsl: SideView {
+                files: &wsl.files,
+                dirs: &wsl.dirs,
+            },
+            direction: options.direction,
+            policy: match options.conflicts {
+                ConflictPolicy::AlphaWins => Policy::AlphaWins,
+                ConflictPolicy::BetaWins => Policy::BetaWins,
+                ConflictPolicy::Freeze => Policy::Freeze,
+            },
+            protection: &protected,
+            scope,
+            mass: MassDelete {
+                count: options.mass_delete_count,
+                fraction: options.mass_delete_fraction,
+            },
+            allow_mass_delete: options.allow_mass_delete,
+        };
+        let actions = reconcile(&inputs);
+        let bytes = actions
+            .pull
+            .iter()
+            .chain(&actions.push)
+            .map(|(_, v)| v.len)
+            .sum();
+        options.notify(Progress::Planned {
+            to_windows: actions.pull.len(),
+            to_wsl: actions.push.len(),
+            bytes,
+        });
+
+        if options.dry_run {
+            self.finish_empty()?;
+            planned(&actions, &mut report);
+            self.forget(&actions.conflicts);
+            self.saved = saved;
+            report.elapsed = started.elapsed();
+            return Ok(report);
+        }
+        let (Some(meta), Some((windows_id, wsl_id))) = (meta, ids) else {
+            return Err(io::Error::other("tree identities are missing"));
+        };
+        let done = self.execute(&actions, &meta, &options)?;
+        for ((path, _), outcome) in actions.push.iter().zip(&done.copied[1]) {
+            if matches!(outcome, Some((SkipReason::Changed, _))) {
+                // The file no longer matched its hash: it changed during the copy, or the
+                // cached hash is stale. Hash it again next time.
+                self.cache.forget(path);
+            }
+        }
+        // A path a scan could not read keeps its agreed entry (added after `settle`, which
+        // needs the action failures alone).
+        let unreadable: Vec<String> = report.skipped.iter().map(|s| s.path.clone()).collect();
+        let mut failed: HashSet<String> = HashSet::new();
+        settle(&actions, &done, &mut report, &mut failed);
+        failed.extend(unreadable);
+        for c in report.copied.iter().filter(|c| c.to == Side::Wsl) {
+            options.notify(Progress::Copied {
+                path: &c.path,
+                to: Side::Wsl,
+                bytes: c.bytes,
+            });
+        }
+        // A conflict found with a cached hash is confirmed with a fresh one next time.
+        self.forget(&actions.conflicts);
+
+        let next = Saved {
+            agreed: next_agreed(&inputs, &actions, &failed),
+            windows_id,
+            wsl_id,
+        };
+        if let Some(file) = &self.state_file {
+            // The previous state stays on disk: reconciling with it later is safe (every
+            // outcome of this round reconciles to itself), only less informed.
+            if let Err(e) = next.save(file) {
+                trace!("controller", "state not saved to {}: {e}", file.display());
+            }
+        }
+        self.saved = Some(next);
+        if prune.is_some() {
+            match meta.prune_trash(
+                SystemTime::now(),
+                options.trash_max_age,
+                options.trash_max_bytes,
+            ) {
+                Ok(stats) => trace!("controller", "trash pruned: {stats:?}"),
+                Err(e) => trace!("controller", "trash not pruned: {e}"),
+            }
+        }
         trace!(
             "controller",
-            "sent lists: pull {}, push {}",
-            pull.len(),
-            push.len()
+            "round done: {} copied, {} deleted, {} resolved, {} skipped",
+            report.copied.len(),
+            report.deleted.len(),
+            report.resolved.len(),
+            report.skipped.len()
         );
-        let incoming = pull
-            .iter()
-            .map(|(p, v)| Ok((parse(p)?, *v)))
-            .collect::<io::Result<Vec<_>>>()?;
-        let outgoing = push
-            .iter()
-            .map(|(p, v)| Ok((parse(p)?, *v)))
-            .collect::<io::Result<Vec<_>>>()?;
+        report.elapsed = started.elapsed();
+        Ok(report)
+    }
 
-        let (tree, reader, writer) = (&self.tree, &mut self.reader, &self.writer);
+    fn forget(&mut self, paths: &[String]) {
+        for path in paths {
+            self.cache.forget(path);
+        }
+    }
+
+    /// Opens the Windows folder's metadata folder and reads its tree identity, creating it
+    /// on a first sync. A dry run creates nothing.
+    fn local_identity(
+        &self,
+        first: bool,
+        dry_run: bool,
+    ) -> io::Result<(Option<Meta>, Option<TreeId>)> {
+        let context =
+            |e: io::Error| io::Error::new(e.kind(), format!("Windows folder: {META_DIR}: {e}"));
+        if dry_run {
+            return Ok((None, Meta::peek_identity(&self.tree).map_err(context)?));
+        }
+        let meta = Meta::open(&self.tree).map_err(context)?;
+        let id = if first {
+            Some(meta.create_identity().map_err(context)?)
+        } else {
+            meta.identity().map_err(context)?
+        };
+        Ok((Some(meta), id))
+    }
+
+    /// Ends a round that applies nothing (a dry run, or a round refused after the scans):
+    /// the peer gets empty lists and answers with empty outcomes.
+    fn finish_empty(&mut self) -> io::Result<()> {
+        self.writer.list::<WireDisplace>(&[])?;
+        self.writer.list::<WireMove>(&[])?;
+        self.writer.list::<String>(&[])?;
+        self.writer.list::<String>(&[])?;
+        self.writer.list::<Entry>(&[])?;
+        self.writer.list::<Entry>(&[])?;
+        self.reader.list::<DisplaceOutcome>(0)?;
+        self.reader.list::<MoveOutcome>(0)?;
+        for _ in 0..3 {
+            self.reader.list::<Failure>(0)?;
+        }
+        Ok(())
+    }
+
+    /// Sends the plan, applies the Windows steps while the peer applies the WSL ones,
+    /// transfers the files both ways, and collects one outcome per action.
+    fn execute(
+        &mut self,
+        actions: &crate::reconcile::Actions,
+        meta: &Meta,
+        options: &SyncOptions,
+    ) -> io::Result<Done> {
+        let displace: Vec<WireDisplace> = actions
+            .displace_wsl
+            .iter()
+            .map(|d| (d.path.clone(), d.expected, d.store))
+            .collect();
+        let moves: Vec<WireMove> = actions
+            .move_wsl
+            .iter()
+            .map(|m| (m.from.clone(), m.to.clone(), m.expected))
+            .collect();
+        self.writer.list(&displace)?;
+        self.writer.list(&moves)?;
+        self.writer.list(&actions.rmdir_wsl)?;
+        self.writer.list(&actions.mkdir_wsl)?;
+        self.writer.list(&actions.pull)?;
+        self.writer.list(&actions.push)?;
+        trace!(
+            "controller",
+            "sent lists: displace {}, move {}, rmdir {}, mkdir {}, pull {}, push {}",
+            displace.len(),
+            moves.len(),
+            actions.rmdir_wsl.len(),
+            actions.mkdir_wsl.len(),
+            actions.pull.len(),
+            actions.push.len()
+        );
+        let incoming = actions
+            .pull
+            .iter()
+            .map(|(p, v)| Ok((parse(p)?, *v)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let outgoing = actions
+            .push
+            .iter()
+            .map(|(p, v)| Ok((parse(p)?, *v)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let plan = LocalPlan {
+            displace: &actions.displace_windows,
+            moves: &actions.move_windows,
+            rmdir: &actions.rmdir_windows,
+            mkdir: &actions.mkdir_windows,
+        };
+
+        let (tree, reader, writer, cache) =
+            (&self.tree, &mut self.reader, &self.writer, &self.cache);
         let duplex = self.duplex;
-        let pulled = std::thread::scope(|s| {
+        let (applied, pulled) = std::thread::scope(|s| -> io::Result<(Applied, Vec<Outcome>)> {
             let sender = s.spawn(|| match duplex {
                 Duplex::Full => send_files(tree, &outgoing, writer, options.workers),
                 Duplex::Half => Ok(()),
             });
-            let received = receive_files(
+            // The Windows steps come before the files from WSL, which may land where a
+            // file was just moved aside or a folder removed.
+            let stamp = |path: &str| cache.stamp(path);
+            let result = apply(
                 tree,
-                &incoming,
-                reader,
-                options.durability,
+                meta,
+                &plan,
+                &stamp,
                 options.workers,
-                &|i| {
-                    let (path, version) = &pull[i];
-                    options.notify(Progress::Copied {
-                        path,
-                        to: Side::Windows,
-                        bytes: version.len,
-                    });
-                },
-            );
-            trace!(
-                "controller",
-                "receive done: {:?}",
-                received.as_ref().map(|_| ())
-            );
+                SystemTime::now(),
+            )
+            .and_then(|applied| {
+                tree.reset();
+                let received = receive_files(
+                    tree,
+                    &incoming,
+                    reader,
+                    options.durability,
+                    options.workers,
+                    &|i| {
+                        let (path, version) = &actions.pull[i];
+                        options.notify(Progress::Copied {
+                            path,
+                            to: Side::Windows,
+                            bytes: version.len,
+                        });
+                    },
+                );
+                trace!(
+                    "controller",
+                    "receive done: {:?}",
+                    received.as_ref().map(|_| ())
+                );
+                received.map(|r| (applied, r))
+            });
             let sent = sender
                 .join()
                 .unwrap_or_else(|_| Err(io::Error::other("sender thread panicked")));
             trace!("controller", "send done: {sent:?}");
-            received.and_then(|r| sent.map(|()| r))
+            result.and_then(|r| sent.map(|()| r))
         })?;
         if duplex == Duplex::Half {
             send_files(tree, &outgoing, writer, options.workers)?;
             trace!("controller", "half-duplex send done");
         }
-        let failures: Vec<Failure> = self.reader.list(push.len())?;
+        let displaced: Vec<DisplaceOutcome> = self.reader.list(displace.len())?;
+        let moved: Vec<MoveOutcome> = self.reader.list(moves.len())?;
+        let rmdir: Vec<Failure> = self.reader.list(actions.rmdir_wsl.len())?;
+        let mkdir: Vec<Failure> = self.reader.list(actions.mkdir_wsl.len())?;
+        let pushed: Vec<Failure> = self.reader.list(actions.push.len())?;
         trace!(
             "controller",
-            "round done: {} failures reported by the peer",
-            failures.len()
+            "peer outcomes: {} displacements, {} moves, {} folder failures, {} copy failures",
+            displaced.len(),
+            moved.len(),
+            rmdir.len() + mkdir.len(),
+            pushed.len()
         );
-
-        // Assemble the report.
-        let mut push_failed = vec![None; push.len()];
-        for (index, reason, detail) in failures {
-            let slot = push_failed
-                .get_mut(index as usize)
-                .ok_or_else(|| invalid("peer reported an unknown file"))?;
-            *slot = Some((reason, detail));
-        }
-        if options.dry_run {
-            for (path, v) in &planned.pull {
-                report.copied.push(copied(path, Side::Windows, v.len));
-            }
-            for (path, v) in &planned.push {
-                report.copied.push(copied(path, Side::Wsl, v.len));
-            }
-        }
-        for ((path, v), outcome) in pull.iter().zip(pulled) {
-            match outcome {
-                None => report.copied.push(copied(path, Side::Windows, v.len)),
-                Some((reason, detail)) => {
-                    report
-                        .skipped
-                        .push(skip(path, Side::Windows, reason, detail))
-                }
-            }
-        }
-        for ((path, v), outcome) in push.iter().zip(push_failed) {
-            match outcome {
-                None => {
-                    report.copied.push(copied(path, Side::Wsl, v.len));
-                    options.notify(Progress::Copied {
-                        path,
-                        to: Side::Wsl,
-                        bytes: v.len,
-                    });
-                }
-                Some((reason, detail)) => {
-                    report.skipped.push(skip(path, Side::Wsl, reason, detail))
-                }
-            }
-        }
-        for c in &report.copied {
-            match c.to {
-                Side::Windows => {
-                    report.to_windows += 1;
-                    report.bytes_to_windows += c.bytes;
-                }
-                Side::Wsl => {
-                    report.to_wsl += 1;
-                    report.bytes_to_wsl += c.bytes;
-                }
-            }
-        }
-        report.copied.sort_by(|a, b| a.path.cmp(&b.path));
-        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
-        report.elapsed = started.elapsed();
-        Ok(report)
+        Ok(Done {
+            displaced: [
+                applied.displaced,
+                peer_displaced(displaced, &actions.displace_wsl)?,
+            ],
+            moved: [applied.moved, peer_moved(moved, moves.len())?],
+            rmdir: [
+                applied.rmdir,
+                peer_failures(rmdir, actions.rmdir_wsl.len())?,
+            ],
+            mkdir: [
+                applied.mkdir,
+                peer_failures(mkdir, actions.mkdir_wsl.len())?,
+            ],
+            copied: [pulled, peer_failures(pushed, actions.push.len())?],
+        })
     }
 }
 
-fn copied(path: &str, to: Side, bytes: u64) -> Copied {
-    Copied {
-        path: path.to_owned(),
-        to,
-        bytes,
+/// Checks the peer's list of kept versions (it is untrusted): valid batch names, valid
+/// tree paths, only below `prefix`, no duplicates.
+pub(crate) fn peer_kept(listed: Vec<WireKept>, prefix: Option<&str>) -> io::Result<Vec<Preserved>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(listed.len());
+    for (store, batch, path, size) in listed {
+        if store::parse_batch_name(&batch).is_none() {
+            return Err(invalid(format!(
+                "peer listed a bad batch name {:?}",
+                printable(&batch)
+            )));
+        }
+        parse(&path)?;
+        if let Some(p) = prefix
+            && path != p
+            && !path.starts_with(&format!("{p}/"))
+        {
+            return Err(invalid(format!(
+                "peer listed {:?} outside {p:?}",
+                printable(&path)
+            )));
+        }
+        let item = preserved(Side::Wsl, store.into(), batch, path, size);
+        if !seen.insert(item.id.clone()) {
+            return Err(invalid("peer listed a kept version twice"));
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn preserved(
+    side: Side,
+    store: PreservedStore,
+    batch: String,
+    path: String,
+    size: u64,
+) -> Preserved {
+    Preserved {
+        side,
+        id: PreservedId { store, batch, path },
+        size,
     }
 }
 
-fn skip(path: &str, side: Side, reason: SkipReason, detail: String) -> Skipped {
-    Skipped::new(path, side, reason, detail)
+impl From<Bin> for PreservedStore {
+    fn from(bin: Bin) -> Self {
+        match bin {
+            Bin::Trash => Self::Trash,
+            Bin::Conflicts => Self::Conflicts,
+        }
+    }
 }
 
-fn receive_manifest(
+impl From<Store> for PreservedStore {
+    fn from(store: Store) -> Self {
+        match store {
+            Store::Trash => Self::Trash,
+            Store::Conflicts => Self::Conflicts,
+        }
+    }
+}
+
+/// What an idle session's listener reports.
+pub(crate) enum IdleEvent {
+    Hint(Pending),
+    Failed(io::Error),
+}
+
+/// True if a folder listed by a targeted scan of `scope` may be there: inside the scope,
+/// a folder the scan started from, or a folder above one.
+fn dir_in_scope(scope: &Scope, dir: &str) -> bool {
+    scope.covers(dir)
+        || scope
+            .items()
+            .any(|(item, _)| item == dir || item.starts_with(&format!("{dir}/")))
+}
+
+/// Reads the peer's identity, manifest and skips, and checks them: the peer is untrusted.
+pub(crate) fn receive_manifest(
     reader: &mut FrameReader,
     options: &SyncOptions,
-) -> io::Result<(Manifest, Vec<Skipped>)> {
+    scope: Option<&Scope>,
+) -> io::Result<Remote> {
     match reader.message::<Reply>()? {
         Reply::Ready => {}
-        Reply::Refused(why) => return Err(io::Error::other(format!("the peer refused: {why}"))),
+        Reply::Refused(why) => {
+            return Err(io::Error::other(format!(
+                "the peer refused: {}",
+                printable(&why)
+            )));
+        }
+        Reply::Watching(_) => return Err(invalid("unexpected reply to a sync request")),
     }
+    let identity: Identity = reader.message()?;
     let entries: Vec<Entry> = reader.list(options.max_entries)?;
-    let mut manifest = Manifest::new();
+    let mut files = Manifest::new();
     for (path, version) in entries {
         parse(&path)?;
+        if scope.is_some_and(|scope| !scope.covers(&path)) {
+            return Err(invalid(format!(
+                "peer listed {path:?} outside the scanned scope"
+            )));
+        }
         if version.len > options.max_file_size {
             return Err(invalid(format!(
                 "peer offered {path:?} above the size limit"
             )));
         }
-        if manifest.insert(path, version).is_some() {
+        if files.insert(path, version).is_some() {
             return Err(invalid("peer listed a path twice"));
         }
     }
+    let listed: Vec<String> = reader.list(options.max_entries.saturating_sub(files.len()))?;
+    let mut dirs = BTreeSet::new();
+    for dir in listed {
+        parse(&dir)?;
+        if scope.is_some_and(|scope| !dir_in_scope(scope, &dir)) {
+            return Err(invalid(format!(
+                "peer listed folder {dir:?} outside the scanned scope"
+            )));
+        }
+        if files.contains_key(&dir) || !dirs.insert(dir) {
+            return Err(invalid("peer listed a path twice"));
+        }
+    }
+    // A folder above a listed entry exists, whatever the peer says.
+    add_ancestors(&mut dirs, files.keys());
+    if dirs.iter().any(|d| files.contains_key(d)) {
+        return Err(invalid("peer listed a file below a file"));
+    }
     // The peer reports its own skips; a lying peer could only hide paths from itself.
-    let skipped: Vec<Skipped> = reader.list(options.max_entries)?;
-    Ok((manifest, skipped))
+    let mut skipped: Vec<Skipped> = reader.list(options.max_entries)?;
+    for s in &mut skipped {
+        s.side = Side::Wsl;
+    }
+    Ok(Remote {
+        identity,
+        files,
+        dirs,
+        skipped,
+    })
 }
 
 impl Drop for Session {
@@ -361,5 +1039,153 @@ impl Drop for Session {
         if let Some(link) = self.link.take() {
             link.shutdown();
         }
+        // A watch reconnecting keeps the pair locked between its sessions.
+        if let (Some(lock), Some(slot)) = (self.lock.take(), &self.options.lock_slot) {
+            slot.keep(lock);
+        }
+    }
+}
+
+/// The cache file of the Windows folder `root` inside `dir`: named after a hash of the
+/// folder's absolute path, so each folder has its own.
+fn cache_file(dir: &Path, root: &Path) -> PathBuf {
+    let digest = blake3::hash(root.as_os_str().as_encoded_bytes());
+    dir.join(format!("{}.hashcache", &digest.to_hex()[..32]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn connect(
+        windows: &Path,
+        wsl: &Path,
+    ) -> io::Result<(Session, std::thread::JoinHandle<io::Result<()>>)> {
+        let (from_peer, to_controller) = io::pipe()?;
+        let (from_controller, to_peer) = io::pipe()?;
+        let root = wsl.to_owned();
+        let peer = std::thread::spawn(move || crate::serve(&root, from_controller, to_controller));
+        let session = Session::from_streams(windows, from_peer, to_peer, SyncOptions::default())?;
+        Ok((session, peer))
+    }
+
+    #[test]
+    fn a_stale_cached_hash_is_forgotten_after_a_refused_copy_or_a_conflict() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (windows, wsl) = (tmp.path().join("w"), tmp.path().join("l"));
+        fs::create_dir(&windows)?;
+        fs::create_dir(&wsl)?;
+        fs::write(windows.join("pushed"), b"to copy")?;
+        fs::write(windows.join("same"), b"identical")?;
+        fs::write(wsl.join("same"), b"identical")?;
+        let (mut session, peer) = connect(&windows, &wsl)?;
+        let first = session.sync()?;
+        assert!(first.conflicts.is_empty());
+        // Without an agreed state, a file missing on one side is copied again.
+        session.saved = None;
+        fs::remove_file(wsl.join("pushed"))?;
+
+        // Both Windows hashes go stale while the files' metadata stays the same.
+        session.cache.make_stale("pushed");
+        session.cache.make_stale("same");
+        let stale = session.sync()?;
+        assert_eq!(
+            stale.conflicts,
+            ["same"],
+            "a stale hash looks like a conflict"
+        );
+        assert!(
+            stale
+                .skipped
+                .iter()
+                .any(|s| s.path == "pushed" && s.reason == SkipReason::Changed),
+            "the peer refuses data that does not match the stale hash: {:?}",
+            stale.skipped
+        );
+        assert!(!wsl.join("pushed").exists());
+
+        // The next pass hashes both again: the copy succeeds, the conflict disappears.
+        let healed = session.sync()?;
+        assert!(healed.conflicts.is_empty(), "{:?}", healed.conflicts);
+        assert!(healed.skipped.is_empty(), "{:?}", healed.skipped);
+        assert_eq!(fs::read(wsl.join("pushed"))?, b"to copy");
+        drop(session);
+        peer.join().expect("peer panicked")
+    }
+
+    fn connect_with(
+        windows: &Path,
+        wsl: &Path,
+        options: SyncOptions,
+    ) -> io::Result<(Session, std::thread::JoinHandle<io::Result<()>>)> {
+        let (from_peer, to_controller) = io::pipe()?;
+        let (from_controller, to_peer) = io::pipe()?;
+        let root = wsl.to_owned();
+        let peer = std::thread::spawn(move || crate::serve(&root, from_controller, to_controller));
+        match Session::from_streams(windows, from_peer, to_peer, options) {
+            Ok(session) => Ok((session, peer)),
+            Err(e) => {
+                // The peer ends when its streams close.
+                let _ = peer.join();
+                Err(e)
+            }
+        }
+    }
+
+    #[test]
+    fn one_session_per_pair_while_the_state_is_saved() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (windows, wsl) = (tmp.path().join("w"), tmp.path().join("l"));
+        fs::create_dir(&windows)?;
+        fs::create_dir(&wsl)?;
+        let options = SyncOptions::default().state_dir(Some(tmp.path().join("state")));
+        let (mut first, peer) = connect_with(&windows, &wsl, options.clone())?;
+        first.sync()?;
+        let err = connect_with(&windows, &wsl, options.clone())
+            .err()
+            .expect("a second owner of the pair is refused");
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy, "{err}");
+        assert!(
+            err.to_string()
+                .contains("another jumelle (sync or watch) is already running"),
+            "{err}"
+        );
+        // Without a state folder there is nothing to protect: no lock.
+        let (unlocked, other) = connect_with(&windows, &wsl, SyncOptions::default())?;
+        drop(unlocked);
+        other.join().expect("peer panicked")?;
+        drop(first);
+        peer.join().expect("peer panicked")?;
+        let (mut again, peer) = connect_with(&windows, &wsl, options)?;
+        again.sync()?;
+        drop(again);
+        peer.join().expect("peer panicked")
+    }
+
+    #[test]
+    fn kept_pair_lock_passes_from_session_to_session() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (windows, wsl) = (tmp.path().join("w"), tmp.path().join("l"));
+        fs::create_dir(&windows)?;
+        fs::create_dir(&wsl)?;
+        let state = tmp.path().join("state");
+        let kept = SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .keep_pair_lock();
+        let (first, peer) = connect_with(&windows, &wsl, kept.clone())?;
+        drop(first);
+        peer.join().expect("peer panicked")?;
+        // Between two connections of a watch, the pair stays locked against others...
+        let plain = SyncOptions::default().state_dir(Some(state));
+        assert!(connect_with(&windows, &wsl, plain.clone()).is_err());
+        // ...and the next connection takes it back.
+        let (second, peer) = connect_with(&windows, &wsl, kept.clone())?;
+        drop(second);
+        peer.join().expect("peer panicked")?;
+        drop(kept);
+        let (third, peer) = connect_with(&windows, &wsl, plain)?;
+        drop(third);
+        peer.join().expect("peer panicked")
     }
 }

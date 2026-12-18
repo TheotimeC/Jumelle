@@ -13,7 +13,7 @@ A change to reconcile, planner, apply or state comes with simulation coverage. -
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
-- [ ] `cargo test -p twinsync-sim` (if the prototypes are touched)
+- [ ] `cargo test -p jumelle-sim` (if the prototypes are touched)
 - [ ] Real Windows ↔ WSL suite (see CONTRIBUTING.md)
 
 ## Not tested

@@ -463,7 +463,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jumelle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "cap-fs-ext",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "jumelle-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "jumelle",
@@ -500,8 +500,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "jumelle-core"
+version = "0.1.0"
+dependencies = [
+ "jumelle-path",
+]
+
+[[package]]
+name = "jumelle-fs"
+version = "0.1.0"
+dependencies = [
+ "jumelle-core",
+]
+
+[[package]]
 name = "jumelle-path"
-version = "0.2.0"
+version = "0.3.0"
+
+[[package]]
+name = "jumelle-proto"
+version = "0.1.0"
+
+[[package]]
+name = "jumelle-sim"
+version = "0.1.0"
+dependencies = [
+ "jumelle-core",
+ "jumelle-fs",
+]
+
+[[package]]
+name = "jumelle-sparse-lab"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "cap-std",
+ "jumelle-path",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "libc"
@@ -834,32 +872,6 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
-
-[[package]]
-name = "twinsync-core"
-version = "0.1.0"
-dependencies = [
- "jumelle-path",
-]
-
-[[package]]
-name = "twinsync-fs"
-version = "0.1.0"
-dependencies = [
- "twinsync-core",
-]
-
-[[package]]
-name = "twinsync-proto"
-version = "0.1.0"
-
-[[package]]
-name = "twinsync-sim"
-version = "0.1.0"
-dependencies = [
- "twinsync-core",
- "twinsync-fs",
-]
 
 [[package]]
 name = "unicode-ident"

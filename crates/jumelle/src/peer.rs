@@ -1,12 +1,24 @@
 //! The Linux side: scans its root, sends what the controller asks for, publishes what it
-//! receives. It makes no decisions and keeps no state besides an in-memory hash cache.
+//! receives, and moves into its own stores the files the controller says to displace,
+//! after checking each against its own scan. It makes no decisions and keeps no state
+//! besides an in-memory hash cache and the metadata folder of its root (tree identity,
+//! trash, conflicts).
 
 use crate::trace::trace;
 use crate::{
     Side, Transport,
-    protocol::{Entry, Failure, Reply, Request, RoundConfig},
+    apply::{LocalPlan, apply},
+    events::EventSource,
+    protocol::{
+        DisplaceOutcome, Entry, Failure, Identity, MoveOutcome, PreservedQuery, Reply, Request,
+        RestoreReply, RestoreRequest, RoundConfig, WatchConfig, WatchStatus, WireDisplace,
+        WireKept, WireMove,
+    },
+    reconcile::{Displace, Move, Store},
     scan::{HashCache, ScanConfig, matcher, scan},
-    transfer::{parse, receive_files, send_files},
+    scope::{Dirty, Wake},
+    store::{self, Bin, Meta, RestoreError, Restored},
+    transfer::{Outcome, parse, receive_files, send_files},
     tree::Tree,
     wire::{FrameReader, SharedWriter, authenticate, invalid},
 };
@@ -14,12 +26,21 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
-    sync::mpsc,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, mpsc},
+    thread::JoinHandle,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Interval between keepalive frames while the peer is busy.
 const KEEPALIVE: Duration = Duration::from_secs(2);
+
+/// Hints are batched: after sending one, the peer waits this long so that a burst of
+/// events becomes a single frame.
+const HINT_GAP: Duration = Duration::from_millis(20);
+
+/// Lets in-process tests reach the peer's hint accumulator, to simulate a watcher that
+/// loses events.
+pub(crate) type DirtyTap = Arc<Mutex<Option<Arc<Dirty>>>>;
 
 /// Serves one controller over an arbitrary byte stream until it closes the stream.
 ///
@@ -31,7 +52,7 @@ pub fn serve(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
-    serve_with(root, input, output, Duplex::Full)
+    serve_with(root, input, output, Duplex::Full, None)
 }
 
 /// How the data phase of a round uses the stream.
@@ -45,23 +66,134 @@ pub(crate) enum Duplex {
     Half,
 }
 
-fn serve_with(
+/// The peer's folder watcher and the thread that turns its events into hint frames.
+struct PeerWatch {
+    dirty: Arc<Dirty>,
+    source: Option<EventSource>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PeerWatch {
+    fn start(
+        root: &Path,
+        tree: &Tree,
+        cfg: &WatchConfig,
+        out: &SharedWriter,
+        tap: Option<&DirtyTap>,
+    ) -> io::Result<Self> {
+        let ignore = matcher(&cfg.ignore)?;
+        let dirty = Arc::new(Dirty::new());
+        let source = EventSource::start(root, tree.root(), ignore, dirty.clone())?;
+        // Watches that could not all be installed would make the hints misleading.
+        if dirty.take().unreliable {
+            return Err(io::Error::other(
+                "the kernel's limit on watched folders was reached (fs.inotify.max_user_watches)",
+            ));
+        }
+        if let Some(tap) = tap {
+            *tap.lock().unwrap_or_else(|e| e.into_inner()) = Some(dirty.clone());
+        }
+        let keepalive =
+            (cfg.keepalive_ms > 0).then(|| Duration::from_millis(cfg.keepalive_ms.into()));
+        let (hints, out) = (dirty.clone(), out.clone());
+        let thread = std::thread::Builder::new()
+            .name("jumelle-hints".into())
+            .spawn(move || {
+                loop {
+                    match hints.wait(keepalive, HINT_GAP) {
+                        Wake::Pending(pending) => {
+                            trace!("peer", "hint: {} folders", pending.scope.len());
+                            if out.hint(&pending).is_err() {
+                                return;
+                            }
+                        }
+                        Wake::Idle => {
+                            if out.keepalive().is_err() {
+                                return;
+                            }
+                        }
+                        Wake::Closed => return,
+                    }
+                }
+            })?;
+        Ok(Self {
+            dirty,
+            source: Some(source),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for PeerWatch {
+    fn drop(&mut self) {
+        self.source.take();
+        self.dirty.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn open_tree<'a>(tree: &'a mut Option<Tree>, root: &Path) -> io::Result<&'a Tree> {
+    match tree {
+        Some(t) => Ok(t),
+        None => Ok(tree.insert(Tree::open(root)?)),
+    }
+}
+
+pub(crate) fn serve_with(
     root: &Path,
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     duplex: Duplex,
+    tap: Option<DirtyTap>,
 ) -> io::Result<()> {
     let out = SharedWriter::new(Box::new(output));
     out.magic()?;
     let mut input = FrameReader::new(Box::new(input));
     let mut tree: Option<Tree> = None;
     let mut cache = HashCache::default();
-    while let Some(Request::Sync(cfg)) = input.message_or_eof()? {
-        let ready = match &tree {
-            Some(t) => Ok(t),
-            None => Tree::open(root).map(|t| &*tree.insert(t)),
+    let mut watch: Option<PeerWatch> = None;
+    while let Some(request) = input.message_or_eof()? {
+        let cfg = match request {
+            Request::Ping => {
+                out.pong()?;
+                continue;
+            }
+            Request::Unwatch => {
+                watch = None;
+                continue;
+            }
+            Request::Watch(cfg) => {
+                // The old watcher goes first: two would double every hint.
+                watch = None;
+                let started = open_tree(&mut tree, root)
+                    .and_then(|t| PeerWatch::start(root, t, &cfg, &out, tap.as_ref()));
+                let status = match started {
+                    Ok(w) => {
+                        watch = Some(w);
+                        WatchStatus::Active
+                    }
+                    Err(e) => WatchStatus::Unavailable(e.to_string()),
+                };
+                out.message(&Reply::Watching(status))?;
+                continue;
+            }
+            Request::Preserved(query) => {
+                preserved(root, &mut tree, &query, &out)?;
+                continue;
+            }
+            Request::Restore(request) => {
+                let reply = restore(root, &mut tree, &request);
+                if let Some(t) = &tree {
+                    t.reset();
+                }
+                out.message(&reply)?;
+                continue;
+            }
+            Request::Sync(cfg) => cfg,
         };
-        let tree = match ready {
+        let tree = match open_tree(&mut tree, root) {
             Ok(t) => t,
             Err(e) => {
                 out.message(&Reply::Refused(format!("Linux folder: {e}")))?;
@@ -76,7 +208,18 @@ fn serve_with(
             }
         };
         out.message(&Reply::Ready)?;
-        round(tree, &cfg, ignore, &mut cache, &mut input, &out, duplex)?;
+        // Hints from our own writes would pile up unread while the controller is busy
+        // sending: hold them until the round is over.
+        if let Some(w) = &watch {
+            w.dirty.hold(true);
+        }
+        let result = round(tree, &cfg, ignore, &mut cache, &mut input, &out, duplex);
+        // Cached folder handles would keep others from renaming those folders (Windows).
+        tree.reset();
+        if let Some(w) = &watch {
+            w.dirty.hold(false);
+        }
+        result?;
     }
     Ok(())
 }
@@ -92,12 +235,18 @@ fn round(
 ) -> io::Result<()> {
     tree.reset();
     let max_entries = usize::try_from(cfg.max_entries).unwrap_or(usize::MAX);
-    let scan_cfg = ScanConfig {
+    let mut scan_cfg = ScanConfig {
         ignore,
         max_file_size: cfg.max_file_size,
         max_entries,
         workers: usize::from(cfg.workers).max(1),
+        scope: cfg.scope.clone(),
     };
+    if let Some(scope) = &mut scan_cfg.scope
+        && !scope.sanitize()
+    {
+        return Err(invalid("the requested scope is too large"));
+    }
     let (stop, stopped) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
         // Prove liveness while scanning, hashing or flushing take time.
@@ -110,20 +259,68 @@ fn round(
             }
         });
         let result = (|| {
+            let (identity, meta) = open_meta(tree, cfg);
+            out.message(&identity)?;
             let scanned = scan(tree, &scan_cfg, cache, Side::Wsl)?;
             let entries: Vec<Entry> = scanned.files.iter().map(|(k, v)| (k.clone(), *v)).collect();
             out.list(&entries)?;
+            out.list(&scanned.dirs.iter().collect::<Vec<_>>())?;
             out.list(&scanned.skipped)?;
-            trace!("peer", "sent manifest: {} entries", entries.len());
+            trace!(
+                "peer",
+                "sent manifest: {} files, {} folders",
+                entries.len(),
+                scanned.dirs.len()
+            );
 
+            let displace: Vec<WireDisplace> = input.list(max_entries)?;
+            let moves: Vec<WireMove> = input.list(max_entries)?;
+            let rmdir: Vec<String> = input.list(max_entries)?;
+            let mkdir: Vec<String> = input.list(max_entries)?;
             let pull: Vec<Entry> = input.list(max_entries)?;
             let push: Vec<Entry> = input.list(max_entries)?;
             trace!(
                 "peer",
-                "got lists: pull {}, push {}",
+                "got lists: displace {}, move {}, rmdir {}, mkdir {}, pull {}, push {}",
+                displace.len(),
+                moves.len(),
+                rmdir.len(),
+                mkdir.len(),
                 pull.len(),
                 push.len()
             );
+            let mut displacements = Vec::with_capacity(displace.len());
+            for (path, expected, store) in displace {
+                // Only a file this very scan listed, at the version it listed: the stamp
+                // checked before the move is the one this scan recorded for it.
+                if scanned.files.get(&path) != Some(&expected) {
+                    return Err(invalid(format!("{path:?} was not listed by this peer")));
+                }
+                parse(&path)?;
+                displacements.push(Displace {
+                    path,
+                    expected,
+                    store,
+                });
+            }
+            let mut renames = Vec::with_capacity(moves.len());
+            for (from, to, expected) in moves {
+                // The same rule as for a displacement: only a file this scan listed, at
+                // that version. The destination must be free in this scan; the rename
+                // never replaces anything anyway.
+                if scanned.files.get(&from) != Some(&expected) {
+                    return Err(invalid(format!("{from:?} was not listed by this peer")));
+                }
+                parse(&from)?;
+                parse(&to)?;
+                if scanned.files.contains_key(&to) || scanned.dirs.contains(&to) {
+                    return Err(invalid(format!("{to:?} is not free on this peer")));
+                }
+                renames.push(Move { from, to, expected });
+            }
+            for path in rmdir.iter().chain(&mkdir) {
+                parse(path)?;
+            }
             let mut outgoing = Vec::with_capacity(pull.len());
             for (name, version) in pull {
                 if scanned.files.get(&name) != Some(&version) {
@@ -140,6 +337,40 @@ fn round(
             }
 
             let workers = usize::from(cfg.workers).max(1);
+            let plan = LocalPlan {
+                displace: &displacements,
+                moves: &renames,
+                rmdir: &rmdir,
+                mkdir: &mkdir,
+            };
+            let applied = match &meta {
+                Some(meta) => {
+                    let cache: &HashCache = cache;
+                    apply(
+                        tree,
+                        meta,
+                        &plan,
+                        &|path| cache.stamp(path),
+                        workers,
+                        SystemTime::now(),
+                    )?
+                }
+                None if displacements.is_empty()
+                    && renames.is_empty()
+                    && rmdir.is_empty()
+                    && mkdir.is_empty() =>
+                {
+                    Default::default()
+                }
+                None => {
+                    return Err(invalid(
+                        "asked to change a folder without a usable .jumelle",
+                    ));
+                }
+            };
+            // Copies resolve folders again: the steps above may have changed them.
+            tree.reset();
+
             if duplex == Duplex::Half {
                 send_files(tree, &outgoing, out, workers)?;
                 trace!("peer", "send done");
@@ -158,16 +389,120 @@ fn round(
                 trace!("peer", "send done: {sent:?}");
                 sent.and(received)
             })?;
-            let failures: Vec<Failure> = outcomes
+            let displaced: Vec<DisplaceOutcome> = applied
+                .displaced
                 .into_iter()
                 .enumerate()
-                .filter_map(|(i, o)| o.map(|(reason, detail)| (i as u32, reason, detail)))
+                .map(|(i, reply)| (i as u32, reply))
                 .collect();
-            out.list(&failures)
+            out.list(&displaced)?;
+            let moved: Vec<MoveOutcome> = applied
+                .moved
+                .into_iter()
+                .enumerate()
+                .map(|(i, reply)| (i as u32, reply))
+                .collect();
+            out.list(&moved)?;
+            out.list(&failures(applied.rmdir))?;
+            out.list(&failures(applied.mkdir))?;
+            out.list(&failures(outcomes))?;
+            if let (Some(limits), Some(meta)) = (cfg.prune, &meta) {
+                let age = Duration::from_secs(limits.max_age_secs);
+                match meta.prune_trash(SystemTime::now(), age, limits.max_bytes) {
+                    Ok(stats) => trace!("peer", "trash pruned: {stats:?}"),
+                    Err(e) => trace!("peer", "trash not pruned: {e}"),
+                }
+            }
+            Ok(())
         })();
         drop(stop);
         result
     })
+}
+
+/// Opens the metadata folder of the root and reads its tree identity, creating it when
+/// the controller asks. A dry run creates nothing and only reads the identity.
+fn open_meta(tree: &Tree, cfg: &RoundConfig) -> (Identity, Option<Meta>) {
+    let identity = |id: io::Result<Option<[u8; 16]>>| match id {
+        Ok(Some(id)) => Identity::Present(id),
+        Ok(None) => Identity::Missing,
+        Err(e) => Identity::Broken(e.to_string()),
+    };
+    if cfg.dry_run {
+        return (identity(Meta::peek_identity(tree)), None);
+    }
+    match Meta::open(tree) {
+        Ok(meta) => {
+            let id = if cfg.create_identity {
+                meta.create_identity().map(Some)
+            } else {
+                meta.identity()
+            };
+            match identity(id) {
+                broken @ Identity::Broken(_) => (broken, None),
+                id => (id, Some(meta)),
+            }
+        }
+        Err(e) => (Identity::Broken(e.to_string()), None),
+    }
+}
+
+/// Lists the versions kept in this root's stores (ADR 0013).
+fn preserved(
+    root: &Path,
+    tree: &mut Option<Tree>,
+    query: &PreservedQuery,
+    out: &SharedWriter,
+) -> io::Result<()> {
+    let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
+    let listed =
+        open_tree(tree, root).and_then(|t| store::list_kept(t, query.prefix.as_deref(), limit));
+    match listed {
+        Ok(kept) => {
+            out.message(&Reply::Ready)?;
+            let wire: Vec<WireKept> = kept
+                .into_iter()
+                .map(|k| (store_of(k.bin), k.batch, k.path, k.size))
+                .collect();
+            out.list(&wire)
+        }
+        Err(e) => out.message(&Reply::Refused(format!("Linux folder: {e}"))),
+    }
+}
+
+/// Copies one kept version back into this root (ADR 0013).
+fn restore(root: &Path, tree: &mut Option<Tree>, r: &RestoreRequest) -> RestoreReply {
+    let tree = match open_tree(tree, root) {
+        Ok(t) => t,
+        Err(e) => return RestoreReply::Failed(format!("Linux folder: {e}")),
+    };
+    let bin = match r.store {
+        Store::Trash => Bin::Trash,
+        Store::Conflicts => Bin::Conflicts,
+    };
+    match store::restore_kept(tree, bin, &r.batch, &r.path, &r.to, r.durability) {
+        Ok(Restored::Copied(bytes)) => RestoreReply::Restored(bytes),
+        Ok(Restored::AlreadyThere) => RestoreReply::AlreadyThere,
+        Err(RestoreError::NotFound) => RestoreReply::NotFound,
+        Err(RestoreError::Exists) => RestoreReply::Exists,
+        Err(RestoreError::Io(e)) => RestoreReply::Failed(e.to_string()),
+    }
+}
+
+fn store_of(bin: Bin) -> Store {
+    match bin {
+        Bin::Trash => Store::Trash,
+        Bin::Conflicts => Store::Conflicts,
+    }
+}
+
+/// The failed entries of a list of outcomes, with their index.
+fn failures(outcomes: Vec<Outcome>) -> Vec<Failure> {
+    outcomes
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, o)| o.map(|(reason, detail)| (i as u32, reason, detail)))
+        .collect()
 }
 
 /// Expands a leading `~` with `$HOME`.
@@ -206,7 +541,7 @@ pub fn serve_peer(root: &Path, transport: Transport) -> io::Result<()> {
             stream.set_nodelay(true)?;
             let mut auth = stream.try_clone()?;
             authenticate(&mut auth, &key, true)?;
-            serve_with(&root, stream.try_clone()?, stream, Duplex::Half)
+            serve_with(&root, stream.try_clone()?, stream, Duplex::Half, None)
         }
     }
 }

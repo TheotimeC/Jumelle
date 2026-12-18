@@ -106,7 +106,14 @@ impl FolderPair {
                     )
                 }
             };
-        let mut session = Session::open(&self.windows_root, input, output, options, Some(link))?;
+        let mut session = Session::open(
+            &self.windows_root,
+            input,
+            output,
+            options,
+            Some(link),
+            Some((&self.linux_root, &self.distribution)),
+        )?;
         if transport == Transport::LocalTcp {
             session.duplex = Duplex::Half;
         }
@@ -504,14 +511,18 @@ fn decode_stderr(bytes: &[u8]) -> String {
     let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
     let text = if bytes.len() >= 4 && zeros * 2 >= bytes.len() / 2 {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     };
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    // The peer is untrusted: what it prints must not drive the terminal.
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::report::printable(&text).into_owned()
 }
 
 #[cfg(test)]
@@ -544,6 +555,10 @@ mod tests {
         assert_eq!(
             decode_stderr("jumelle-peer: oops\n".as_bytes()),
             "jumelle-peer: oops"
+        );
+        assert_eq!(
+            decode_stderr("oops\x1b]0;owned\x07\x1b[2J".as_bytes()),
+            r"oops\u{1b}]0;owned\u{7}\u{1b}[2J"
         );
     }
 

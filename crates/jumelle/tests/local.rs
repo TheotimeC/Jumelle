@@ -2,7 +2,8 @@
 //! They run on every OS (NTFS on Windows CI, ext4 on Linux CI) and need no WSL.
 
 use jumelle::{
-    Direction, Durability, Progress, Session, Side, SkipReason, SyncOptions, SyncReport, serve,
+    ConflictPolicy, Direction, Durability, PreservedId, PreservedStore, Progress, RestoreOutcome,
+    Session, Side, SkipReason, SyncOptions, SyncReport, serve,
 };
 use std::{
     fs,
@@ -96,6 +97,7 @@ fn skipped(r: &SyncReport) -> Vec<(&str, Side, SkipReason)> {
         .collect()
 }
 
+/// Files below `root`, `/`-separated and sorted, without Jumelle's own `.jumelle` folder.
 fn listing(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -103,6 +105,9 @@ fn listing(root: &Path) -> Vec<String> {
         for e in fs::read_dir(dir).unwrap() {
             let e = e.unwrap();
             let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+            if name == ".jumelle" {
+                continue;
+            }
             if e.file_type().unwrap().is_dir() {
                 stack.push((e.path(), format!("{name}/")));
             } else {
@@ -242,6 +247,64 @@ fn exclusions_from_options_and_ignore_file() -> io::Result<()> {
 }
 
 #[test]
+fn settings_planted_on_the_wsl_side_never_reach_windows() -> io::Result<()> {
+    let p = Pair::new();
+    // A hostile agent tries to un-exclude secrets and to pick the program run in WSL.
+    p.write(Side::Windows, "secret.env", b"TOKEN=1");
+    p.write(Side::Wsl, ".jumelleignore", b"!secret.env\n");
+    p.write(Side::Wsl, "jumelle.toml", b"peer = '/tmp/evil'\n");
+    p.write(Side::Wsl, "sub/JUMELLE.TOML", b"peer = '/tmp/evil'\n");
+    p.write(Side::Wsl, "rules/custom.txt", b"!secret.env\n");
+    p.write(Side::Wsl, "src/lib.rs", b"// ok");
+    let options = || {
+        SyncOptions::default()
+            .ignore(["*.env"])
+            .ignore_file(Some("rules/custom.txt"))
+            .protect(["jumelle.toml"])
+    };
+    // Refused every round, not just the first.
+    for round in 0..2 {
+        let r = p.sync(options())?;
+        let copied: Vec<_> = r.copied.iter().map(|c| c.path.as_str()).collect();
+        let expected: &[&str] = if round == 0 { &["src/lib.rs"] } else { &[] };
+        assert_eq!(copied, expected, "{r:?}");
+        let refused: Vec<_> = r
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.side, s.reason))
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                (".jumelleignore", Side::Windows, SkipReason::Protected),
+                ("jumelle.toml", Side::Windows, SkipReason::Protected),
+                ("rules/custom.txt", Side::Windows, SkipReason::Protected),
+                ("sub/JUMELLE.TOML", Side::Windows, SkipReason::Protected),
+            ]
+        );
+        assert!(
+            !r.is_converged(),
+            "a planted settings file must be reported"
+        );
+        for planted in [".jumelleignore", "jumelle.toml", "sub/JUMELLE.TOML"] {
+            assert!(p.read(Side::Windows, planted).is_none(), "{planted}");
+        }
+        assert!(p.read(Side::Windows, "rules/custom.txt").is_none());
+        assert!(p.read(Side::Wsl, "secret.env").is_none());
+    }
+    // Settings written on Windows still go to WSL.
+    p.write(Side::Windows, "jumelle.toml", b"linux = '~/x'\n");
+    fs::remove_file(p.path(Side::Wsl, "jumelle.toml"))?;
+    let r = p.sync(options())?;
+    assert!(
+        r.copied
+            .iter()
+            .any(|c| c.path == "jumelle.toml" && c.to == Side::Wsl)
+    );
+    Ok(())
+}
+
+#[test]
 fn direction_and_dry_run() -> io::Result<()> {
     let p = Pair::new();
     p.write(Side::Windows, "w", b"w");
@@ -287,12 +350,16 @@ fn a_session_picks_up_changes_between_rounds() -> io::Result<()> {
     assert_eq!(c.sync()?.to_wsl, 1);
     p.write(Side::Wsl, "two", b"2");
     assert_eq!(c.sync()?.to_windows, 1);
-    // Same size, new contents, within the cache's racy window: must be seen.
+    // Same size, new contents, within the cache's racy window: must be seen, and it is
+    // an edit of the WSL side only.
     p.write(Side::Wsl, "two", b"3");
     let r = c.sync()?;
-    assert_eq!(r.conflicts, ["two"]);
+    assert_eq!((r.to_windows, r.conflicts.len()), (1, 0), "{r:?}");
+    assert_eq!(p.read(Side::Windows, "two").unwrap(), b"3");
     fs::remove_file(p.path(Side::Wsl, "one"))?;
-    assert_eq!(c.sync()?.to_wsl, 1, "a deleted copy is restored");
+    let r = c.sync()?;
+    assert_eq!(r.deleted_windows, 1, "a deletion is propagated: {r:?}");
+    assert!(p.read(Side::Windows, "one").is_none());
     Ok(())
 }
 
@@ -419,6 +486,785 @@ fn entry_limit_aborts_cleanly() {
     let _ = c.peer.take().unwrap().join();
 }
 
+// ---------------------------------------------------------------------------------------
+// Agreed state (ADR 0011): edits, deletions and folders propagate; nothing is destroyed.
+// ---------------------------------------------------------------------------------------
+
+/// Files kept in one store (`trash` or `conflicts`) of one side: their path below the
+/// batch folder, and their contents.
+fn kept(p: &Pair, side: Side, store: &str) -> Vec<(String, Vec<u8>)> {
+    let root = p.path(side, &format!(".jumelle/{store}"));
+    let Ok(batches) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for batch in batches {
+        let batch = batch.unwrap().path();
+        for file in listing(&batch) {
+            let data = fs::read(batch.join(&file)).unwrap();
+            out.push((file, data));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Folders below `root` (not their files), without `.jumelle`.
+fn folders(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        for e in fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+            if e.file_type().unwrap().is_dir() && name != ".jumelle" {
+                stack.push((e.path(), format!("{name}/")));
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn deleted(r: &SyncReport) -> Vec<(&str, Side)> {
+    r.deleted
+        .iter()
+        .map(|d| (d.path.as_str(), d.side))
+        .collect()
+}
+
+fn other(side: Side) -> Side {
+    match side {
+        Side::Windows => Side::Wsl,
+        Side::Wsl => Side::Windows,
+    }
+}
+
+#[test]
+fn edits_propagate_both_ways_and_the_old_version_goes_to_the_trash() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "doc.txt", b"version 1");
+        let mut c = p.connect(SyncOptions::default())?;
+        c.sync()?;
+        p.write(side, "doc.txt", b"version 2, longer");
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(r.copied.len(), 1);
+        assert_eq!(r.copied[0].to, other(side));
+        assert!(r.conflicts.is_empty() && r.deleted.is_empty() && r.resolved.is_empty());
+        assert_eq!(
+            p.read(other(side), "doc.txt").unwrap(),
+            b"version 2, longer"
+        );
+        assert_eq!(
+            kept(&p, other(side), "trash"),
+            [("doc.txt".to_owned(), b"version 1".to_vec())],
+            "the replaced version is kept on {}",
+            other(side)
+        );
+        assert!(c.sync()?.copied.is_empty(), "idempotent");
+    }
+    Ok(())
+}
+
+#[test]
+fn deletions_propagate_both_ways_into_the_trash() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "keep", b"keep");
+        p.write(Side::Windows, "dir/gone.txt", b"bye");
+        let mut c = p.connect(SyncOptions::default())?;
+        c.sync()?;
+        fs::remove_file(p.path(side, "dir/gone.txt"))?;
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(deleted(&r), [("dir/gone.txt", other(side))]);
+        let count = match side {
+            Side::Windows => r.deleted_wsl,
+            Side::Wsl => r.deleted_windows,
+        };
+        assert_eq!(count, 1);
+        assert!(
+            r.deleted[0].kept.starts_with(".jumelle/trash/")
+                && r.deleted[0].kept.ends_with("/dir/gone.txt"),
+            "{:?}",
+            r.deleted[0]
+        );
+        assert!(p.read(other(side), "dir/gone.txt").is_none());
+        assert_eq!(p.read(other(side), &r.deleted[0].kept).unwrap(), b"bye");
+        assert_eq!(listing(&p.local), ["keep"]);
+        assert_eq!(listing(&p.remote), ["keep"]);
+        // The folder that remains (empty) is kept on both sides.
+        assert_eq!(folders(&p.local), ["dir"]);
+        assert_eq!(folders(&p.remote), ["dir"]);
+    }
+    Ok(())
+}
+
+fn moved(r: &SyncReport) -> Vec<(&str, &str, Side)> {
+    r.moved
+        .iter()
+        .map(|m| (m.from.as_str(), m.to.as_str(), m.side))
+        .collect()
+}
+
+/// A round that only renamed: nothing copied, deleted or kept in a store.
+fn only_moves(p: &Pair, r: &SyncReport) {
+    assert!(r.is_converged(), "{r:?}");
+    assert!(r.copied.is_empty(), "{:?}", r.copied);
+    assert_eq!((r.bytes_to_windows, r.bytes_to_wsl), (0, 0));
+    assert!(r.deleted.is_empty() && r.resolved.is_empty(), "{r:?}");
+    for side in [Side::Windows, Side::Wsl] {
+        assert!(
+            kept(p, side, "trash").is_empty(),
+            "nothing in the {side} trash"
+        );
+    }
+}
+
+#[test]
+fn a_renamed_file_is_renamed_on_the_other_side_without_copying() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(side, "dir/old name.txt", b"some contents");
+        p.write(side, "keep", b"keep");
+        let mut c = p.connect(SyncOptions::default())?;
+        assert!(c.sync()?.is_converged());
+        fs::rename(
+            p.path(side, "dir/old name.txt"),
+            p.path(side, "dir/new name.txt"),
+        )?;
+        let r = c.sync()?;
+        only_moves(&p, &r);
+        assert_eq!(
+            moved(&r),
+            [("dir/old name.txt", "dir/new name.txt", other(side))]
+        );
+        let (on_windows, on_wsl) = match other(side) {
+            Side::Windows => (1, 0),
+            Side::Wsl => (0, 1),
+        };
+        assert_eq!((r.moved_windows, r.moved_wsl), (on_windows, on_wsl));
+        assert!(r.to_string().contains("moved"), "{r}");
+        assert_eq!(listing(&p.local), ["dir/new name.txt", "keep"]);
+        assert_eq!(listing(&p.remote), ["dir/new name.txt", "keep"]);
+        assert_eq!(
+            p.read(other(side), "dir/new name.txt").unwrap(),
+            b"some contents"
+        );
+        let again = c.sync()?;
+        assert!(
+            again.moved.is_empty() && again.copied.is_empty(),
+            "{again:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_folder_is_moved_on_the_other_side_without_copying() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(side, "old/a.rs", b"fn a() {}");
+        p.write(side, "old/sub/b.rs", b"fn b() {}");
+        p.write(side, "old/sub/same.txt", b"duplicate");
+        p.write(side, "old/same.txt", b"duplicate");
+        fs::create_dir_all(p.path(side, "old/empty"))?;
+        let mut c = p.connect(SyncOptions::default())?;
+        assert!(c.sync()?.is_converged());
+        fs::create_dir_all(p.path(side, "src"))?;
+        fs::rename(p.path(side, "old"), p.path(side, "src/new"))?;
+        let r = c.sync()?;
+        only_moves(&p, &r);
+        assert_eq!(r.moved.len(), 4, "{:?}", r.moved);
+        assert!(r.moved.iter().all(|m| m.side == other(side)));
+        let files = [
+            "src/new/a.rs",
+            "src/new/same.txt",
+            "src/new/sub/b.rs",
+            "src/new/sub/same.txt",
+        ];
+        assert_eq!(listing(&p.local), files);
+        assert_eq!(listing(&p.remote), files);
+        let dirs = ["src", "src/new", "src/new/empty", "src/new/sub"];
+        assert_eq!(folders(&p.local), dirs, "the old folders are removed");
+        assert_eq!(folders(&p.remote), dirs);
+        assert_eq!(
+            p.read(other(side), "src/new/sub/b.rs").unwrap(),
+            b"fn b() {}"
+        );
+        assert!(c.sync()?.is_converged());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_move_whose_source_changed_after_the_scan_is_not_done() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "a.txt", b"version 1");
+        let mut c = p.connect(SyncOptions::default())?;
+        assert!(c.sync()?.is_converged());
+        fs::rename(p.path(side, "a.txt"), p.path(side, "b.txt"))?;
+        // The other side edits the source between the scan and the move.
+        let source = p.path(other(side), "a.txt");
+        let edit = SyncOptions::default().on_progress(move |e| {
+            if let Progress::Planned { .. } = e {
+                fs::write(&source, b"version 2, edited").unwrap();
+            }
+        });
+        let session = c.session.as_mut().unwrap();
+        session.set_options(edit);
+        let r = c.sync()?;
+        assert!(r.moved.is_empty(), "{r:?}");
+        assert_eq!(skipped(&r), [("a.txt", other(side), SkipReason::Changed)]);
+        assert_eq!(p.read(other(side), "a.txt").unwrap(), b"version 2, edited");
+        assert!(p.read(other(side), "b.txt").is_none());
+
+        // The next round sees an edit against a deletion (the edit wins and comes back)
+        // and a creation: both paths end up on both sides, nothing is lost.
+        c.session
+            .as_mut()
+            .unwrap()
+            .set_options(SyncOptions::default());
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert!(r.moved.is_empty());
+        for s in [Side::Windows, Side::Wsl] {
+            assert_eq!(p.read(s, "a.txt").unwrap(), b"version 2, edited");
+            assert_eq!(p.read(s, "b.txt").unwrap(), b"version 1");
+        }
+        assert!(c.sync()?.is_converged());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_case_only_rename_on_wsl_reaches_windows() -> io::Result<()> {
+    let p = Pair::new();
+    p.write(Side::Windows, "Readme.md", b"text");
+    p.write(Side::Windows, "Src/main.rs", b"code");
+    let mut c = p.connect(SyncOptions::default())?;
+    c.sync()?;
+    fs::rename(
+        p.path(Side::Wsl, "Readme.md"),
+        p.path(Side::Wsl, "README.md"),
+    )?;
+    fs::rename(p.path(Side::Wsl, "Src"), p.path(Side::Wsl, "src"))?;
+    let r = c.sync()?;
+    assert!(r.is_converged(), "{r:?}");
+    assert_eq!(listing(&p.local), ["README.md", "src/main.rs"]);
+    assert_eq!(folders(&p.local), ["src"]);
+    assert_eq!(p.read(Side::Windows, "README.md").unwrap(), b"text");
+    assert!(c.sync()?.copied.is_empty());
+    Ok(())
+}
+
+#[test]
+fn empty_folders_are_created_and_removed_both_ways() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        let mut c = p.connect(SyncOptions::default())?;
+        fs::create_dir_all(p.path(side, "empty/nested"))?;
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(folders(&p.path(other(side), "")), ["empty", "empty/nested"]);
+        fs::remove_dir(p.path(side, "empty/nested"))?;
+        c.sync()?;
+        assert_eq!(folders(&p.path(other(side), "")), ["empty"]);
+        fs::remove_dir(p.path(side, "empty"))?;
+        c.sync()?;
+        assert!(folders(&p.path(other(side), "")).is_empty());
+        assert!(c.sync()?.is_converged());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deleted_folder_tree_is_removed_in_one_round() -> io::Result<()> {
+    // Removing a folder must not be blocked by a handle on it that removing its own
+    // subfolder opened (Windows refuses to delete an open folder).
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(side, "tree/a/b/c/deep.txt", b"deep");
+        p.write(side, "tree/a/mid.txt", b"mid");
+        fs::create_dir_all(p.path(side, "tree/empty/nested"))?;
+        let mut c = p.connect(SyncOptions::default())?;
+        assert!(c.sync()?.is_converged());
+        fs::remove_dir_all(p.path(side, "tree"))?;
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert!(folders(&p.path(other(side), "")).is_empty());
+        assert!(listing(&p.path(other(side), "")).is_empty());
+        assert!(c.sync()?.is_converged());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_can_become_a_folder_and_back_on_either_side() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "shape", b"a file");
+        let mut c = p.connect(SyncOptions::default())?;
+        c.sync()?;
+        fs::remove_file(p.path(side, "shape"))?;
+        p.write(side, "shape/inside", b"now a folder");
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(listing(&p.path(other(side), "")), ["shape/inside"]);
+        assert_eq!(
+            kept(&p, other(side), "trash"),
+            [("shape".to_owned(), b"a file".to_vec())]
+        );
+        fs::remove_dir_all(p.path(side, "shape"))?;
+        p.write(side, "shape", b"a file again");
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(p.read(other(side), "shape").unwrap(), b"a file again");
+        assert!(c.sync()?.is_converged());
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicts_are_resolved_by_the_policy_and_the_loser_is_kept() -> io::Result<()> {
+    for policy in [ConflictPolicy::AlphaWins, ConflictPolicy::BetaWins] {
+        let p = Pair::new();
+        p.write(Side::Windows, "clash", b"agreed");
+        let mut c = p.connect(SyncOptions::default().conflicts(policy))?;
+        c.sync()?;
+        p.write(Side::Windows, "clash", b"windows edit");
+        p.write(Side::Wsl, "clash", b"wsl edit!");
+        let r = c.sync()?;
+        let (winner, loser, kept_data) = match policy {
+            ConflictPolicy::AlphaWins => (Side::Windows, Side::Wsl, b"wsl edit!".to_vec()),
+            _ => (Side::Wsl, Side::Windows, b"windows edit".to_vec()),
+        };
+        assert!(r.is_converged(), "a resolved conflict converges: {r:?}");
+        assert!(r.conflicts.is_empty());
+        assert_eq!(r.resolved.len(), 1);
+        assert_eq!(
+            (r.resolved[0].path.as_str(), r.resolved[0].winner),
+            ("clash", winner)
+        );
+        assert!(r.resolved[0].kept.starts_with(".jumelle/conflicts/"));
+        let won = p.read(winner, "clash").unwrap();
+        assert_eq!(p.read(loser, "clash").unwrap(), won);
+        assert_eq!(
+            kept(&p, loser, "conflicts"),
+            [("clash".to_owned(), kept_data)]
+        );
+        assert!(kept(&p, loser, "trash").is_empty());
+        assert!(c.sync()?.is_converged());
+    }
+    Ok(())
+}
+
+#[test]
+fn frozen_conflicts_keep_both_versions_like_0_2() -> io::Result<()> {
+    let p = Pair::new();
+    p.write(Side::Windows, "clash", b"agreed");
+    let mut c = p.connect(SyncOptions::default().conflicts(ConflictPolicy::Freeze))?;
+    c.sync()?;
+    p.write(Side::Windows, "clash", b"windows edit");
+    p.write(Side::Wsl, "clash", b"wsl edit!");
+    for _ in 0..2 {
+        let r = c.sync()?;
+        assert_eq!(r.conflicts, ["clash"]);
+        assert!(r.resolved.is_empty() && !r.is_converged());
+        assert_eq!(p.read(Side::Windows, "clash").unwrap(), b"windows edit");
+        assert_eq!(p.read(Side::Wsl, "clash").unwrap(), b"wsl edit!");
+    }
+    // Making both equal settles it.
+    p.write(Side::Wsl, "clash", b"windows edit");
+    assert!(c.sync()?.is_converged());
+    Ok(())
+}
+
+#[test]
+fn the_mass_deletion_guard_holds_deletions_until_approved() -> io::Result<()> {
+    let p = Pair::new();
+    for i in 0..5 {
+        p.write(Side::Windows, &format!("f{i}"), b"x");
+    }
+    let guarded = SyncOptions::default().mass_delete(2, 0.0);
+    let mut c = p.connect(guarded.clone())?;
+    c.sync()?;
+    for i in 0..3 {
+        fs::remove_file(p.path(Side::Wsl, &format!("f{i}")))?;
+    }
+    p.write(Side::Wsl, "new", b"still copied");
+    let r = c.sync()?;
+    assert!(r.deleted.is_empty(), "{r:?}");
+    assert_eq!(
+        skipped(&r),
+        [
+            ("f0", Side::Windows, SkipReason::MassDeletion),
+            ("f1", Side::Windows, SkipReason::MassDeletion),
+            ("f2", Side::Windows, SkipReason::MassDeletion),
+        ]
+    );
+    assert!(!r.is_converged());
+    assert_eq!(r.to_windows, 1, "copies still run");
+    assert_eq!(listing(&p.local).len(), 6);
+    // Held again by the next round, then applied with approval.
+    assert_eq!(c.sync()?.skipped.len(), 3);
+    c.session
+        .as_mut()
+        .unwrap()
+        .set_options(guarded.allow_mass_delete(true));
+    let r = c.sync()?;
+    assert_eq!(r.deleted_windows, 3, "{r:?}");
+    assert!(r.is_converged());
+    assert_eq!(listing(&p.local), ["f3", "f4", "new"]);
+    assert_eq!(kept(&p, Side::Windows, "trash").len(), 3);
+    Ok(())
+}
+
+#[test]
+fn the_agreed_state_persists_across_sessions() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || SyncOptions::default().state_dir(Some(state.clone()));
+    p.write(Side::Windows, "a", b"a");
+    p.write(Side::Windows, "b", b"b");
+    p.sync(options())?;
+    let count = |ext: &str| -> io::Result<usize> {
+        Ok(fs::read_dir(&state)?
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == ext))
+            .count())
+    };
+    assert_eq!(count("state")?, 1, "one state file per pair");
+    assert!(count("lock")? <= 1, "at most one lock file per pair");
+    fs::remove_file(p.path(Side::Wsl, "a"))?;
+    let r = p.sync(options())?;
+    assert_eq!(deleted(&r), [("a", Side::Windows)], "{r:?}");
+    // Without a saved state, the same situation copies the file back.
+    fs::remove_file(p.path(Side::Wsl, "b"))?;
+    let r = p.sync(SyncOptions::default())?;
+    assert_eq!((r.to_wsl, r.deleted.len()), (1, 0));
+    assert_eq!(listing(&p.remote), ["b"]);
+    Ok(())
+}
+
+#[test]
+fn a_replaced_root_stops_the_sync_until_the_state_is_reset() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || SyncOptions::default().state_dir(Some(state.clone()));
+    p.write(Side::Windows, "x", b"x");
+    p.write(Side::Windows, "y", b"y");
+    p.sync(options())?;
+    // The WSL folder loses its identity (emptied, re-created...) and its files.
+    fs::remove_file(p.path(Side::Wsl, ".jumelle/id"))?;
+    fs::remove_file(p.path(Side::Wsl, "x"))?;
+    let mut c = p.connect(options())?;
+    let err = c.sync().unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("WSL folder") && text.contains("--reset-state"),
+        "{text}"
+    );
+    drop(c);
+    assert_eq!(listing(&p.local), ["x", "y"], "nothing was deleted");
+    // A reset is a first sync: union of both sides, nothing deleted.
+    let r = p.sync(options().reset_state(true))?;
+    assert!(r.deleted.is_empty() && r.is_converged(), "{r:?}");
+    assert_eq!(listing(&p.remote), ["x", "y"]);
+    assert!(p.path(Side::Wsl, ".jumelle/id").is_file());
+    // ...and from then on deletions propagate again.
+    fs::remove_file(p.path(Side::Wsl, "y"))?;
+    assert_eq!(p.sync(options())?.deleted_windows, 1);
+    Ok(())
+}
+
+#[test]
+fn a_dry_run_lists_deletions_and_changes_nothing() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || SyncOptions::default().state_dir(Some(state.clone()));
+    p.write(Side::Windows, "doomed", b"d");
+    p.sync(options())?;
+    fs::remove_file(p.path(Side::Windows, "doomed"))?;
+    for _ in 0..2 {
+        let r = p.sync(options().dry_run(true))?;
+        assert_eq!(deleted(&r), [("doomed", Side::Wsl)]);
+        assert_eq!(r.deleted[0].kept, "");
+        assert!(r.dry_run && !r.is_converged());
+        assert_eq!(p.read(Side::Wsl, "doomed").unwrap(), b"d");
+        assert!(kept(&p, Side::Wsl, "trash").is_empty());
+    }
+    assert_eq!(
+        p.sync(options())?.deleted_wsl,
+        1,
+        "the dry run kept the state"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_edit_wins_against_a_deletion() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "note", b"v1");
+        let mut c = p.connect(SyncOptions::default())?;
+        c.sync()?;
+        p.write(side, "note", b"edited");
+        fs::remove_file(p.path(other(side), "note"))?;
+        let r = c.sync()?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert_eq!(p.read(other(side), "note").unwrap(), b"edited");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_protected_settings_file_changed_on_wsl_is_restored_from_windows() -> io::Result<()> {
+    let p = Pair::new();
+    p.write(
+        Side::Windows,
+        "jumelle.toml",
+        b"linux = '~/x'
+",
+    );
+    p.write(Side::Windows, "other", b"o");
+    let options = || SyncOptions::default().protect(["jumelle.toml"]);
+    let mut c = p.connect(options())?;
+    c.sync()?;
+    // Deleted in WSL: never deleted on Windows, restored in WSL, reported once.
+    fs::remove_file(p.path(Side::Wsl, "jumelle.toml"))?;
+    fs::remove_file(p.path(Side::Wsl, "other"))?;
+    let r = c.sync()?;
+    assert_eq!(deleted(&r), [("other", Side::Windows)]);
+    assert_eq!(
+        skipped(&r),
+        [("jumelle.toml", Side::Wsl, SkipReason::Protected)]
+    );
+    assert!(r.skipped[0].detail.contains("restored in WSL"), "{r:?}");
+    let original = b"linux = '~/x'
+"
+    .to_vec();
+    assert_eq!(
+        p.read(Side::Windows, "jumelle.toml"),
+        Some(original.clone())
+    );
+    assert_eq!(p.read(Side::Wsl, "jumelle.toml"), Some(original.clone()));
+    assert!(c.sync()?.is_converged(), "reported once");
+    // Edited in WSL: the Windows version comes back, the WSL one is kept in conflicts.
+    p.write(
+        Side::Wsl,
+        "jumelle.toml",
+        b"linux = '/evil'
+",
+    );
+    let r = c.sync()?;
+    assert_eq!(
+        skipped(&r),
+        [("jumelle.toml", Side::Wsl, SkipReason::Protected)]
+    );
+    assert_eq!(
+        p.read(Side::Windows, "jumelle.toml"),
+        Some(original.clone())
+    );
+    assert_eq!(p.read(Side::Wsl, "jumelle.toml"), Some(original));
+    assert_eq!(
+        kept(&p, Side::Wsl, "conflicts"),
+        [(
+            "jumelle.toml".to_owned(),
+            b"linux = '/evil'
+"
+            .to_vec()
+        )]
+    );
+    assert!(c.sync()?.is_converged(), "reported once");
+    Ok(())
+}
+
+#[test]
+fn a_deleted_folder_that_keeps_excluded_content_is_kept_and_reported_once() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "pkg/src/lib.rs", b"lib");
+        let options = || SyncOptions::default().ignore(["node_modules/"]);
+        let mut c = p.connect(options())?;
+        assert!(c.sync()?.is_converged());
+        // Excluded content on one side; the other side deletes the whole folder.
+        p.write(side, "pkg/node_modules/dep/index.js", b"dep");
+        fs::remove_dir_all(p.path(other(side), "pkg"))?;
+        let r = c.sync()?;
+        assert_eq!(deleted(&r), [("pkg/src/lib.rs", side)], "{r:?}");
+        assert_eq!(skipped(&r), [("pkg", side, SkipReason::Changed)], "{r:?}");
+        assert!(r.skipped[0].detail.starts_with("kept:"), "{r:?}");
+        assert_eq!(
+            p.read(side, "pkg/node_modules/dep/index.js").unwrap(),
+            b"dep",
+            "excluded content is never touched"
+        );
+        // The folder is no longer to delete: it comes back, empty, on the other side,
+        // and the pair converges instead of reporting it every round.
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(folders(&p.path(other(side), "")), ["pkg"]);
+        assert!(c.sync()?.is_converged());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_metadata_folders_are_never_synced() -> io::Result<()> {
+    let p = Pair::new();
+    p.write(Side::Windows, "a", b"a");
+    let mut c = p.connect(SyncOptions::default())?;
+    c.sync()?;
+    p.write(Side::Wsl, ".jumelle/planted", b"from wsl");
+    p.write(Side::Wsl, "sub/.jumelle/x", b"nested");
+    fs::remove_file(p.path(Side::Windows, "a"))?;
+    let r = c.sync()?;
+    assert!(r.is_converged(), "{r:?}");
+    assert_eq!(deleted(&r), [("a", Side::Wsl)]);
+    assert!(p.read(Side::Windows, ".jumelle/planted").is_none());
+    assert!(p.read(Side::Windows, "sub/.jumelle/x").is_none());
+    // Each side has its own identity and its own trash.
+    let id = |side| p.read(side, ".jumelle/id").unwrap();
+    assert_ne!(id(Side::Windows), id(Side::Wsl));
+    assert_eq!(kept(&p, Side::Wsl, "trash").len(), 1);
+    assert!(kept(&p, Side::Windows, "trash").is_empty());
+    assert!(c.sync()?.is_converged());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Restore (ADR 0013): list kept versions on both sides, put one back without replacing.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn kept_versions_are_listed_on_both_sides_newest_first() -> io::Result<()> {
+    let p = Pair::new();
+    p.write(Side::Windows, "src/a.rs", b"a1");
+    p.write(Side::Wsl, "notes.md", b"n1");
+    let mut c = p.connect(SyncOptions::default())?;
+    c.sync()?;
+    // Deleted on WSL: Windows trashes its copy. Edited on Windows: WSL trashes its copy.
+    fs::remove_file(p.path(Side::Wsl, "src/a.rs"))?;
+    p.write(Side::Windows, "notes.md", b"n2");
+    c.sync()?;
+    let session = c.session.as_mut().unwrap();
+    let all = session.preserved(None, None)?;
+    let shown: Vec<_> = all
+        .iter()
+        .map(|p| (p.side, p.id.store, p.id.path.as_str(), p.size))
+        .collect();
+    assert_eq!(shown.len(), 2, "{all:?}");
+    assert!(shown.contains(&(Side::Windows, PreservedStore::Trash, "src/a.rs", 2)));
+    assert!(shown.contains(&(Side::Wsl, PreservedStore::Trash, "notes.md", 2)));
+    for p in &all {
+        // The ID is copy-pasteable and parses back to itself.
+        assert_eq!(PreservedId::parse(&p.id.to_string()).as_ref(), Some(&p.id));
+    }
+    // Filtered by side and by path prefix.
+    assert_eq!(session.preserved(Some(Side::Wsl), None)?.len(), 1);
+    assert_eq!(session.preserved(None, Some("src"))?.len(), 1);
+    assert_eq!(session.preserved(None, Some("src/a.rs"))?.len(), 1);
+    assert!(session.preserved(None, Some("sr"))?.is_empty());
+    assert!(session.preserved(None, Some("../x")).is_err());
+    // Nothing kept yet on a fresh pair, and listing creates nothing.
+    let q = Pair::new();
+    let mut c = q.connect(SyncOptions::default())?;
+    assert!(
+        c.session
+            .as_mut()
+            .unwrap()
+            .preserved(None, None)?
+            .is_empty()
+    );
+    assert!(!q.path(Side::Windows, ".jumelle").exists());
+    assert!(!q.path(Side::Wsl, ".jumelle").exists());
+    Ok(())
+}
+
+#[test]
+fn a_kept_version_is_restored_on_its_side_and_synced_like_a_new_file() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "doc.txt", b"precious");
+        let mut c = p.connect(SyncOptions::default())?;
+        c.sync()?;
+        // Deleted on the other side: this side's copy goes to its trash.
+        fs::remove_file(p.path(other(side), "doc.txt"))?;
+        let r = c.sync()?;
+        assert_eq!(deleted(&r), [("doc.txt", side)]);
+        let session = c.session.as_mut().unwrap();
+        let listed = session.preserved(Some(side), None)?;
+        assert_eq!(listed.len(), 1);
+        let id = listed[0].id.clone();
+        let done = session.restore(side, &id, None)?;
+        assert_eq!(done, RestoreOutcome::Restored { bytes: 8 });
+        assert_eq!(p.read(side, "doc.txt").unwrap(), b"precious");
+        // Restoring again finds the same content: nothing to do.
+        assert_eq!(
+            session.restore(side, &id, None)?,
+            RestoreOutcome::AlreadyThere
+        );
+        // The kept version stays in its store.
+        assert_eq!(
+            kept(&p, side, "trash"),
+            [("doc.txt".to_owned(), b"precious".to_vec())]
+        );
+        // The next sync copies it to the other side like any new file.
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(p.read(other(side), "doc.txt").unwrap(), b"precious");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_restore_never_replaces_a_different_file_and_can_go_elsewhere() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        p.write(Side::Windows, "cfg/app.ini", b"old");
+        let mut c = p.connect(SyncOptions::default())?;
+        c.sync()?;
+        // Edited on the other side: this side's old version goes to its trash.
+        p.write(other(side), "cfg/app.ini", b"new");
+        c.sync()?;
+        assert_eq!(p.read(side, "cfg/app.ini").unwrap(), b"new");
+        let session = c.session.as_mut().unwrap();
+        let id = session.preserved(Some(side), Some("cfg/app.ini"))?[0]
+            .id
+            .clone();
+        let e = session.restore(side, &id, None).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        drop(c);
+        assert_eq!(
+            p.read(side, "cfg/app.ini").unwrap(),
+            b"new",
+            "never replaced"
+        );
+        let mut c = p.connect(SyncOptions::default())?;
+        let session = c.session.as_mut().unwrap();
+        let done = session.restore(side, &id, Some("cfg/old/app.ini"))?;
+        assert_eq!(done, RestoreOutcome::Restored { bytes: 3 });
+        assert_eq!(p.read(side, "cfg/old/app.ini").unwrap(), b"old");
+        assert_eq!(p.read(side, "cfg/app.ini").unwrap(), b"new");
+        // Unknown versions and bad destinations are refused.
+        let mut missing = id.clone();
+        missing.path = "nope".into();
+        let e = session.restore(side, &missing, None).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        let mut c = p.connect(SyncOptions::default())?;
+        let session = c.session.as_mut().unwrap();
+        for bad in ["../escape", ".git/config", ".jumelle/id", "a/CON"] {
+            assert!(session.restore(side, &id, Some(bad)).is_err(), "{bad}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -490,7 +1336,14 @@ mod unix {
         });
         let r = p.sync(options)?;
         assert_eq!(r.to_wsl, 0);
-        assert_eq!(r.skipped.len(), 1, "{:?}", r.skipped);
+        // The folder could not be created through the link: reported once, at the file
+        // that could not be copied into it.
+        assert_eq!(
+            skipped(&r),
+            [("sub/file", Side::Wsl, SkipReason::TypeConflict)],
+            "{:?}",
+            r.skipped
+        );
         assert!(
             fs::read_dir(outside.path())?.next().is_none(),
             "wrote through the link"
