@@ -331,3 +331,35 @@ fn a_final_flush_that_failed_is_not_reported_as_a_lost_peer() {
         assert!(e.to_string().contains("the round failed"), "{e}");
     }
 }
+
+/// Rounds that run back to back (here a poll interval of 1 ms, shorter than any round)
+/// must not keep the loop from reading commands and the stop.
+#[test]
+fn commands_and_stop_are_served_while_rounds_run_back_to_back() {
+    let mut options = WatchOptions::default();
+    options.events = false;
+    options.poll_interval = Duration::from_millis(1);
+    options.rescan = None;
+    let mut e = Engine::start_with(Mode::TwoWay, SyncOptions::default(), options);
+    for i in 0..200 {
+        write(&e.windows, &format!("d/f{i}"), "x");
+    }
+    e.round(RoundCause::Poll);
+    let flush = e.control.request(Command::Flush, Duration::from_secs(10));
+
+    let started = Instant::now();
+    e.control.shutdown();
+    let thread = e.thread.take().unwrap();
+    while !thread.is_finished() && started.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !thread.is_finished() {
+        // Joining would hang the test run: report instead.
+        e.control.stop();
+        std::mem::forget(thread);
+        panic!("shutdown not honoured in {WAIT:?} (flush: {:?})", flush.map(|_| ()));
+    }
+    assert!(flush.is_ok(), "flush: {:?}", flush.map(|_| ()));
+    let report = thread.join().unwrap().unwrap();
+    assert!(report.is_some(), "the final flush ran");
+}

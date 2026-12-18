@@ -625,7 +625,11 @@ struct Run<'a> {
     peer: Pending,
     peer_times: Option<(Instant, Instant)>,
     force: Option<RoundCause>,
+    /// When the last full round started (the rescan clock).
     last_full: Option<Instant>,
+    /// When the last full round ended: timed and lost-event rounds wait from here, so a
+    /// round longer than their interval still leaves a gap after it.
+    last_full_end: Option<Instant>,
     retry: Retry,
     /// Set when events had to be given up; reported to the caller.
     degraded: Option<String>,
@@ -680,7 +684,7 @@ impl Run<'_> {
             return Action::Full(cause);
         }
         if !self.events_on {
-            let due = self.last_full.map_or(now, |t| t + o.poll_interval);
+            let due = self.last_full_end.map_or(now, |t| t + o.poll_interval);
             return if now >= due {
                 Action::Full(RoundCause::Poll)
             } else {
@@ -696,7 +700,7 @@ impl Run<'_> {
         if let Some((first, last)) = self.first_last() {
             let ready = (last + o.debounce).min(first + o.max_delay);
             if local.everything || self.peer.everything {
-                let ready = ready.max(self.last_full.map_or(ready, |t| t + o.min_full_gap));
+                let ready = ready.max(self.last_full_end.map_or(ready, |t| t + o.min_full_gap));
                 if now >= ready {
                     return Action::Full(RoundCause::Lost);
                 }
@@ -736,29 +740,57 @@ impl Run<'_> {
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match message {
-                Ok(Msg::Local) => self.notified.store(false, Ordering::Release),
-                Ok(Msg::Peer) => {
-                    let hints = std::mem::take(
-                        &mut *self.queued_peer.lock().unwrap_or_else(|e| e.into_inner()),
-                    );
-                    self.absorb(&hints);
-                }
-                Ok(Msg::Failed(e)) => return Action::Fail(e),
-                Ok(Msg::Command(command, reply, deadline)) => {
-                    return Action::Command(command, reply, deadline);
-                }
-                Ok(Msg::Mode(previous)) => {
-                    let now = self.stop.mode().unwrap_or(previous);
-                    // Queued changes may now apply: look everywhere, not only at hints.
-                    if !now.direction().within(previous.direction()) {
-                        self.force.get_or_insert(RoundCause::Mode);
+                Ok(message) => {
+                    if let Some(action) = self.handle(message) {
+                        return action;
                     }
                 }
-                Ok(Msg::Stop) => return Action::Stop,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Action::Stop,
             }
         }
+    }
+
+    /// Consumes the messages already waiting, without blocking: a stop, a command or a
+    /// failure among them comes before any round, even when rounds are due back to back
+    /// (a round longer than the poll interval, changes that never stop).
+    fn pending(&mut self, rx: &mpsc::Receiver<Msg>) -> Option<Action> {
+        loop {
+            match rx.try_recv() {
+                Ok(message) => {
+                    if let Some(action) = self.handle(message) {
+                        return Some(action);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => return Some(Action::Stop),
+            }
+        }
+    }
+
+    /// Takes one message in; returns what must happen now, if anything.
+    fn handle(&mut self, message: Msg) -> Option<Action> {
+        match message {
+            Msg::Local => self.notified.store(false, Ordering::Release),
+            Msg::Peer => {
+                let hints =
+                    std::mem::take(&mut *self.queued_peer.lock().unwrap_or_else(|e| e.into_inner()));
+                self.absorb(&hints);
+            }
+            Msg::Failed(e) => return Some(Action::Fail(e)),
+            Msg::Command(command, reply, deadline) => {
+                return Some(Action::Command(command, reply, deadline));
+            }
+            Msg::Mode(previous) => {
+                let now = self.stop.mode().unwrap_or(previous);
+                // Queued changes may now apply: look everywhere, not only at hints.
+                if !now.direction().within(previous.direction()) {
+                    self.force.get_or_insert(RoundCause::Mode);
+                }
+            }
+            Msg::Stop => return Some(Action::Stop),
+        }
+        None
     }
 
     fn absorb(&mut self, hints: &Pending) {
@@ -840,6 +872,7 @@ impl Run<'_> {
         let report = result?;
         if full {
             self.last_full = Some(started);
+            self.last_full_end = Some(Instant::now());
             self.force = None;
         }
         // A trigger narrower than the mode (`pull-now` in two-way) consumed the change
@@ -1052,6 +1085,7 @@ fn serve(
         peer_times: None,
         force: Some(RoundCause::Startup),
         last_full: None,
+        last_full_end: None,
         retry: Retry::default(),
         degraded: None,
     };
@@ -1071,7 +1105,14 @@ fn serve(
     on_event(WatchEvent::Mode(&mode));
 
     loop {
-        let action = match run.decide(Instant::now()) {
+        // A stop and the messages already waiting come first: when rounds are due back to
+        // back, the loop below would otherwise never read them (SPEC §5.4).
+        let ready = if stop.is_stopped() {
+            Some(Action::Stop)
+        } else {
+            run.pending(&rx)
+        };
+        let action = match ready.unwrap_or_else(|| run.decide(Instant::now())) {
             Action::Wait(_) if run.events_on => {
                 let peer_tx = tx.clone();
                 let queued = run.queued_peer.clone();
