@@ -1638,8 +1638,17 @@ impl World {
             return Vec::new();
         };
         if frozen && rng.chance(60) {
+            // Only where no action can meet the hidden file either: no other path in any
+            // spelling of it or below one (a creation there clashes with the file the
+            // scan missed, which the controller reports as a failure).
+            let clash = |p: &str| {
+                let (k, below) = (fold(p), format!("{}/", fold(p)));
+                (agreed.files.keys().chain(&agreed.dirs))
+                    .chain(views.iter().flat_map(|(f, d)| f.keys().chain(d.iter())))
+                    .any(|q| q != p && (fold(q) == k || fold(q).starts_with(&below)))
+            };
             let files: Vec<&String> = (self.decisions.frozen.keys())
-                .filter(|p| views.iter().all(|(f, _)| f.contains_key(*p)))
+                .filter(|p| views.iter().all(|(f, _)| f.contains_key(*p)) && !clash(p))
                 .collect();
             if let Some(p) = rng.pick(&files) {
                 return vec![p.clone()];
