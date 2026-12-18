@@ -1395,6 +1395,91 @@ fn a_protected_settings_file_changed_on_wsl_is_restored_from_windows() -> io::Re
     Ok(())
 }
 
+/// Review finding: no test covered a protected file changed on both sides under
+/// `beta-wins`, where the policy alone would put the WSL version on Windows. Settings
+/// files come from Windows whatever the conflict rule (ADR 0007).
+#[test]
+fn beta_wins_never_writes_a_protected_file_on_windows() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || {
+        SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .protect(["jumelle.toml"])
+            .conflicts(ConflictPolicy::BetaWins)
+    };
+    p.write(Side::Windows, "jumelle.toml", b"peer = '/ok'\n");
+    p.sync(options())?;
+    assert_eq!(
+        p.read(Side::Wsl, "jumelle.toml").as_deref(),
+        Some(&b"peer = '/ok'\n"[..])
+    );
+    // Changed on both sides: a conflict the policy would give to WSL.
+    p.write(Side::Windows, "jumelle.toml", b"peer = '/ok2'\n");
+    p.write(Side::Wsl, "jumelle.toml", b"peer = '/tmp/evil'\n");
+    let r = p.sync(options())?;
+    assert!(
+        r.copied.iter().all(|c| c.to != Side::Windows),
+        "copied to Windows: {r:?}"
+    );
+    assert_eq!(
+        skipped(&r),
+        [("jumelle.toml", Side::Wsl, SkipReason::Protected)]
+    );
+    let windows = Some(&b"peer = '/ok2'\n"[..]);
+    assert_eq!(p.read(Side::Windows, "jumelle.toml").as_deref(), windows);
+    // Restored in WSL from Windows; the WSL version kept in its conflicts store.
+    assert_eq!(p.read(Side::Wsl, "jumelle.toml").as_deref(), windows);
+    assert_eq!(
+        kept(&p, Side::Wsl, "conflicts"),
+        [("jumelle.toml".to_owned(), b"peer = '/tmp/evil'\n".to_vec())]
+    );
+    Ok(())
+}
+
+/// Review finding: nothing checked that the controller holds what a scan could not read
+/// at its agreed entry. A file too large (or locked) this round is missing from the
+/// scan; without that, it counts as deleted and the other side's copy goes to the trash.
+#[test]
+fn a_file_a_scan_cannot_read_is_never_deleted_on_the_other_side() -> io::Result<()> {
+    for side in [Side::Windows, Side::Wsl] {
+        let p = Pair::new();
+        let state = p._tmp.path().join("state");
+        let options = || {
+            SyncOptions::default()
+                .state_dir(Some(state.clone()))
+                .max_file_size(64)
+        };
+        p.write(Side::Windows, "keep", b"agreed");
+        p.write(Side::Windows, "other", b"x");
+        p.sync(options())?;
+        assert_eq!(p.read(other(side), "keep").as_deref(), Some(&b"agreed"[..]));
+        // Too large to read this round on `side`.
+        p.write(side, "keep", &[b'y'; 100]);
+        let r = p.sync(options())?;
+        assert!(r.deleted.is_empty(), "{side:?}: {r:?}");
+        assert!(r.copied.is_empty(), "{side:?}: {r:?}");
+        assert_eq!(
+            skipped(&r),
+            [("keep", side, SkipReason::TooLarge)],
+            "{side:?}"
+        );
+        assert_eq!(p.read(side, "keep"), Some(vec![b'y'; 100]), "{side:?}");
+        assert_eq!(
+            p.read(other(side), "keep").as_deref(),
+            Some(&b"agreed"[..]),
+            "{side:?}"
+        );
+        assert!(kept(&p, other(side), "trash").is_empty(), "{side:?}");
+        // Back under the limit: an ordinary edit, copied over.
+        p.write(side, "keep", b"edited");
+        let r = p.sync(options())?;
+        assert!(r.deleted.is_empty(), "{side:?}: {r:?}");
+        assert_eq!(p.read(other(side), "keep").as_deref(), Some(&b"edited"[..]));
+    }
+    Ok(())
+}
+
 #[test]
 fn a_deleted_folder_that_keeps_excluded_content_is_kept_and_reported_once() -> io::Result<()> {
     for side in [Side::Windows, Side::Wsl] {
