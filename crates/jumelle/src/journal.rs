@@ -29,7 +29,7 @@
 //! Format (little endian):
 //!
 //! ```text
-//! header  "JUMLJN\0" | version u8 (1)
+//! header  "JUMLJN\0" | version u8 (2) | snapshot checksum (32)
 //! record  u32 body length | BLAKE3 of (length, body) (32) | body
 //! body    u64 sequence | u8 kind | payload
 //! kind 1  Intent:   u8 flags (1: first sync, 2: mass deletion approved)
@@ -39,6 +39,12 @@
 //! entries u64 count | per entry: u32 path length, path, u8 state
 //!                                (0 absent, 1 folder, 2 file + u64 length + hash (32))
 //! ```
+//!
+//! A journal belongs to one snapshot: its header names the snapshot's checksum (the last
+//! 32 bytes of the snapshot file), and a journal naming another snapshot is not replayed
+//! (see [`crate::state`]): an older Jumelle that rewrote the snapshot and left the journal
+//! (0.3 knows no journal) must not have stale records replayed on its state. Version 1
+//! (unreleased builds after 0.3) had the 8-byte header alone; it is still read.
 //!
 //! Sequence numbers are consecutive and never reused: they continue across snapshots (a
 //! snapshot records the last sequence it includes, older records are skipped). Reading
@@ -74,11 +80,34 @@ pub(crate) type State = Option<Entry>;
 /// One agreed entry: a path and the state both sides hold there.
 pub(crate) type Change = (String, State);
 
-/// Start of a journal: name, then the format version.
-pub(crate) const HEADER: &[u8; 8] = b"JUMLJN\x00\x01";
 const HEADER_PREFIX: &[u8; 7] = b"JUMLJN\x00";
 /// The journal format this build writes, and the newest it reads.
-pub(crate) const VERSION: u8 = 1;
+pub(crate) const VERSION: u8 = 2;
+/// The format of the first journals (no snapshot named in the header), still read.
+pub(crate) const VERSION_1: u8 = 1;
+/// Length of the header this build writes: name, version, snapshot checksum.
+pub(crate) const HEADER_LEN: usize = 8 + 32;
+
+/// The header of a journal that belongs to the snapshot whose checksum is `snapshot`.
+pub(crate) const fn header(snapshot: &[u8; 32]) -> [u8; HEADER_LEN] {
+    let mut out = [0u8; HEADER_LEN];
+    let mut i = 0;
+    while i < HEADER_PREFIX.len() {
+        out[i] = HEADER_PREFIX[i];
+        i += 1;
+    }
+    out[7] = VERSION;
+    let mut j = 0;
+    while j < 32 {
+        out[8 + j] = snapshot[j];
+        j += 1;
+    }
+    out
+}
+
+/// A header naming no snapshot (all zeros), for tests that do not open a store.
+#[cfg(test)]
+pub(crate) const HEADER: [u8; HEADER_LEN] = header(&[0; 32]);
 /// Length prefix and checksum of a record.
 const RECORD_OVERHEAD: usize = 4 + 32;
 /// Most entries a record may claim, so that damaged bytes cannot make us allocate without
@@ -119,7 +148,7 @@ impl Summary {
         }
     }
 
-    fn fields(&self) -> [u32; 10] {
+    pub(crate) fn fields(&self) -> [u32; 10] {
         let [a, b] = self.displace;
         let [c, d] = self.moves;
         let [e, f] = self.rmdir;
@@ -128,7 +157,7 @@ impl Summary {
         [a, b, c, d, e, f, g, h, i, j]
     }
 
-    fn from_fields(f: [u32; 10]) -> Self {
+    pub(crate) fn from_fields(f: [u32; 10]) -> Self {
         Self {
             displace: [f[0], f[1]],
             moves: [f[2], f[3]],
@@ -195,6 +224,11 @@ pub(crate) enum Stop {
 /// What [`decode`] read.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Decoded {
+    /// The format of the header: [`VERSION`], [`VERSION_1`], or 0 without a readable
+    /// header (an empty or missing journal, or [`Stop::Header`]).
+    pub version: u8,
+    /// The checksum of the snapshot the journal belongs to (format 2; zeros otherwise).
+    pub snapshot: [u8; 32],
     /// The records after the snapshot, in order.
     pub records: Vec<(u64, Record)>,
     /// Where the next record goes: the end of the last valid record after the snapshot,
@@ -256,7 +290,7 @@ fn checksum(len: &[u8; 4], body: &[u8]) -> blake3::Hash {
     h.finalize()
 }
 
-fn put_entries(out: &mut Vec<u8>, entries: &[Change]) {
+pub(crate) fn put_entries(out: &mut Vec<u8>, entries: &[Change]) {
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for (path, state) in entries {
         put_path(out, path);
@@ -311,25 +345,34 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
         out.last_seq = lost(snapshot_seq, bytes.len());
         out
     };
-    let Some((header, mut rest)) = bytes.split_at_checked(HEADER.len()) else {
-        if bytes.is_empty() {
-            return Ok(out);
-        }
+    if bytes.is_empty() {
+        return Ok(out);
+    }
+    let Some(prefix) = bytes.get(..8) else {
         return Ok(unreadable(out));
     };
-    if header[..7] != HEADER_PREFIX[..] {
+    if prefix[..7] != HEADER_PREFIX[..] {
         return Ok(unreadable(out));
     }
-    if header[7] > VERSION {
+    if prefix[7] > VERSION {
         return Err(Newer {
-            version: header[7],
+            version: prefix[7],
             supported: VERSION,
         });
     }
-    if header[7] != VERSION {
+    let header_len = match prefix[7] {
+        VERSION => HEADER_LEN,
+        VERSION_1 => 8,
+        _ => return Ok(unreadable(out)),
+    };
+    let Some((header, mut rest)) = bytes.split_at_checked(header_len) else {
         return Ok(unreadable(out));
+    };
+    out.version = prefix[7];
+    if let Some(named) = header.get(8..).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+        out.snapshot = named;
     }
-    let mut offset = HEADER.len();
+    let mut offset = header_len;
     out.raw_end = offset as u64;
     let mut expected = snapshot_seq + 1;
     let mut fresh_end = None;
@@ -387,9 +430,9 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
     // Without a record after the snapshot, the journal is started again: what it holds is
     // either in the snapshot or unusable.
     out.end = fresh_end.map_or(0, |end| end as u64);
-    if out.end == 0 && out.records.is_empty() && out.stop.is_none() && offset == HEADER.len() {
+    if out.end == 0 && out.records.is_empty() && out.stop.is_none() && offset == header_len {
         // An empty journal (header only) can be appended to as it is.
-        out.end = HEADER.len() as u64;
+        out.end = header_len as u64;
     }
     Ok(out)
 }
@@ -513,7 +556,7 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    fn entries(&mut self) -> Option<Vec<Change>> {
+    pub(crate) fn entries(&mut self) -> Option<Vec<Change>> {
         let n = self.count()?;
         let mut out = Vec::new();
         for _ in 0..n {
@@ -541,10 +584,15 @@ pub(crate) struct Replayed {
     pub open: Vec<OpenLot>,
 }
 
-/// Replays `records` on the snapshot's agreed state (`None`: no snapshot).
-pub(crate) fn replay(base: Option<Agreed>, records: Vec<(u64, Record)>) -> Replayed {
+/// Replays `records` on the snapshot's agreed state (`None`: no snapshot) and the lots
+/// it holds open.
+pub(crate) fn replay(
+    base: Option<Agreed>,
+    open: Vec<OpenLot>,
+    records: Vec<(u64, Record)>,
+) -> Replayed {
+    let mut open = if base.is_some() { open } else { Vec::new() };
     let mut agreed = base;
-    let mut open: Vec<OpenLot> = Vec::new();
     for (seq, record) in records {
         match record {
             Record::Intent(intent) if intent.first => {
@@ -647,6 +695,60 @@ pub(crate) fn recover(
         }
     }
     out
+}
+
+/// What a full round's recovery did (see [`recover_lots`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Recovery {
+    /// The entries recorded, for a progress record of lot `last`.
+    pub entries: Vec<Change>,
+    /// The newest lot that was open (0: none).
+    pub last: u64,
+    /// The round's commit closes every open lot up to this id (0: none).
+    pub closes: u64,
+    /// The lots still open after the commit, oldest first.
+    pub open: Vec<OpenLot>,
+}
+
+/// Recovery of the open lots in a full round, after the scans, the identity check and
+/// the holding of unreadable paths (see [`recover`]); also decides which lots the round's
+/// commit closes. A lot with a target at or below a path a scan could not read (`""`:
+/// the whole tree) stays open, with every lot after it (a commit closes the lots up to
+/// an id): that path is held at its agreed entry, so the round could neither confirm nor
+/// decide the target, and a later full round that reads it recovers it. Recording a
+/// target later is as safe as now: it is recorded only once both scans show it.
+pub(crate) fn recover_lots(
+    open: Vec<OpenLot>,
+    agreed: &mut Agreed,
+    windows: &View,
+    wsl: &View,
+    unreadable: &[&str],
+) -> Recovery {
+    let entries = recover(&open, agreed, windows, wsl);
+    let last = open.last().map_or(0, |l| l.lot);
+    let held = |path: &str| {
+        unreadable.iter().any(|u| {
+            let u = u.trim_end_matches('/');
+            u.is_empty()
+                || path == u
+                || path
+                    .strip_prefix(u)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    let kept = open
+        .iter()
+        .position(|l| l.targets.iter().any(|(path, _)| held(path)));
+    let (closes, open) = match kept {
+        Some(i) => (open[i].lot - 1, open[i..].to_vec()),
+        None => (last, Vec::new()),
+    };
+    Recovery {
+        entries,
+        last,
+        closes,
+        open,
+    }
 }
 
 /// The entries a round records: every settled path (see `Actions::settled`) whose action
@@ -1067,7 +1169,7 @@ mod tests {
         assert_eq!((d.records.len(), d.end, d.stop), (0, 0, Some(Stop::Header)));
         assert_eq!(decode(b"JUML", 0).unwrap().stop, Some(Stop::Header));
         assert_eq!(decode(b"", 0).unwrap(), Decoded::default());
-        let empty = decode(HEADER, 0).unwrap();
+        let empty = decode(&HEADER, 0).unwrap();
         assert_eq!((empty.end, empty.stop), (HEADER.len() as u64, None));
     }
 
@@ -1139,7 +1241,7 @@ mod tests {
     #[test]
     fn replay_applies_entries_and_tracks_open_lots() {
         let base = agreed(&[("a", 0), ("gone", 0)], &[]);
-        let replayed = replay(Some(base.clone()), numbered(1, &sample()));
+        let replayed = replay(Some(base.clone()), Vec::new(), numbered(1, &sample()));
         assert_eq!(
             replayed.agreed,
             Some(agreed(&[("a", 1), ("é/文件", 7)], &["dir"]))
@@ -1147,7 +1249,7 @@ mod tests {
         assert!(replayed.open.is_empty());
 
         // Interrupted after its progress: the lot stays open, the progress counts.
-        let replayed = replay(Some(base.clone()), numbered(1, &sample()[..2]));
+        let replayed = replay(Some(base.clone()), Vec::new(), numbered(1, &sample()[..2]));
         assert_eq!(replayed.agreed, Some(agreed(&[("a", 1), ("gone", 0)], &[])));
         assert_eq!(replayed.open.len(), 1);
         assert_eq!(replayed.open[0].lot, 1);
@@ -1161,7 +1263,7 @@ mod tests {
             entries: vec![],
         });
         assert!(
-            replay(Some(base.clone()), numbered(1, &records))
+            replay(Some(base.clone()), Vec::new(), numbered(1, &records))
                 .open
                 .is_empty()
         );
@@ -1171,10 +1273,17 @@ mod tests {
             first: true,
             ..Intent::default()
         });
-        let replayed = replay(Some(base), numbered(1, &[first, sample()[1].clone()]));
+        let replayed = replay(
+            Some(base),
+            Vec::new(),
+            numbered(1, &[first, sample()[1].clone()]),
+        );
         assert_eq!(replayed.agreed, None);
         assert!(replayed.open.is_empty());
-        assert_eq!(replay(None, numbered(1, &sample())).agreed, None);
+        assert_eq!(
+            replay(None, Vec::new(), numbered(1, &sample())).agreed,
+            None
+        );
     }
 
     #[test]
@@ -1226,5 +1335,59 @@ mod tests {
         );
         // Idempotent.
         assert!(recover(&open, &mut a, &windows, &wsl).is_empty());
+    }
+
+    #[test]
+    fn lots_with_targets_a_scan_could_not_read_stay_open() {
+        let lot = |lot: u64, paths: &[&str]| OpenLot {
+            lot,
+            summary: Summary::default(),
+            targets: paths.iter().map(|p| (p.to_string(), file(2))).collect(),
+        };
+        let open = vec![lot(3, &["a"]), lot(5, &["d/x", "b"]), lot(8, &["c"])];
+        // Both sides hold every target: all recorded, all closed.
+        let both = View {
+            files: ["a", "b", "c", "d/x"]
+                .iter()
+                .map(|p| (p.to_string(), v(2)))
+                .collect(),
+            dirs: ["d".to_owned()].into_iter().collect(),
+        };
+        let mut a = Agreed::default();
+        let r = recover_lots(open.clone(), &mut a, &both, &both, &[]);
+        assert_eq!((r.entries.len(), r.last, r.closes), (4, 8, 8));
+        assert!(r.open.is_empty());
+        // "d" could not be read: lot 5 and every later lot stay open; lot 3 is closed.
+        for unreadable in [&["d"][..], &["d/"], &["d/x"]] {
+            let r = recover_lots(
+                open.clone(),
+                &mut Agreed::default(),
+                &both,
+                &both,
+                unreadable,
+            );
+            assert_eq!((r.last, r.closes), (8, 4), "{unreadable:?}");
+            assert_eq!(r.open, open[1..].to_vec());
+        }
+        // A sibling with the same prefix is not below it.
+        let r = recover_lots(
+            open.clone(),
+            &mut Agreed::default(),
+            &both,
+            &both,
+            &["d/xy", "b2"],
+        );
+        assert!(r.open.is_empty());
+        // The whole tree unreadable: nothing recovered, nothing closed.
+        let agreed_only = View::default();
+        let mut a = Agreed::default();
+        let r = recover_lots(open.clone(), &mut a, &agreed_only, &agreed_only, &[""]);
+        assert_eq!((r.entries.len(), r.closes), (0, 2));
+        assert_eq!(r.open, open);
+        // No open lot.
+        assert_eq!(
+            recover_lots(Vec::new(), &mut a, &both, &both, &[""]),
+            Recovery::default()
+        );
     }
 }

@@ -5,21 +5,32 @@
 //! tree: the WSL side is untrusted and could otherwise forge the state to make Windows
 //! delete files), named after a hash of the pair's identity ([`pair_key`]):
 //!
-//! * `<key>.state`, the **snapshot** (format 2):
+//! * `<key>.state`, the **snapshot** (format 3):
 //!
 //!   ```text
-//!   "JUMLST\0" | version u8 (2) | u64 last journal sequence it includes
+//!   "JUMLST\0" | version u8 (3) | u64 last journal sequence it includes
 //!   | windows id (16) | wsl id (16)
 //!   | u64 files | per file: u32 path length, path, u64 length, hash (32)
 //!   | u64 dirs  | per folder: u32 path length, path
+//!   | u64 open lots | per lot: u64 lot id, 10 × u32 action counts, entries (as in the
+//!     journal's intent)
 //!   | BLAKE3 of everything above (32)
 //!   ```
 //!
-//!   Format 1 (Jumelle 0.3) is the same without the sequence number; it is read as a
-//!   snapshot that includes no journal record, and replaced by format 2 at the next
-//!   compaction (no `--reset-state` needed). A snapshot is written to a temporary file,
-//!   flushed to disk, then renamed over the old one.
+//!   The open lots are the interrupted rounds not recovered yet: a compaction keeps them
+//!   until a full round recovers them (ADR 0016, review fixes). Format 2 (unreleased
+//!   builds after 0.3) is the same without open lots; format 1 (Jumelle 0.3) also without
+//!   the sequence number, read as a snapshot that includes no journal record. Both are
+//!   replaced by format 3 at the first write (no `--reset-state` needed), so that a
+//!   journal only ever belongs to a snapshot no older Jumelle can write. A snapshot is
+//!   written to a temporary file, flushed to disk, then renamed over the old one.
 //! * `<key>.journal`, the append-only **journal** and intent log of [`crate::journal`].
+//!   Its header names the checksum of the snapshot it belongs to; a journal that names
+//!   another snapshot (a compaction interrupted between the two files, or an older
+//!   Jumelle that rewrote the snapshot and left the journal) is ignored: the snapshot
+//!   alone is an older agreed state, which is safe, and the next write starts again from
+//!   a snapshot. A journal of format 1 names no snapshot: it is replayed only on a
+//!   snapshot of format 2 (which 0.3 cannot write), or if it holds nothing to replay.
 //! * `<key>.decisions`, what waits for the user (held deletions, frozen conflicts) as
 //!   described in [`crate::decisions`]; replaced atomically when it changes (ADR 0017).
 //!
@@ -30,7 +41,9 @@
 
 use crate::{
     decisions::Decisions,
-    journal::{self, Change, Cursor, HEADER, Intent, Newer, OpenLot, Record, Stop, put_path},
+    journal::{
+        self, Change, Cursor, Intent, Newer, OpenLot, Record, Stop, Summary, put_entries, put_path,
+    },
     reconcile::Agreed,
     tree::Version,
 };
@@ -48,7 +61,9 @@ pub(crate) type TreeId = [u8; 16];
 /// Start of a snapshot: name, then the format version.
 const SNAPSHOT_PREFIX: &[u8; 7] = b"JUMLST\x00";
 /// The snapshot format this build writes, and the newest it reads.
-pub(crate) const SNAPSHOT_VERSION: u8 = 2;
+pub(crate) const SNAPSHOT_VERSION: u8 = 3;
+/// The format of the first journaled builds (no open lots), still read.
+const SNAPSHOT_V2: u8 = 2;
 /// The format of Jumelle 0.3, still read.
 const SNAPSHOT_V1: u8 = 1;
 
@@ -99,15 +114,34 @@ impl Saved {
     /// newer (see [`decode_snapshot`] for the distinction).
     #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        decode_snapshot(bytes)
-            .ok()
-            .flatten()
-            .map(|(saved, _)| saved)
+        decode_snapshot(bytes).ok().flatten().map(|s| s.saved)
     }
 }
 
-/// Encodes a snapshot (format 2) that includes the journal up to `last_seq`.
-pub(crate) fn encode_snapshot(saved: &Saved, last_seq: u64) -> Vec<u8> {
+/// What a snapshot holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub saved: Saved,
+    /// The last journal sequence it includes (0 for format 1).
+    pub seq: u64,
+    /// The lots open when it was written, oldest first (none before format 3).
+    pub open: Vec<OpenLot>,
+    /// Its format.
+    pub version: u8,
+}
+
+/// What names a snapshot in the header of its journal: its last 32 bytes, which are the
+/// BLAKE3 of the rest in a readable snapshot (zeros for a missing or tiny file).
+pub(crate) fn snapshot_id(bytes: Option<&[u8]>) -> [u8; 32] {
+    bytes
+        .and_then(|b| b.len().checked_sub(32).map(|at| &b[at..]))
+        .and_then(|tail| <[u8; 32]>::try_from(tail).ok())
+        .unwrap_or([0; 32])
+}
+
+/// Encodes a snapshot (format 3) that includes the journal up to `last_seq` and holds the
+/// lots `open` (ids at most `last_seq`, increasing).
+pub(crate) fn encode_snapshot(saved: &Saved, last_seq: u64, open: &[OpenLot]) -> Vec<u8> {
     let files = &saved.agreed.files;
     let dirs = &saved.agreed.dirs;
     let mut out = Vec::with_capacity(56 + files.len() * 100 + dirs.len() * 40);
@@ -126,16 +160,23 @@ pub(crate) fn encode_snapshot(saved: &Saved, last_seq: u64) -> Vec<u8> {
     for path in dirs {
         put_path(&mut out, path);
     }
+    out.extend_from_slice(&(open.len() as u64).to_le_bytes());
+    for lot in open {
+        out.extend_from_slice(&lot.lot.to_le_bytes());
+        for n in lot.summary.fields() {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        put_entries(&mut out, &lot.targets);
+    }
     let checksum = *blake3::hash(&out).as_bytes();
     out.extend_from_slice(&checksum);
     out
 }
 
-/// Reads a snapshot: the state and the last journal sequence it includes (0 for format
-/// 1). `Ok(None)` if the bytes are damaged or not a snapshot; an error only for a newer
-/// format version (checked before the checksum, which a newer format may place
-/// elsewhere).
-pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Option<(Saved, u64)>, Newer> {
+/// Reads a snapshot. `Ok(None)` if the bytes are damaged or not a snapshot; an error only
+/// for a newer format version (checked before the checksum, which a newer format may
+/// place elsewhere).
+pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Option<Snapshot>, Newer> {
     if let Some(head) = bytes.get(..8)
         && head[..7] == SNAPSHOT_PREFIX[..]
         && head[7] > SNAPSHOT_VERSION
@@ -148,7 +189,7 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Option<(Saved, u64)>, Newe
     Ok(decode_known(bytes))
 }
 
-fn decode_known(bytes: &[u8]) -> Option<(Saved, u64)> {
+fn decode_known(bytes: &[u8]) -> Option<Snapshot> {
     let (body, checksum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
     if blake3::hash(body).as_bytes() != checksum {
         return None;
@@ -157,9 +198,10 @@ fn decode_known(bytes: &[u8]) -> Option<(Saved, u64)> {
     if r.take(7)? != SNAPSHOT_PREFIX {
         return None;
     }
-    let last_seq = match r.array::<1>()?[0] {
+    let version = r.u8()?;
+    let last_seq = match version {
         SNAPSHOT_V1 => 0,
-        SNAPSHOT_VERSION => r.u64()?,
+        SNAPSHOT_V2 | SNAPSHOT_VERSION => r.u64()?,
         _ => return None,
     };
     // Past any real journal: damage (and arithmetic on it could overflow).
@@ -182,6 +224,27 @@ fn decode_known(bytes: &[u8]) -> Option<(Saved, u64)> {
             return None;
         }
     }
+    let mut open = Vec::new();
+    if version == SNAPSHOT_VERSION {
+        let mut last = 0;
+        for _ in 0..r.count()? {
+            let lot = r.u64()?;
+            // Lots are intents the snapshot includes, oldest first.
+            if lot <= last || lot > last_seq {
+                return None;
+            }
+            last = lot;
+            let mut fields = [0u32; 10];
+            for f in &mut fields {
+                *f = u32::from_le_bytes(r.array()?);
+            }
+            open.push(OpenLot {
+                lot,
+                summary: Summary::from_fields(fields),
+                targets: r.entries()?,
+            });
+        }
+    }
     if !r.0.is_empty() || files.keys().any(|f| dirs.contains(f)) {
         return None;
     }
@@ -190,7 +253,12 @@ fn decode_known(bytes: &[u8]) -> Option<(Saved, u64)> {
         windows_id,
         wsl_id,
     };
-    Some((saved, last_seq))
+    Some(Snapshot {
+        saved,
+        seq: last_seq,
+        open,
+        version,
+    })
 }
 
 /// A file's bytes, `None` if it does not exist.
@@ -374,14 +442,17 @@ pub(crate) struct StateStore<D> {
     raw_end: u64,
     /// Size of the snapshot on disk.
     snapshot_len: u64,
+    /// What names that snapshot in a journal header (see [`snapshot_id`]): written in the
+    /// header of every journal this store starts.
+    snapshot_id: [u8; 32],
     /// The files do not describe the state in memory (a write failed, or the files are
     /// someone else's), or the next number does not follow the last record read (numbers
     /// were skipped so as never to reuse one, which a record appended there would read as
     /// a gap): the next write starts again from a snapshot.
     rebase: bool,
-    /// Lots without a commit in the journal. A snapshot cannot hold them, so the journal
-    /// is not compacted while there are any (a full round recovers and closes them).
-    open: Vec<u64>,
+    /// Lots without a commit, as the files hold them: a compaction writes them in the
+    /// snapshot, until a full round recovers and closes them.
+    open: Vec<OpenLot>,
     /// The journal is compacted into a new snapshot when a commit would make it larger
     /// than this, or than the snapshot.
     pub compact_at: u64,
@@ -413,7 +484,7 @@ impl<D: Disk> StateStore<D> {
             Some(bytes) => decode_snapshot(bytes).map_err(|n| newer(&disk, "snapshot", n))?,
             None => None,
         };
-        let base_seq = base.as_ref().map_or(0, |(_, seq)| *seq);
+        let base_seq = base.as_ref().map_or(0, |s| s.seq);
         let decoded = match &journal {
             Some(bytes) => {
                 journal::decode(bytes, base_seq).map_err(|n| newer(&disk, "journal", n))?
@@ -430,18 +501,18 @@ impl<D: Disk> StateStore<D> {
             Stop::Malformed => "journal: unreadable record; it and what follows ignored".to_owned(),
         });
         let snapshot_len = snapshot.as_ref().map_or(0, |b| b.len() as u64);
-        let last_read = decoded.records.last().map_or(base_seq, |(seq, _)| *seq);
         let mut store = Self {
             disk,
             next_seq: base_seq.max(decoded.last_seq) + 1,
             end: decoded.end,
             raw_end: decoded.raw_end,
             snapshot_len,
+            snapshot_id: snapshot_id(snapshot.as_deref()),
             rebase: false,
             open: Vec::new(),
             compact_at: 1 << 20,
         };
-        let Some((saved, _)) = base else {
+        let Some(base) = base else {
             if snapshot.is_some() {
                 note = Some("snapshot damaged or foreign: no agreed state".to_owned());
             }
@@ -456,12 +527,38 @@ impl<D: Disk> StateStore<D> {
                 },
             ));
         };
-        // Numbers skipped after the records read (see `journal::Decoded::last_seq`): the
-        // next record cannot follow them.
-        store.rebase = store.next_seq != last_read.saturating_add(1);
+        // The journal must belong to this snapshot (see the module documentation).
+        let belongs = match decoded.version {
+            journal::VERSION => decoded.snapshot == store.snapshot_id,
+            journal::VERSION_1 => base.version == SNAPSHOT_V2 || decoded.records.is_empty(),
+            // No header: nothing was read.
+            _ => true,
+        };
+        let records = if belongs {
+            decoded.records
+        } else {
+            note = Some(
+                "journal: written for another snapshot (a compaction cut short, or an older \
+                 Jumelle rewrote the state); ignored"
+                    .to_owned(),
+            );
+            Vec::new()
+        };
+        let last_read = records.last().map_or(base_seq, |(seq, _)| *seq);
+        // The next write starts again from a snapshot: if numbers were skipped after the
+        // records read (see `journal::Decoded::last_seq`), which the next record cannot
+        // follow; if the journal belongs to another snapshot; if the snapshot is of an
+        // older format, which an older Jumelle could write again byte for byte; or if the
+        // journal is of format 1, whose header binds no snapshot (records appended to it
+        // would not be read back next to a format-3 snapshot).
+        store.rebase = store.next_seq != last_read.saturating_add(1)
+            || !belongs
+            || base.version != SNAPSHOT_VERSION
+            || decoded.version == journal::VERSION_1;
+        let saved = base.saved;
         let (windows_id, wsl_id) = (saved.windows_id, saved.wsl_id);
-        let replayed = journal::replay(Some(saved.agreed), decoded.records);
-        store.open = replayed.open.iter().map(|l| l.lot).collect();
+        let replayed = journal::replay(Some(saved.agreed), base.open, records);
+        store.open = replayed.open.clone();
         let loaded = Loaded {
             saved: replayed.agreed.map(|agreed| Saved {
                 agreed,
@@ -479,12 +576,34 @@ impl<D: Disk> StateStore<D> {
     /// write starts again from the state in memory: a first-sync intent (which forgets the
     /// state when replayed) appended after the records already there, so that the files
     /// keep describing the old state until it is written; or a snapshot.
-    pub(crate) fn open_fresh(mut disk: D) -> io::Result<Self> {
+    pub(crate) fn open_fresh(disk: D) -> io::Result<Self> {
+        Self::fresh(disk, false)
+    }
+
+    /// Opens the pair's files in a state folder that a running session switches to (see
+    /// `Session::set_options`): like [`open_fresh`](Self::open_fresh), the next write
+    /// starts again from the state in memory, but a snapshot, journal or decisions file
+    /// written by a newer Jumelle is refused instead of being replaced. Only
+    /// `--reset-state`, asked for explicitly, may overwrite a newer state.
+    pub(crate) fn open_moved(disk: D) -> io::Result<Self> {
+        Self::fresh(disk, true)
+    }
+
+    fn fresh(mut disk: D, refuse_newer: bool) -> io::Result<Self> {
         let (snapshot, journal) = disk.read()?;
+        if refuse_newer {
+            if let Some(bytes) = &snapshot {
+                decode_snapshot(bytes).map_err(|n| newer(&disk, "snapshot", n))?;
+            }
+            if let Some(bytes) = &journal {
+                journal::decode(bytes, 0).map_err(|n| newer(&disk, "journal", n))?;
+            }
+            read_decisions(&mut disk)?;
+        }
         let base_seq = snapshot
             .as_deref()
             .and_then(|b| decode_snapshot(b).ok().flatten())
-            .map_or(0, |(_, seq)| seq);
+            .map_or(0, |s| s.seq);
         let decoded = journal
             .as_deref()
             .and_then(|b| journal::decode(b, base_seq).ok())
@@ -494,6 +613,7 @@ impl<D: Disk> StateStore<D> {
             next_seq: base_seq.max(decoded.last_seq) + 1,
             end: decoded.end,
             raw_end: decoded.raw_end,
+            snapshot_id: snapshot_id(snapshot.as_deref()),
             snapshot_len: snapshot.map_or(0, |b| b.len() as u64),
             rebase: true,
             open: Vec::new(),
@@ -502,12 +622,12 @@ impl<D: Disk> StateStore<D> {
     }
 
     /// Sequence number of the next record: every lot id seen so far is below it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn next_seq(&self) -> u64 {
         self.next_seq
     }
 
-    /// The next write starts again from a snapshot (which drops open lots).
+    /// The next write starts again from a snapshot.
     #[cfg(test)]
     pub(crate) fn rebase_pending(&self) -> bool {
         self.rebase
@@ -558,7 +678,7 @@ impl<D: Disk> StateStore<D> {
         &mut self.disk
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn into_disk(self) -> D {
         self.disk
     }
@@ -566,8 +686,16 @@ impl<D: Disk> StateStore<D> {
     /// Appends `records` (encoded) at the end of the journal, starting it if needed.
     fn append(&mut self, records: &[Record], sync: bool) -> io::Result<u64> {
         let first_seq = self.next_seq;
+        // A record numbered past `MAX_SEQ` would read back as damage, and its number could
+        // be handed out again. Out of reach in practice (one number per round).
+        if first_seq.saturating_add(records.len() as u64) > journal::MAX_SEQ + 1 {
+            return Err(io::Error::other(
+                "the journal of the agreed state has used every sequence number (damaged state \
+                 files?); remove them to start over",
+            ));
+        }
         let (offset, mut bytes) = if self.end == 0 {
-            (0, HEADER.to_vec())
+            (0, journal::header(&self.snapshot_id).to_vec())
         } else {
             (self.end, Vec::new())
         };
@@ -594,7 +722,7 @@ impl<D: Disk> StateStore<D> {
     pub(crate) fn begin(
         &mut self,
         base: Option<&Saved>,
-        intent: &Intent,
+        intent: Intent,
         now: &[Change],
     ) -> io::Result<u64> {
         if self.rebase {
@@ -607,7 +735,8 @@ impl<D: Disk> StateStore<D> {
         // A first-sync intent needs no snapshot: replayed, it forgets the state.
         self.rebase = false;
         let lot = self.next_seq;
-        let mut records = vec![Record::Intent(intent.clone())];
+        let first = intent.first;
+        let mut records = vec![Record::Intent(intent)];
         if !now.is_empty() && base.is_some() {
             records.push(Record::Progress {
                 lot,
@@ -615,10 +744,14 @@ impl<D: Disk> StateStore<D> {
             });
         }
         let lot = self.append(&records, true)?;
-        if intent.first {
+        if first {
             self.open.clear();
-        } else {
-            self.open.push(lot);
+        } else if let Some(Record::Intent(intent)) = records.into_iter().next() {
+            self.open.push(OpenLot {
+                lot,
+                summary: intent.summary,
+                targets: intent.targets,
+            });
         }
         Ok(lot)
     }
@@ -641,9 +774,9 @@ impl<D: Disk> StateStore<D> {
 
     /// Ends a round: `entries` are what it settled, `next` the resulting state. Closes lot
     /// `lot` (if the round wrote an intent) and the open lots up to `closes`. Compacts
-    /// into a new snapshot after a first sync, after a failed write, or when the journal
-    /// grows past [`compact_at`](Self::compact_at) and the snapshot's size while no lot
-    /// is open.
+    /// into a new snapshot (which keeps the lots still open) after a first sync, after a
+    /// failed write, or when the journal grows past [`compact_at`](Self::compact_at) and
+    /// the snapshot's size.
     pub(crate) fn commit(
         &mut self,
         first: bool,
@@ -655,14 +788,11 @@ impl<D: Disk> StateStore<D> {
         if !first && !self.rebase && entries.is_empty() && lot.is_none() && closes == 0 {
             return Ok(());
         }
-        let open: Vec<u64> = (self.open.iter().copied())
-            .filter(|&l| Some(l) != lot && l > closes)
-            .collect();
+        // What the round's state no longer holds open, whether or not the files get to
+        // say so (a failed write makes the next one a snapshot of this).
+        self.open.retain(|l| Some(l.lot) != lot && l.lot > closes);
         let size = self.end + journal::COMMIT_OVERHEAD + journal::entries_len(entries);
-        if first
-            || self.rebase
-            || (open.is_empty() && size > self.compact_at.max(self.snapshot_len))
-        {
+        if first || self.rebase || size > self.compact_at.max(self.snapshot_len) {
             return self.compact(next);
         }
         let record = Record::Commit {
@@ -670,27 +800,29 @@ impl<D: Disk> StateStore<D> {
             closes,
             entries: entries.to_vec(),
         };
-        self.append(&[record], false)?;
-        self.open = open;
-        Ok(())
+        self.append(&[record], false).map(drop)
     }
 
-    /// Writes `saved` as the new snapshot (including every record so far), then empties
-    /// the journal. A crash in between leaves records the snapshot includes: skipped.
+    /// Writes `saved` as the new snapshot (including every record so far, and the lots
+    /// still open), then starts the journal again, naming the new snapshot. A crash in
+    /// between leaves the old journal, which names the old snapshot: ignored, and the new
+    /// snapshot includes its records (if the old records outlive the header after a
+    /// power cut, their numbers are at most the snapshot's: skipped).
     fn compact(&mut self, saved: &Saved) -> io::Result<()> {
         let seq = self.next_seq - 1;
-        let bytes = encode_snapshot(saved, seq);
+        let bytes = encode_snapshot(saved, seq, &self.open);
         if let Err(e) = self.disk.replace_snapshot(&bytes) {
             self.rebase = true;
             return Err(e);
         }
         self.snapshot_len = bytes.len() as u64;
+        self.snapshot_id = snapshot_id(Some(&bytes));
         self.rebase = false;
-        self.open.clear();
-        // Not flushed: if the old records survive a crash, the snapshot includes them.
-        match self.disk.write_journal(0, HEADER, false) {
-            Ok(()) => self.end = HEADER.len() as u64,
-            // The old records stay where they are, already in the snapshot.
+        // Not flushed: see above.
+        let header = journal::header(&self.snapshot_id);
+        match self.disk.write_journal(0, &header, false) {
+            Ok(()) => self.end = header.len() as u64,
+            // Started again by the next write.
             Err(_) => self.end = 0,
         }
         self.raw_end = self.end;
@@ -716,7 +848,7 @@ fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
 /// An in-memory [`Disk`] for tests and the simulation, with crash injection: after
 /// `crash_in` more operations, the next one fails as a crash would leave it (a journal
 /// write cut after a seeded number of bytes, a snapshot left as it was).
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemDisk {
     pub snapshot: Option<Vec<u8>>,
@@ -731,7 +863,7 @@ pub(crate) struct MemDisk {
     pub syncs: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl MemDisk {
     /// True if this operation is the crash.
     pub(crate) fn tick(&mut self) -> bool {
@@ -749,12 +881,12 @@ impl MemDisk {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn crashed() -> io::Error {
     io::Error::other("simulated crash")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl Disk for MemDisk {
     fn read(&mut self) -> io::Result<(Contents, Contents)> {
         Ok((self.snapshot.clone(), self.journal.clone()))
@@ -906,7 +1038,7 @@ mod tests {
             summary: Summary::default(),
             ..Intent::default()
         };
-        let lot = store.begin(Some(&saved), &intent, &targets[1..2])?;
+        let lot = store.begin(Some(&saved), intent, &targets[1..2])?;
         store.progress(lot, &targets[..1])?;
         // Interrupted here: the lot is open, its progress counts.
         let (_, loaded) = file_store(&path)?;
@@ -928,48 +1060,261 @@ mod tests {
         Ok(())
     }
 
+    fn snapshot(saved: Saved, seq: u64, open: Vec<OpenLot>, version: u8) -> Snapshot {
+        Snapshot {
+            saved,
+            seq,
+            open,
+            version,
+        }
+    }
+
+    /// The format of the first journaled builds (format 2: no open lots).
+    fn encode_v2(saved: &Saved, seq: u64) -> Vec<u8> {
+        let mut bytes = encode_snapshot(saved, seq, &[]);
+        bytes.truncate(bytes.len() - 32 - 8);
+        bytes[7] = 2;
+        let checksum = *blake3::hash(&bytes).as_bytes();
+        bytes.extend_from_slice(&checksum);
+        bytes
+    }
+
+    /// A journal of format 1 (no snapshot named) holding `records`, numbered from `first`.
+    fn journal_v1(first: u64, records: &[Record]) -> Vec<u8> {
+        let mut out = b"JUMLJN\x00\x01".to_vec();
+        for (i, r) in records.iter().enumerate() {
+            out.extend_from_slice(&journal::encode(first + i as u64, r));
+        }
+        out
+    }
+
+    fn dir_entry(path: &str) -> Change {
+        (path.to_owned(), Some(Entry::Dir))
+    }
+
     #[test]
-    fn a_0_3_state_loads_and_is_upgraded_at_compaction() -> io::Result<()> {
+    fn a_0_3_state_loads_and_is_rewritten_at_the_first_write() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = state_file(tmp.path(), b"pair");
         std::fs::write(&path, encode_v1(&sample()))?;
         assert_eq!(
             decode_snapshot(&encode_v1(&sample())),
-            Ok(Some((sample(), 0)))
+            Ok(Some(snapshot(sample(), 0, Vec::new(), 1)))
         );
         let (mut store, loaded) = file_store(&path)?;
         assert_eq!(loaded.saved, Some(sample()));
-        // Journaled on top of the 0.3 snapshot...
-        let entry = [("z".to_owned(), Some(Entry::Dir))];
+        // The first write is a snapshot of format 3, with a journal naming it: a journal
+        // never belongs to a snapshot that 0.3 could write again.
+        let entry = [dir_entry("z")];
         let mut next = sample();
         journal::apply(&mut next.agreed, &entry);
         store.commit(false, None, 0, &entry, &next)?;
-        assert_eq!(std::fs::read(&path)?[7], 1, "still the 0.3 file");
-        assert_eq!(file_store(&path)?.1.saved, Some(next.clone()));
-        // ...until the journal outgrows the snapshot and a compaction writes format 2.
-        store.compact_at = 0;
-        let mut commits = 1;
-        while std::fs::read(&path)?[7] == 1 {
-            store.commit(false, None, 0, &entry, &next)?;
-            commits += 1;
-            assert!(commits < 100, "never compacted");
-        }
         let bytes = std::fs::read(&path)?;
         assert_eq!(bytes[7], SNAPSHOT_VERSION);
         assert_eq!(
-            decode_snapshot(&bytes),
-            Ok(Some((next.clone(), commits - 1)))
+            std::fs::read(journal_file(&path))?,
+            journal::header(&snapshot_id(Some(&bytes)))
         );
-        assert_eq!(std::fs::read(journal_file(&path))?, HEADER);
+        assert_eq!(file_store(&path)?.1.saved, Some(next.clone()));
+        // Then records are appended to it.
+        let more = [dir_entry("y")];
+        journal::apply(&mut next.agreed, &more);
+        store.commit(false, None, 0, &more, &next)?;
+        assert_eq!(std::fs::read(&path)?, bytes, "no compaction");
         assert_eq!(file_store(&path)?.1.saved, Some(next));
         Ok(())
+    }
+
+    #[test]
+    fn a_state_of_the_first_journaled_builds_is_replayed_then_rewritten() -> io::Result<()> {
+        // Format 2 snapshot, format 1 journal with an open lot and a commit after it.
+        let t = [dir_entry("t")];
+        let records = [
+            Record::Intent(intent(&t)),
+            Record::Commit {
+                lot: 0,
+                closes: 0,
+                entries: vec![dir_entry("u")],
+            },
+        ];
+        let disk = MemDisk {
+            snapshot: Some(encode_v2(&sample(), 4)),
+            journal: Some(journal_v1(5, &records)),
+            ..MemDisk::default()
+        };
+        let (mut store, loaded) = reopen(&disk);
+        let mut expected = sample();
+        journal::apply(&mut expected.agreed, &[dir_entry("u")]);
+        assert_eq!(loaded.saved, Some(expected.clone()));
+        assert_eq!(loaded.open.len(), 1);
+        assert_eq!(
+            (loaded.open[0].lot, &loaded.open[0].targets[..]),
+            (5, &t[..])
+        );
+        assert!(store.rebase_pending(), "rewritten in the current formats");
+        // A targeted round (closes nothing): the snapshot written keeps the open lot.
+        store.commit(false, None, 0, &[], &expected).unwrap();
+        let disk = store.into_disk();
+        assert_eq!(disk.snapshot.as_ref().unwrap()[7], SNAPSHOT_VERSION);
+        let (_, again) = reopen(&disk);
+        assert_eq!(again.saved, Some(expected));
+        assert_eq!(again.open, loaded.open);
+        Ok(())
+    }
+
+    #[test]
+    fn a_journal_left_by_a_downgrade_is_not_replayed_on_the_older_snapshot() {
+        // This build: a snapshot and a journal with a committed change.
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let t = [dir_entry("t")];
+        let mut next = sample();
+        journal::apply(&mut next.agreed, &t);
+        let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
+        store.commit(false, Some(lot), 0, &t, &next).unwrap();
+        let disk = store.into_disk();
+        assert_eq!(reopen(&disk).1.saved, Some(next));
+        // Jumelle 0.3 runs (it reads neither file), syncs from scratch and writes its own
+        // snapshot, leaving the journal. Even the same state written again by 0.3 does not
+        // take the journal: it names this build's snapshot.
+        let mut older = sample();
+        older.agreed.files.clear();
+        for state in [older, sample()] {
+            let downgraded = MemDisk {
+                snapshot: Some(encode_v1(&state)),
+                ..disk.clone()
+            };
+            let (store, loaded) = reopen(&downgraded);
+            assert_eq!(
+                loaded.saved,
+                Some(state.clone()),
+                "the journal was replayed"
+            );
+            assert!(loaded.open.is_empty());
+            assert!(loaded.note.is_some_and(|n| n.contains("another snapshot")));
+            assert!(store.rebase_pending());
+            assert!(store.next_seq() > lot, "its numbers still count");
+        }
+        // The same with a journal of format 1 (an unreleased build, then 0.3).
+        let records = [Record::Commit {
+            lot: 0,
+            closes: 0,
+            entries: t.to_vec(),
+        }];
+        let downgraded = MemDisk {
+            snapshot: Some(encode_v1(&sample())),
+            journal: Some(journal_v1(1, &records)),
+            ..MemDisk::default()
+        };
+        let (store, loaded) = reopen(&downgraded);
+        assert_eq!(loaded.saved, Some(sample()));
+        assert!(store.next_seq() > 1);
+        // A journal of format 1 with nothing to replay is fine next to a 0.3 snapshot.
+        let empty = MemDisk {
+            journal: Some(journal_v1(1, &[])),
+            ..downgraded
+        };
+        assert_eq!(reopen(&empty).1.note, None);
+    }
+
+    #[test]
+    fn an_empty_journal_of_format_1_is_rewritten_before_records_follow_it() {
+        // Found by fuzzing: a current snapshot next to a format-1 journal holding no
+        // record (an unreleased build's, cut at a compaction). Records appended after its
+        // header would be ignored at the next read, as a format-1 journal is replayed
+        // only on a format-2 snapshot.
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let disk = MemDisk {
+            journal: Some(journal_v1(1, &[])),
+            ..store.into_disk()
+        };
+        let (mut store, loaded) = reopen(&disk);
+        assert_eq!(loaded.saved, Some(sample()));
+        assert!(store.rebase_pending());
+        let t = [dir_entry("t")];
+        let mut next = sample();
+        journal::apply(&mut next.agreed, &t);
+        let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
+        store.commit(false, Some(lot), 0, &t, &next).unwrap();
+        let disk = store.into_disk();
+        assert_eq!(disk.journal.as_ref().unwrap()[7], journal::VERSION);
+        assert_eq!(reopen(&disk).1.saved, Some(next));
+    }
+
+    #[test]
+    fn open_lots_are_kept_through_compactions_until_a_full_round_closes_them() {
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let t = [dir_entry("t"), ("a.txt".to_owned(), None)];
+        let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
+        // Interrupted. Every later write compacts (a targeted round, then a failed write
+        // forcing a snapshot): the lot stays open in each snapshot.
+        let (mut store, loaded) = reopen(store.disk_mut());
+        assert_eq!(loaded.open.len(), 1);
+        store.compact_at = 0;
+        let u = [dir_entry("u")];
+        let mut next = sample();
+        journal::apply(&mut next.agreed, &u);
+        store.commit(false, None, 0, &u, &next).unwrap();
+        let (_, again) = reopen(store.disk_mut());
+        assert_eq!(again.saved, Some(next.clone()));
+        assert_eq!(again.open, loaded.open);
+        let mut failing = store.clone();
+        failing.disk_mut().crash_in = Some(0);
+        assert!(failing.progress(lot, &u).is_err());
+        failing.commit(false, None, 0, &[], &next).unwrap();
+        let (_, again) = reopen(failing.disk_mut());
+        assert_eq!(
+            again.open, loaded.open,
+            "lost by the snapshot after a failed write"
+        );
+        // A full round recovers it, and closes it in its commit.
+        store.commit(false, None, lot, &[], &next).unwrap();
+        let (_, again) = reopen(store.disk_mut());
+        assert!(again.open.is_empty());
+        // A first sync forgets open lots.
+        let (mut store, _) = reopen(failing.disk_mut());
+        let first = Intent {
+            first: true,
+            ..Intent::default()
+        };
+        store.begin(None, first, &[]).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        assert!(reopen(store.disk_mut()).1.open.is_empty());
+    }
+
+    #[test]
+    fn hostile_open_lots_in_a_snapshot_are_refused() {
+        let lot = |lot: u64| OpenLot {
+            lot,
+            summary: Summary::default(),
+            targets: vec![dir_entry("t")],
+        };
+        let good = encode_snapshot(&sample(), 5, &[lot(2), lot(5)]);
+        assert_eq!(
+            decode_snapshot(&good),
+            Ok(Some(snapshot(sample(), 5, vec![lot(2), lot(5)], 3)))
+        );
+        for bad in [
+            vec![lot(6)],
+            vec![lot(3), lot(3)],
+            vec![lot(4), lot(2)],
+            vec![lot(0)],
+        ] {
+            assert_eq!(
+                Saved::decode(&encode_snapshot(&sample(), 5, &bad)),
+                None,
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
     fn a_newer_format_is_refused_with_a_clear_error() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = state_file(tmp.path(), b"pair");
-        let mut bytes = encode_snapshot(&sample(), 0);
+        let mut bytes = encode_snapshot(&sample(), 0, &[]);
         bytes[7] = SNAPSHOT_VERSION + 1;
         std::fs::write(&path, &bytes)?;
         let err = file_store(&path).expect_err("refused");
@@ -984,8 +1329,8 @@ mod tests {
         std::fs::write(&path, &bytes)?;
         assert!(file_store(&path).is_err());
         // A newer journal next to a readable snapshot.
-        std::fs::write(&path, encode_snapshot(&sample(), 0))?;
-        let mut header = HEADER.to_vec();
+        std::fs::write(&path, encode_snapshot(&sample(), 0, &[]))?;
+        let mut header = journal::HEADER.to_vec();
         header[7] = VERSION + 1;
         std::fs::write(journal_file(&path), header)?;
         let err = file_store(&path).expect_err("refused");
@@ -993,6 +1338,22 @@ mod tests {
             err.to_string().contains("journal written by a newer"),
             "{err}"
         );
+        // A session moved to this folder refuses it too, for each of the three files.
+        assert!(StateStore::open_moved(FileDisk::new(&path)).is_err());
+        let journal = std::fs::read(journal_file(&path))?;
+        std::fs::write(journal_file(&path), journal::HEADER)?;
+        let mut snapshot = encode_snapshot(&sample(), 0, &[]);
+        snapshot[7] = SNAPSHOT_VERSION + 1;
+        std::fs::write(&path, &snapshot)?;
+        assert!(StateStore::open_moved(FileDisk::new(&path)).is_err());
+        std::fs::write(&path, encode_snapshot(&sample(), 0, &[]))?;
+        assert!(StateStore::open_moved(FileDisk::new(&path)).is_ok());
+        let mut decisions = Decisions::default().encode();
+        decisions[7] = crate::decisions::VERSION + 1;
+        std::fs::write(decisions_file(&path), &decisions)?;
+        let err = StateStore::open_moved(FileDisk::new(&path)).expect_err("refused");
+        assert!(err.to_string().contains("decisions file"), "{err}");
+        std::fs::write(journal_file(&path), journal)?;
         // --reset-state starts over without reading them.
         let mut store = StateStore::open_fresh(FileDisk::new(&path))?;
         store.commit(true, None, 0, &[], &sample())?;
@@ -1002,7 +1363,7 @@ mod tests {
 
     #[test]
     fn every_truncation_and_byte_flip_of_a_snapshot_reads_as_no_state() {
-        for bytes in [encode_snapshot(&sample(), 7), encode_v1(&sample())] {
+        for bytes in [encode_snapshot(&sample(), 7, &[]), encode_v1(&sample())] {
             assert!(decode_snapshot(&bytes).unwrap().is_some());
             for len in 0..bytes.len() {
                 assert_eq!(Saved::decode(&bytes[..len]), None, "truncated to {len}");
@@ -1054,7 +1415,7 @@ mod tests {
         put_path(&mut both, "x");
         assert_eq!(Saved::decode(&seal(both)), None);
         // An older, unknown format version.
-        let mut other = encode_snapshot(&sample(), 0);
+        let mut other = encode_snapshot(&sample(), 0, &[]);
         other.truncate(other.len() - 32);
         other[7] = 0;
         assert_eq!(decode_snapshot(&seal(other)), Ok(None));
@@ -1093,7 +1454,7 @@ mod tests {
         let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
         store.commit(true, None, 0, &[], &sample()).unwrap();
         let t = [("t".to_owned(), Some(Entry::Dir))];
-        let lot = store.begin(Some(&sample()), &intent(&t), &[]).unwrap();
+        let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
         // The progress write is cut by a crash at every possible length.
         for tear in 0..40 {
             let mut s = store.clone();
@@ -1160,12 +1521,12 @@ mod tests {
             first: true,
             ..Intent::default()
         };
-        fresh.begin(None, &first, &[]).unwrap();
+        fresh.begin(None, first.clone(), &[]).unwrap();
         let (_, loaded) = reopen(fresh.disk_mut());
         assert_eq!(loaded.saved, None);
         // A rebased store with a state writes a snapshot before its intent.
         let mut moved = StateStore::open_fresh(MemDisk::default()).unwrap();
-        moved.begin(Some(&sample()), &intent(&[]), &[]).unwrap();
+        moved.begin(Some(&sample()), intent(&[]), &[]).unwrap();
         let (_, loaded) = reopen(moved.disk_mut());
         assert_eq!(loaded.saved, Some(sample()));
         assert_eq!(loaded.open.len(), 1);
@@ -1178,7 +1539,7 @@ mod tests {
         let t = [("t".to_owned(), Some(Entry::Dir))];
         let mut lots = Vec::new();
         for _ in 0..2 {
-            let lot = store.begin(Some(&sample()), &intent(&t), &[]).unwrap();
+            let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
             store.commit(false, Some(lot), 0, &[], &sample()).unwrap();
             lots.push(lot);
         }
@@ -1192,7 +1553,7 @@ mod tests {
         let journal = disk.journal.clone().unwrap();
         // Damage the first record's body: the records after it are walked, not lost.
         let mut damaged = disk.clone();
-        damaged.journal.as_mut().unwrap()[HEADER.len() + 40] ^= 1;
+        damaged.journal.as_mut().unwrap()[journal::HEADER_LEN + 40] ^= 1;
         let (mut again, loaded) = reopen(&damaged);
         assert!(loaded.note.is_some());
         let last = *lots.last().unwrap();
@@ -1203,7 +1564,7 @@ mod tests {
         );
         // The skipped numbers are written down in a snapshot before anything else, so
         // that the next records read back.
-        let lot = again.begin(Some(&sample()), &intent(&[]), &[]).unwrap();
+        let lot = again.begin(Some(&sample()), intent(&[]), &[]).unwrap();
         assert!(lot > last + 1);
         let t = [("u".to_owned(), None)];
         again.commit(false, Some(lot), 0, &t, &sample()).unwrap();
@@ -1222,7 +1583,7 @@ mod tests {
             first: true,
             ..Intent::default()
         };
-        assert_eq!(store.begin(None, &first, &[]).unwrap(), 1);
+        assert_eq!(store.begin(None, first.clone(), &[]).unwrap(), 1);
         // The next session's intent is cut by a crash at every length: lot 1 is never
         // handed out again.
         for tear in 0..60 {
@@ -1230,9 +1591,12 @@ mod tests {
             assert_eq!(loaded.saved, None);
             next.disk_mut().crash_in = Some(0);
             next.disk_mut().tear = tear;
-            assert!(next.begin(None, &first, &[]).is_err());
+            assert!(next.begin(None, first.clone(), &[]).is_err());
             let (mut third, _) = reopen(next.disk_mut());
-            assert!(third.begin(None, &first, &[]).unwrap() > 1, "tear {tear}");
+            assert!(
+                third.begin(None, first.clone(), &[]).unwrap() > 1,
+                "tear {tear}"
+            );
         }
     }
 
@@ -1240,22 +1604,29 @@ mod tests {
     fn a_snapshot_numbered_out_of_range_is_damage() {
         for seq in [journal::MAX_SEQ + 1, u64::MAX] {
             let disk = MemDisk {
-                snapshot: Some(encode_snapshot(&sample(), seq)),
+                snapshot: Some(encode_snapshot(&sample(), seq, &[])),
                 ..MemDisk::default()
             };
             let (mut store, loaded) = reopen(&disk);
             assert_eq!(loaded.saved, None);
             assert!(loaded.note.is_some());
-            store.begin(None, &Intent::default(), &[]).unwrap();
+            store.begin(None, Intent::default(), &[]).unwrap();
         }
         // The largest number accepted still leaves room for the next one.
         let disk = MemDisk {
-            snapshot: Some(encode_snapshot(&sample(), journal::MAX_SEQ)),
+            snapshot: Some(encode_snapshot(&sample(), journal::MAX_SEQ, &[])),
             ..MemDisk::default()
         };
-        let (store, loaded) = reopen(&disk);
+        let (mut store, loaded) = reopen(&disk);
         assert_eq!(loaded.saved, Some(sample()));
         assert_eq!(store.next_seq(), journal::MAX_SEQ + 1);
+        // No record may take a number the decoder would read as damage: the round is
+        // refused, and the state on disk is untouched.
+        let err = store.begin(Some(&sample()), intent(&[]), &[]).unwrap_err();
+        assert!(err.to_string().contains("every sequence number"), "{err}");
+        let (again, loaded) = reopen(&store.into_disk());
+        assert_eq!(loaded.saved, Some(sample()));
+        assert_eq!(again.next_seq(), journal::MAX_SEQ + 1);
     }
 
     #[test]
@@ -1268,14 +1639,14 @@ mod tests {
         store.save_decisions(&decisions).unwrap();
         // The journal is lost (an outside truncation): the decisions file still knows.
         let mut disk = store.into_disk();
-        disk.journal = Some(HEADER.to_vec());
+        disk.journal = Some(journal::header(&snapshot_id(disk.snapshot.as_deref())).to_vec());
         let (mut again, loaded) = reopen(&disk);
         assert_eq!(loaded.saved, Some(sample()));
         assert!(again.next_seq() <= *lots.last().unwrap());
         let (found, dirty) = again.load_decisions(true).unwrap();
         assert_eq!((found, dirty), (decisions.clone(), false));
         assert_eq!(again.next_seq(), 41);
-        let lot = again.begin(Some(&sample()), &intent(&[]), &[]).unwrap();
+        let lot = again.begin(Some(&sample()), intent(&[]), &[]).unwrap();
         assert_eq!(lot, 41);
         again.commit(false, Some(lot), 0, &[], &sample()).unwrap();
         let (mut third, loaded) = reopen(&again.into_disk());
