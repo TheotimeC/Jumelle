@@ -251,7 +251,8 @@ pub(crate) struct HeldRound {
 /// for the deletions it held. A lot `jumelle repair` held (pinned) keeps every deletion
 /// the round did not apply and whose path both sides still hold as held (`now` gives
 /// what both scans found at a path; a path outside the round's scope or held unreadable
-/// counts as unchanged, see [`Decided::covers`]): a targeted round, a mode that does not
+/// counts as unchanged, see [`Decided::covers`]), or that is still queued on a side the
+/// mode does not write (as [`held_change`] keeps any lot): a targeted round, a mode that does not
 /// write that side, a round whose plan for the path changed with its mode, or an
 /// `--allow-mass-delete` round that did not delete it neither applies nor forgets such a
 /// deletion. The new lot then holds those deletions with the round's own, and stays
@@ -274,8 +275,14 @@ pub(crate) fn held_round(
             };
             displaced.iter().any(|d| d.path == p.path)
         };
+        let queued = |p: &HeldPath| {
+            !direction.allows(p.side)
+                && (actions.queued)
+                    .binary_search_by(|(side, path)| (*side, path.as_str()).cmp(&p.key()))
+                    .is_ok()
+        };
         for p in &lot.paths {
-            let waiting = !decided.covers(&p.path) || now(&p.path) == p.states;
+            let waiting = !decided.covers(&p.path) || now(&p.path) == p.states || queued(p);
             if waiting
                 && !deleted(p)
                 && let Err(at) = paths.binary_search_by(|h| h.key().cmp(&p.key()))
