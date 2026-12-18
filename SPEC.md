@@ -568,7 +568,11 @@ The path guard, used for every write, rename, trash and conflict placement:
 > the snapshot includes, which are skipped. A first sync's intent makes the replayed state
 > "none" (an interrupted first sync starts over) and its commit is a snapshot. A snapshot
 > or journal of a newer format is an error (exit code 2); a damaged snapshot reads as no
-> state.
+> state. Measured cost
+> ([docs/measurements/2026-12-18-journal.md](docs/measurements/2026-12-18-journal.md)):
+> within noise everywhere except rounds applying thousands of Windows-side operations
+> (+21 % for 5 000 moves), caused by the intent's flush preceding them; options are in
+> ADR 0016.
 
 ---
 
