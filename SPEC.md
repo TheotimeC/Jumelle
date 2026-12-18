@@ -269,6 +269,24 @@ Rules:
 - Stopping either way does a final flush and refuses to report success if paths remain
   unpublished (exit code 1).
 
+> IPC (as built, ADR 0019, `jumelle::ipc`; the daemon and CLI that use it come next).
+> The pipe's descriptor is `O:<SID>D:P(A;;GA;;;<SID>)S:(ML;;NWNR;;;ME)` (`HI` when the
+> daemon runs elevated): the user only, no SYSTEM, and lower-integrity processes of the
+> same user can neither read nor write it. The first instance uses
+> `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a daemon never joins a name someone else holds;
+> remote clients are rejected; a listening instance always exists while it runs. The
+> client checks the server process (same user, integrity at least `min(own, medium)`) and
+> the pipe object's owner and label before sending anything, and connects with
+> identification-only impersonation; the server checks each client's token (same user, at
+> least its own level). Frames: magic `JUMLIPC1`, then `u32` length + JSON, at most 1 MiB,
+> a hello each way (IPC protocol and jumelle version), then one request per reply.
+> Requests: `ping`, `status`, `flush`, `checkpoint`, `pull-now`, `set-mode`,
+> `session-add|remove|list`, `take-over`, `resolve`, `approve`, `stop`; replies carry the
+> exit class (0/1/2), a machine-readable kind, a message and an opaque JSON body. Another
+> version is served `ping` and `stop` only, with a message to restart the daemon. Every
+> read and write has a deadline; at most 16 clients are served at once (more are told
+> busy). With no daemon, the CLI works locally; elsewhere than Windows there never is one.
+
 ---
 
 ## 6. Transports
