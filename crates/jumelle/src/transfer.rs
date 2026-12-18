@@ -3,7 +3,7 @@
 use crate::trace::trace;
 use crate::{
     Durability, SkipReason,
-    publish::{Incoming, Published, Publisher},
+    publish::{Incoming, Published, Publisher, open_file_budget},
     scan::MAX_PATH,
     tree::{Tree, Version, lock},
     wire::{CHUNK, FileEnd, Frame, FrameReader, SharedWriter, invalid},
@@ -252,10 +252,13 @@ pub(crate) fn receive_files(
 
     let (jobs, queue) = mpsc::sync_channel::<Job>(workers.max(1) * 4);
     let queue = Mutex::new(queue);
+    // Every pending file of a durable batch holds a descriptor: keep all the writers'
+    // batches within a quarter of what the process may open.
+    let max_pending = open_file_budget() / 4 / (workers.max(1) + 1);
     std::thread::scope(|scope| -> io::Result<()> {
         for _ in 0..workers.max(1) {
             scope.spawn(|| {
-                let mut publisher = Publisher::new(durability);
+                let mut publisher = Publisher::with_max_pending(durability, max_pending);
                 loop {
                     let job = lock(&queue).recv();
                     match job {
@@ -269,7 +272,7 @@ pub(crate) fn receive_files(
             });
         }
 
-        let mut large = Publisher::new(durability);
+        let mut large = Publisher::with_max_pending(durability, max_pending);
         let result = (|| -> io::Result<()> {
             for (index, (path, version)) in items.iter().enumerate() {
                 if index % 256 == 0 {
@@ -303,10 +306,10 @@ pub(crate) fn receive_files(
                             hasher.update(chunk);
                             if small {
                                 data.extend_from_slice(chunk);
-                            } else if let Some(Ok(f)) = &mut file {
-                                if let Err(e) = f.write_all(chunk) {
-                                    file = Some(Err(e));
-                                }
+                            } else if let Some(Ok(f)) = &mut file
+                                && let Err(e) = f.write_all(chunk)
+                            {
+                                file = Some(Err(e));
                             }
                         }
                         Some(Frame::End(end)) => break end,

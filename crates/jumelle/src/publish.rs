@@ -22,6 +22,8 @@ use std::{io, sync::Arc};
 const BATCH_FILES: usize = 256;
 const BATCH_BYTES: u64 = 64 << 20;
 
+pub(crate) use imp::open_file_budget;
+
 fn temp_name() -> io::Result<String> {
     let bytes: [u8; 8] = random()?;
     Ok(format!("{TEMP_PREFIX}{:016x}", u64::from_le_bytes(bytes)))
@@ -35,14 +37,24 @@ pub(crate) struct Publisher {
     durability: Durability,
     pending: Vec<(usize, Incoming)>,
     pending_bytes: u64,
+    /// Most files kept open while a batch fills: each pending file holds a descriptor.
+    max_pending: usize,
 }
 
 impl Publisher {
+    #[cfg(test)]
     pub fn new(durability: Durability) -> Self {
+        Self::with_max_pending(durability, BATCH_FILES)
+    }
+
+    /// A publisher whose batches hold at most `max_pending` files (at least one), so
+    /// that many publishers together stay within the process's open-file limit.
+    pub fn with_max_pending(durability: Durability, max_pending: usize) -> Self {
         Self {
             durability,
             pending: Vec::new(),
             pending_bytes: 0,
+            max_pending: max_pending.clamp(1, BATCH_FILES),
         }
     }
 
@@ -55,7 +67,7 @@ impl Publisher {
         }
         self.pending_bytes += file.written;
         self.pending.push((id, file));
-        if self.pending.len() >= BATCH_FILES || self.pending_bytes >= BATCH_BYTES {
+        if self.pending.len() >= self.max_pending || self.pending_bytes >= BATCH_BYTES {
             self.flush()
         } else {
             Vec::new()
@@ -66,6 +78,16 @@ impl Publisher {
     pub fn flush(&mut self) -> Published {
         let batch = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
+        // One file (a tree identity, a restore, the last of a round) is flushed on its
+        // own: a `syncfs` would also write back everything else the filesystem holds
+        // dirty, such as files another program has just written (measured: 1.6 s for a
+        // 256 MiB file written just before the first sync).
+        if batch.len() == 1 {
+            return batch
+                .into_iter()
+                .map(|(id, f)| (id, f.publish(self.durability)))
+                .collect();
+        }
         let Some((_, first)) = batch.first() else {
             return Vec::new();
         };
@@ -96,6 +118,28 @@ mod imp {
 
     /// Durable publication is batched with `syncfs`.
     pub(super) const BATCHED: bool = true;
+
+    /// How many files this process may keep open. The soft limit is first raised to the
+    /// hard limit (capped at 2^20): many systems start processes at 1 024, which a peer
+    /// holding a batch of pending files per writer, plus folder handles, can exceed.
+    pub(crate) fn open_file_budget() -> usize {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            let limit = getrlimit(Resource::Nofile);
+            let wanted = limit.maximum.unwrap_or(1 << 20).min(1 << 20);
+            if limit.current.is_some_and(|c| c < wanted) {
+                let raised = Rlimit {
+                    current: Some(wanted),
+                    maximum: limit.maximum,
+                };
+                if setrlimit(Resource::Nofile, raised).is_ok() {
+                    return wanted as usize;
+                }
+            }
+            limit.current.map_or(1 << 20, |c| c.min(1 << 20) as usize)
+        })
+    }
 
     /// A file being received. Dropping it without publishing discards it.
     pub(crate) struct Incoming {
@@ -229,6 +273,11 @@ mod imp {
 
     /// Each file is flushed on its own handle; parallel workers hide the latency.
     pub(super) const BATCHED: bool = false;
+
+    /// Windows has no small per-process handle limit (about 16 million).
+    pub(crate) fn open_file_budget() -> usize {
+        1 << 20
+    }
 
     /// A file being received. Dropping it without publishing discards it.
     pub(crate) struct Incoming {
@@ -390,6 +439,28 @@ mod tests {
             drop(c);
             assert_eq!(names(tmp.path()), ["a.txt", "b.txt"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_small_budget_bounds_the_files_a_durable_batch_keeps_open() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = Arc::new(Dir::open_ambient_dir(tmp.path(), ambient_authority())?);
+        let mut publisher = Publisher::with_max_pending(Durability::Durable, 3);
+        let mut published = 0;
+        for i in 0..7 {
+            let mut f = Incoming::begin(&dir, &format!("f{i}"))?;
+            f.write_all(b"x")?;
+            published += publisher.commit(i, f).len();
+            assert!(
+                i + 1 - published <= 3,
+                "{} files pending",
+                i + 1 - published
+            );
+        }
+        published += publisher.flush().len();
+        assert_eq!(published, 7);
+        assert_eq!(names(tmp.path()).len(), 7);
         Ok(())
     }
 }

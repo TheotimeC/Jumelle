@@ -21,7 +21,7 @@ use std::{
 };
 
 /// Content identity of a file: size and BLAKE3 hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Version {
     pub len: u64,
     pub hash: [u8; 32],
@@ -71,6 +71,8 @@ pub(crate) struct Tree {
     root: Arc<Dir>,
     /// Directories already resolved (and verified) during this round.
     dirs: Mutex<HashMap<String, Arc<Dir>>>,
+    /// Most directory handles kept in `dirs`: each one is an open descriptor.
+    max_dirs: usize,
     /// Names listed in a directory, used to verify on-disk spelling (Windows).
     #[cfg(windows)]
     listings: Mutex<HashMap<String, Arc<std::collections::HashSet<std::ffi::OsString>>>>,
@@ -120,6 +122,7 @@ impl Tree {
         Ok(Self {
             root: Arc::new(dir),
             dirs: Mutex::default(),
+            max_dirs: (crate::publish::open_file_budget() / 4).max(64),
             #[cfg(windows)]
             listings: Mutex::default(),
         })
@@ -135,6 +138,16 @@ impl Tree {
         lock(&self.dirs).clear();
         #[cfg(windows)]
         lock(&self.listings).clear();
+    }
+
+    /// Forgets the resolved directory `path` and everything below it, so that no handle
+    /// of ours keeps it open: Windows refuses to delete a folder that is open.
+    pub fn forget(&self, path: &str) {
+        let below = format!("{path}/");
+        let gone = |key: &String| key == path || key.starts_with(&below);
+        lock(&self.dirs).retain(|key, _| !gone(key));
+        #[cfg(windows)]
+        lock(&self.listings).retain(|key, _| !gone(key));
     }
 
     /// Resolves the directory `path` (`""` is the root), creating missing components
@@ -169,7 +182,13 @@ impl Tree {
         #[cfg(windows)]
         self.verify_spelling(parent_path, &parent, name)?;
         let dir = Arc::new(dir);
-        lock(&self.dirs).insert(path.to_owned(), dir.clone());
+        let mut dirs = lock(&self.dirs);
+        if dirs.len() >= self.max_dirs {
+            // Over budget: start again. Handles in use stay valid (they are shared), and
+            // forgotten directories are resolved again on demand.
+            dirs.clear();
+        }
+        dirs.insert(path.to_owned(), dir.clone());
         Ok(dir)
     }
 

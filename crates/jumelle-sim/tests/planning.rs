@@ -1,5 +1,5 @@
+use jumelle_core::{path::TreePath, planner::*, reconcile::*};
 use std::collections::BTreeMap;
-use twinsync_core::{path::TreePath, planner::*, reconcile::*};
 
 #[test]
 fn deletion_requires_identity_direction_and_approval() {

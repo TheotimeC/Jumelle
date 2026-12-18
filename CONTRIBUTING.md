@@ -5,7 +5,14 @@ rules that keep Jumelle safe, and [SPEC.md](SPEC.md) is the design.
 
 ## Setup
 
-- Rust stable (1.87 or newer): `rustup update`
+- Rust stable: `rustup update`. The minimum supported version (MSRV) is **1.88**
+  (`rust-version` in `Cargo.toml`, required by `ignore` 0.4.30); CI checks it in the
+  `msrv` job. To check locally:
+  `rustup toolchain install 1.88 --profile minimal` then
+  `cargo +1.88 check --locked --workspace --all-targets`. When you raise it, update
+  `Cargo.toml`, the `msrv` job in `.github/workflows/ci.yml`, the README badge and the
+  CHANGELOG together. Clippy follows the MSRV (it suggests let-chains and `as_chunks`
+  from 1.88 on).
 - For the Linux peer: `rustup target add x86_64-unknown-linux-musl` (no C toolchain
   needed: `rust-lld` links it, see `.cargo/config.toml`)
 - For the real Windows ↔ WSL tests: Windows with WSL 2 and a distribution (Ubuntu by
@@ -27,22 +34,64 @@ behaviour tests there first.
 
 ### Linux tests from a Windows machine
 
-Cross-compile the test binaries and run them inside WSL:
+Cross-compile the test binaries and run them inside WSL, from an ext4 folder (not
+`/tmp`, which is often a tmpfs, and not `/mnt/c`):
 
 ```powershell
-cargo test -p jumelle --target x86_64-unknown-linux-musl --no-run
-# then, for each printed test executable:
-wsl --cd /tmp --exec /mnt/c/path/to/Jumelle/target/x86_64-unknown-linux-musl/debug/.../local-<hash>
+cargo test --workspace --target x86_64-unknown-linux-musl --no-run
+# copy each printed executable to e.g. /var/tmp/jt in WSL, then run it there:
+wsl -d Ubuntu --cd /var/tmp/jt -- env TMPDIR=/var/tmp/jt/tmp ./local-<hash>
+```
+
+The `jumelle-sparse-lab` tests also need `SPARSE_LAB_EXE` set to the cross-compiled
+`sparse-lab` binary. From Git Bash, set `MSYS_NO_PATHCONV=1` so Linux paths are not
+rewritten.
+
+### Simulation
+
+`crates/jumelle/src/reconcile_sim.rs` runs the reconcile and apply logic against a model
+of both sides (moves, case changes, excluded entries, faults) and checks the invariants
+after every round. A fixed seed set runs with `cargo test`; for a long run:
+
+```sh
+JUMELLE_RECONCILE_SEEDS=2000 cargo test --release -p jumelle --lib reconcile_sim_long -- --ignored
+```
+
+A failing seed is printed; replay it with `JUMELLE_RECONCILE_SEED=<seed>`. Any change to
+`reconcile`, `settle`, `apply` or `state` needs coverage there.
+
+### Fuzzing
+
+Targets live in `fuzz/` (cargo-fuzz, nightly): `proto_decode`, `path_parse`, and through
+the `fuzzing` feature of `jumelle`, `peer_round` (a full or scoped round as the
+controller decodes it), `peer_restore`, `peer_idle` and `saved_files` (state and hash
+cache decoders).
+
+```sh
+cargo +nightly fuzz run peer_round                 # needs `cargo install cargo-fuzz`
+cargo check --manifest-path fuzz/Cargo.toml --bins # builds the targets on stable
+cargo test -p jumelle --features fuzzing --lib fuzzing   # sanity run of the entry points
 ```
 
 ### Real Windows ↔ WSL tests
 
+Run them from **PowerShell** on Windows (not from inside WSL, and not from Git Bash,
+which rewrites `/home/...` paths). CI cannot run them: they need WSL.
+
 ```powershell
 cargo peer
 cargo run -p jumelle-cli -- install-peer --from target\x86_64-unknown-linux-musl\release\jumelle-peer
-$env:JUMELLE_TEST_PEER = '/home/<you>/.local/bin/jumelle-peer'   # absolute path
+$env:JUMELLE_TEST_PEER = '/home/<you>/.local/bin/jumelle-peer'   # absolute Linux path
+$env:JUMELLE_TEST_DISTRO = 'Ubuntu'   # distribution to use; default Ubuntu (not docker-desktop)
 cargo test --release -p jumelle --test wsl -- --ignored --test-threads=2
 ```
+
+Pass the same distribution to `install-peer` (`--distro`) as to `JUMELLE_TEST_DISTRO`.
+
+`watch` has its own real-WSL test (`watch_follows_changes_through_real_wsl_both_ways`) in the
+same suite. The targeted-round simulation (`watch_sim.rs`) runs 6 seeds by default; use
+`JUMELLE_SIM_SEEDS=200 cargo test -p jumelle --lib sim::` for more, or
+`JUMELLE_SIM_SEED=<seed>` to replay one.
 
 Add `--skip file_size_boundary --skip excessive_entry_count` for a quick run: those two
 move 2 GiB each way and create 100 001 files.
@@ -52,11 +101,26 @@ move 2 GiB each way and create 100 001 files.
 ```powershell
 cargo build --release -p jumelle-bench
 .\target\release\jumelle-bench.exe --peer /home/<you>/.local/bin/jumelle-peer --runs 3
+.\target\release\jumelle-bench.exe --peer ... --state --scenario rename_on_wsl,delete_on_wsl
 ```
+
+`--state` measures with the agreed state saved between syncs, like the CLI; the
+`rename_*` and `delete_*` scenarios always use it.
 
 Each run prints a canary (fixed CPU and I/O tasks). Compare two runs only when their
 canaries are within 1.5× of each other, and use the median of at least three runs. Commit
 results under `docs/measurements/` with the machine description.
+
+Stress tests and the comparison with tar, robocopy, rsync and cp (Windows only; slow: the
+full set takes about an hour and needs ~10 GiB free on both sides):
+
+```powershell
+.\target\release\jumelle-stress.exe --peer /home/<you>/.local/bin/jumelle-peer all
+.\target\release\jumelle-stress.exe --peer ... --scale 10000,50000 --runs 1 scale compare
+```
+
+Suites: `scale`, `wide`, `deep`, `huge`, `churn`, `hostile`, `compare`. Results go to
+stdout, or to a Markdown file with `--out`.
 
 ## Pull requests
 
@@ -69,5 +133,6 @@ results under `docs/measurements/` with the machine description.
    benchmark numbers when performance is involved.
 5. A design change gets an ADR in `docs/adr/` and a SPEC update in the same PR.
 
-Changing the wire format requires bumping `wire::MAGIC`/`PROTOCOL` so mismatched peers are
-detected.
+Changing the wire format requires bumping `wire::MAGIC`/`PROTOCOL` (currently
+`JUMELLE4`, protocol 4) so mismatched peers are detected, and a CHANGELOG line telling
+users to run `jumelle install-peer`.

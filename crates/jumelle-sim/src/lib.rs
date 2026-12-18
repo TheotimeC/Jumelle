@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use twinsync_core::{path::TreePath, reconcile::*};
-    use twinsync_fs::MemoryTree;
+    use jumelle_core::{path::TreePath, reconcile::*};
+    use jumelle_fs::MemoryTree;
 
     #[test]
     fn exhaustive_single_path_cycles() {

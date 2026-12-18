@@ -1,8 +1,8 @@
-use twinsync_core::{
+use jumelle_core::{
     path::TreePath,
     reconcile::{Disposition, Entry},
 };
-use twinsync_fs::{ApplyError, MemoryTree};
+use jumelle_fs::{ApplyError, MemoryTree};
 
 #[test]
 fn editor_save_before_overwrite_or_deletion() {

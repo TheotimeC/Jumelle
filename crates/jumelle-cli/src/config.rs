@@ -1,7 +1,10 @@
 //! `jumelle.toml` and command-line flags, merged into one configuration.
 
 use clap::{Args, ValueEnum};
-use jumelle::{Direction, Durability, FolderPair, SyncOptions, SyncReport, Transport};
+use jumelle::{
+    ConflictPolicy, Direction, Durability, FolderPair, SyncOptions, SyncReport, Transport,
+    WatchOptions,
+};
 use serde::Deserialize;
 use std::{
     io,
@@ -14,10 +17,13 @@ pub const DEFAULT_PEER: &str = "~/.local/bin/jumelle-peer";
 
 #[derive(Args, Clone, Default)]
 pub struct SyncArgs {
-    /// Windows folder (overrides `windows` in the config).
+    /// Windows folder (overrides `windows` in the config). With --wsl, defaults to the current directory.
     pub windows: Option<PathBuf>,
     /// Linux folder: absolute or ~/... (overrides `linux`).
     pub linux: Option<String>,
+    /// WSL project folder, e.g. ~/app. Use instead of the Linux positional argument.
+    #[arg(long, value_name = "PATH", conflicts_with = "linux")]
+    pub wsl: Option<String>,
     /// Config file (default: ./jumelle.toml if it exists).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
@@ -30,16 +36,29 @@ pub struct SyncArgs {
     /// Transport between Windows and WSL.
     #[arg(long, value_enum)]
     pub transport: Option<TransportArg>,
-    /// Copy only in one direction.
+    /// Apply changes in one direction only; the other side's changes wait.
     #[arg(long, value_enum)]
     pub direction: Option<DirectionArg>,
+    /// How a file changed differently on both sides is decided. The losing version is
+    /// kept in `.jumelle/conflicts/` of its side [default: alpha-wins].
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub conflicts: Option<ConflictsArg>,
+    /// Forget what both folders held at the last sync: copy what each side lacks, delete
+    /// nothing, report different contents. Needed after a folder was replaced or
+    /// re-created (tree identity error).
+    #[arg(long)]
+    pub reset_state: bool,
+    /// Apply deletions even if there are more than the mass-deletion limit
+    /// (`mass-delete` in jumelle.toml) for this run.
+    #[arg(long)]
+    pub allow_mass_delete: bool,
     /// Exclude paths (gitignore syntax); repeatable. Added to the config's list.
     #[arg(short, long = "ignore", value_name = "PATTERN")]
     pub ignore: Vec<String>,
     /// Skip the flushes that make copies survive a power loss (much faster on Windows).
     #[arg(long)]
     pub fast: bool,
-    /// Show what would be copied, copy nothing.
+    /// Show what would be copied, deleted and resolved; change nothing.
     #[arg(short = 'n', long)]
     pub dry_run: bool,
     /// Skip files larger than this (e.g. 500MiB, 2GiB).
@@ -51,6 +70,9 @@ pub struct SyncArgs {
     /// Threads per side for hashing and writing.
     #[arg(long)]
     pub workers: Option<usize>,
+    /// Do not keep the Windows hash cache between runs: hash every Windows file again.
+    #[arg(long)]
+    pub no_hash_cache: bool,
     /// Print the report as JSON.
     #[arg(long)]
     pub json: bool,
@@ -77,6 +99,25 @@ pub enum DirectionArg {
     ToWindows,
 }
 
+#[derive(Clone, Copy, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictsArg {
+    /// Windows' version wins; the WSL version is kept in WSL's .jumelle/conflicts.
+    AlphaWins,
+    /// WSL's version wins; the Windows version is kept in Windows' .jumelle/conflicts.
+    BetaWins,
+    /// Change nothing; report the path until one side changes it.
+    Freeze,
+}
+
+/// The `mass-delete` table of `jumelle.toml`.
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct MassDeleteConfig {
+    count: Option<usize>,
+    fraction: Option<f64>,
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DurabilityArg {
@@ -94,6 +135,8 @@ struct Config {
     peer: Option<String>,
     transport: Option<TransportArg>,
     direction: Option<DirectionArg>,
+    conflicts: Option<ConflictsArg>,
+    mass_delete: Option<MassDeleteConfig>,
     durability: Option<DurabilityArg>,
     #[serde(default)]
     ignore: Vec<String>,
@@ -103,12 +146,30 @@ struct Config {
     max_entries: Option<usize>,
     workers: Option<usize>,
     idle_timeout: Option<String>,
+    /// Keep the Windows hash cache between runs (default true).
+    hash_cache: Option<bool>,
+    #[serde(default)]
+    watch: WatchConfig,
+}
+
+/// The `[watch]` table of `jumelle.toml`.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct WatchConfig {
+    /// Use change notifications (default true).
+    events: Option<bool>,
+    debounce: Option<String>,
+    max_delay: Option<String>,
+    rescan: Option<String>,
+    interval: Option<String>,
 }
 
 pub struct Resolved {
     pub pair: FolderPair,
     pub transport: Transport,
     pub options: SyncOptions,
+    /// Watch settings from the config file; flags of `jumelle watch` come on top.
+    pub watch: WatchOptions,
     pub json: bool,
     pub verbose: bool,
     pub quiet: bool,
@@ -131,6 +192,17 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
         None if Path::new(CONFIG_FILE).is_file() => (load(Path::new(CONFIG_FILE))?, None),
         None => (Config::default(), None),
     };
+    let linux = args
+        .wsl
+        .clone()
+        .or_else(|| args.linux.clone())
+        .or(config.linux)
+        .ok_or_else(|| {
+            invalid(
+                "specify the WSL project folder with --wsl '~/app' or set linux in jumelle.toml"
+                    .into(),
+            )
+        })?;
     let windows = match (&args.windows, &config.windows) {
         (Some(w), _) => w.clone(),
         // Relative paths in a config file are relative to that file.
@@ -138,19 +210,13 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
             Some(dir) if w.is_relative() => dir.join(w),
             _ => w.clone(),
         },
+        (None, None) if args.wsl.is_some() => std::env::current_dir()?,
         (None, None) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no Windows folder: pass one (jumelle sync C:\\path ~/path) or run `jumelle init`",
+            return Err(invalid(
+                "specify the Windows folder, set windows in jumelle.toml, or use --wsl '~/app' from the Windows project folder".into(),
             ));
         }
     };
-    let linux = args.linux.clone().or(config.linux).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no Linux folder: pass one (jumelle sync C:\\path ~/path) or set `linux` in jumelle.toml",
-        )
-    })?;
     let pair = FolderPair {
         windows_root: std::path::absolute(windows)?,
         distribution: args.distro.clone().or(config.distro).unwrap_or_default(),
@@ -165,10 +231,18 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
         Some(TransportArg::Tcp) => Transport::LocalTcp,
         _ => Transport::WslStdio,
     };
+    // The WSL side is untrusted: a `jumelle.toml` it writes must never reach Windows, where
+    // the next run could read it (it chooses the program started in WSL).
     let mut options = SyncOptions::default()
         .ignore(config.ignore)
         .ignore(args.ignore.iter().cloned())
+        .protect([CONFIG_FILE])
         .dry_run(args.dry_run);
+    if let Some(path) = &args.config
+        && let Some(inside) = relative_to(&std::path::absolute(path)?, &pair.windows_root)
+    {
+        options = options.protect_path(&inside);
+    }
     if let Some(file) = config.ignore_file {
         options = options.ignore_file((!file.is_empty()).then_some(file.as_str()));
     }
@@ -179,6 +253,23 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
             DirectionArg::ToWindows => Direction::ToWindows,
         });
     }
+    options = options.conflicts(match args.conflicts.or(config.conflicts) {
+        None | Some(ConflictsArg::AlphaWins) => ConflictPolicy::AlphaWins,
+        Some(ConflictsArg::BetaWins) => ConflictPolicy::BetaWins,
+        Some(ConflictsArg::Freeze) => ConflictPolicy::Freeze,
+    });
+    let mass = config.mass_delete.unwrap_or_default();
+    let fraction = mass.fraction.unwrap_or(0.2);
+    if !(0.0..=1.0).contains(&fraction) {
+        return Err(invalid(format!(
+            "mass-delete.fraction must be between 0 and 1, not {fraction}"
+        )));
+    }
+    options = options
+        .mass_delete(mass.count.unwrap_or(1000), fraction)
+        .allow_mass_delete(args.allow_mass_delete)
+        .reset_state(args.reset_state)
+        .state_dir(local_dir("state"));
     let fast = args.fast || matches!(config.durability, Some(DurabilityArg::Fast));
     options = options.durability(if fast {
         Durability::Fast
@@ -199,6 +290,9 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
     if let Some(n) = args.workers.or(config.workers) {
         options = options.workers(n);
     }
+    if !args.no_hash_cache && config.hash_cache != Some(false) {
+        options = options.hash_cache_dir(local_dir("hash-cache"));
+    }
     if let Some(text) = &config.idle_timeout {
         let timeout = match text.as_str() {
             "none" | "never" => None,
@@ -206,14 +300,64 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
         };
         options = options.idle_timeout(timeout);
     }
+    let mut watch = WatchOptions::default();
+    let w = &config.watch;
+    let time = |text: &Option<String>| -> io::Result<Option<Duration>> {
+        text.as_deref()
+            .map(|t| parse_duration(t).map_err(invalid))
+            .transpose()
+    };
+    if let Some(events) = w.events {
+        watch.events = events;
+    }
+    if let Some(d) = time(&w.debounce)? {
+        watch.debounce = d;
+    }
+    if let Some(d) = time(&w.max_delay)? {
+        watch.max_delay = d;
+    }
+    if let Some(d) = time(&w.interval)? {
+        watch.poll_interval = d;
+    }
+    if let Some(text) = &w.rescan {
+        watch.rescan = parse_rescan(text).map_err(invalid)?;
+    }
     Ok(Resolved {
         pair,
         transport,
         options,
+        watch,
         json: args.json,
         verbose: args.verbose,
         quiet: args.quiet,
     })
+}
+
+/// A folder of Jumelle's own: `%LOCALAPPDATA%\jumelle\<name>` on Windows (`hash-cache`,
+/// `state`), the XDG cache folder elsewhere. Never inside a synced folder.
+fn local_dir(name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("jumelle").join(name))
+}
+
+/// `path` relative to `root`, `/`-separated, if it is inside it. Components are compared
+/// case-insensitively, as Windows does.
+fn relative_to(path: &Path, root: &Path) -> Option<String> {
+    let mut rest = path.components();
+    for want in root.components() {
+        let got = rest.next()?;
+        let upper = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().to_uppercase();
+        if upper(got) != upper(want) {
+            return None;
+        }
+    }
+    let parts: Vec<String> = rest
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn invalid(message: String) -> io::Error {
@@ -265,6 +409,15 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
     Duration::try_from_secs_f64(seconds).map_err(|_| format!("duration out of range: {text:?}"))
 }
 
+/// `5m`, or `never`/`none`/`0` for no periodic rescan.
+pub fn parse_rescan(text: &str) -> Result<Option<Duration>, String> {
+    if matches!(text.trim(), "never" | "none") {
+        return Ok(None);
+    }
+    let d = parse_duration(text)?;
+    Ok((!d.is_zero()).then_some(d))
+}
+
 /// A TOML basic string holding `text`.
 fn toml_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -291,8 +444,16 @@ pub fn report_json(r: &SyncReport) -> String {
         "bytes_to_wsl": r.bytes_to_wsl,
         "windows_files": r.windows_files,
         "wsl_files": r.wsl_files,
+        "targeted": r.targeted,
         "elapsed_ms": r.elapsed.as_millis() as u64,
         "copied": r.copied,
+        "deleted_windows": r.deleted_windows,
+        "deleted_wsl": r.deleted_wsl,
+        "deleted": r.deleted,
+        "resolved": r.resolved,
+        "moved_windows": r.moved_windows,
+        "moved_wsl": r.moved_wsl,
+        "moved": r.moved,
         "conflicts": r.conflicts,
         "skipped": r.skipped,
     });
@@ -308,11 +469,15 @@ linux = {linux}
 # peer = "~/.local/bin/jumelle-peer"     # where `jumelle install-peer` puts it
 # transport = "stdio"                    # or "tcp"
 # direction = "both"                     # or "to-wsl", "to-windows"
+# conflicts = "alpha-wins"               # or "beta-wins", "freeze" (loser kept in .jumelle/conflicts)
+# mass-delete = { count = 1000, fraction = 0.2 }  # deletions held back above max(count, fraction)
 # durability = "durable"                 # or "fast" (skips power-loss flushes)
 # max-file-size = "2GiB"
 # max-entries = 1000000
 # workers = 8
 # idle-timeout = "120s"                  # or "none"
+# hash-cache = true                      # keep Windows file hashes between runs
+# Each folder gets a .jumelle/ folder (tree identity, trash, conflicts): list it in .gitignore.
 # ignore-file = ".jumelleignore"         # more patterns, at the Windows root; "" disables
 
 # Excluded from both sides (gitignore syntax).
@@ -325,6 +490,14 @@ ignore = [
     "__pycache__/",
     "*.tmp",
 ]
+
+# `jumelle watch` reacts to file changes on both sides. Uncomment to tune.
+# [watch]
+# events = true                          # false: timed full rounds only (see interval)
+# debounce = "100ms"                     # quiet time after the last change before syncing
+# max-delay = "1s"                       # ... but never wait longer than this
+# rescan = "5m"                          # safety-net full scan; "never" disables
+# interval = "2s"                        # time between rounds when events are off
 "#;
 
 pub fn init(windows: Option<PathBuf>, linux: Option<String>, force: bool) -> io::Result<()> {
@@ -347,13 +520,75 @@ pub fn init(windows: Option<PathBuf>, linux: Option<String>, force: bool) -> io:
         .replace("{linux}", &toml_string(&linux));
     std::fs::write(path, text)?;
     println!("wrote {CONFIG_FILE}: {} <-> {linux}", windows.display());
+    if let Some(hint) = gitignore_hint(&windows) {
+        println!("{hint}");
+    }
     println!("next: `jumelle doctor` to check the setup, then `jumelle sync`");
     Ok(())
+}
+
+/// A hint when `root` is a git working tree whose `.gitignore` does not list `.jumelle`:
+/// each synced folder gets a `.jumelle/` folder (tree identity, trash, conflicts) that
+/// does not belong in the repository. User files are never edited.
+fn gitignore_hint(root: &Path) -> Option<String> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let listed = std::fs::read_to_string(root.join(".gitignore")).is_ok_and(|text| {
+        text.lines().map(str::trim).any(|line| {
+            matches!(
+                line,
+                ".jumelle"
+                    | ".jumelle/"
+                    | "/.jumelle"
+                    | "/.jumelle/"
+                    | ".jumelle/*"
+                    | "/.jumelle/*"
+            )
+        })
+    });
+    (!listed).then(|| {
+        "hint: this folder is a git repository: add `.jumelle/` to its .gitignore (Jumelle keeps its tree identity, trash and conflicts there, on both sides)"
+            .to_owned()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gitignore_hint_appears_only_for_git_trees_that_lack_it() {
+        let root = std::env::temp_dir().join(format!("jumelle-gitignore-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(gitignore_hint(&root), None, "not a git tree");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        assert!(gitignore_hint(&root).is_some(), "no .gitignore");
+        std::fs::write(
+            root.join(".gitignore"),
+            "target/
+",
+        )
+        .unwrap();
+        assert!(gitignore_hint(&root).is_some(), "not listed");
+        std::fs::write(
+            root.join(".gitignore"),
+            "target/
+  .jumelle/  
+",
+        )
+        .unwrap();
+        assert_eq!(gitignore_hint(&root), None);
+        std::fs::write(
+            root.join(".gitignore"),
+            "/.jumelle
+",
+        )
+        .unwrap();
+        let hint = gitignore_hint(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(hint, None);
+    }
 
     #[test]
     fn sizes_and_durations() {
@@ -379,6 +614,116 @@ mod tests {
         assert_eq!(c.windows.as_deref(), Some(Path::new(windows)));
         assert_eq!(c.linux.as_deref(), Some("~/app"));
         assert_eq!(c.ignore.len(), 7);
+    }
+
+    #[test]
+    fn config_files_are_protected_from_wsl() {
+        let root = std::env::temp_dir().join(format!("jumelle-protect-{}", std::process::id()));
+        let mut args = SyncArgs {
+            windows: Some(root.clone()),
+            linux: Some("~/x".into()),
+            ..SyncArgs::default()
+        };
+        let r = resolve(&args).unwrap();
+        let shown = format!("{:?}", r.options);
+        assert!(shown.contains(r#"protect: ["jumelle.toml"]"#), "{shown}");
+
+        // An explicit config file inside the Windows folder is protected by its path.
+        let config = root.join("conf").join("my sync.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "linux = '~/x'\n").unwrap();
+        args.config = Some(config);
+        let shown = format!("{:?}", resolve(&args).unwrap().options);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            shown.contains(r#"protect: ["jumelle.toml", "/conf/my\\ sync.toml"]"#),
+            "{shown}"
+        );
+
+        let upper = PathBuf::from(root.to_string_lossy().to_uppercase());
+        assert_eq!(
+            relative_to(&upper.join("conf").join("my sync.toml"), &root).as_deref(),
+            Some("conf/my sync.toml")
+        );
+        assert_eq!(relative_to(&root, &root), None);
+        assert_eq!(
+            relative_to(&std::env::temp_dir().join("other"), &root),
+            None
+        );
+    }
+
+    #[test]
+    fn watch_table_parses_and_the_template_one_is_valid() {
+        let text = TEMPLATE
+            .replace("{windows}", &toml_string("C:/x"))
+            .replace("{linux}", &toml_string("~/x"))
+            .replace("# [watch]", "[watch]")
+            .replace("# events", "events")
+            .replace("# debounce", "debounce")
+            .replace("# max-delay", "max-delay")
+            .replace("# rescan", "rescan")
+            .replace("# interval", "interval");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert_eq!(c.watch.events, Some(true));
+        assert_eq!(c.watch.debounce.as_deref(), Some("100ms"));
+        assert_eq!(parse_rescan("never").unwrap(), None);
+        assert_eq!(parse_rescan("0").unwrap(), None);
+        assert_eq!(parse_rescan("5m").unwrap(), Some(Duration::from_secs(300)));
+        assert!(
+            toml::from_str::<Config>(
+                "[watch]
+debounse = '1s'"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn conflict_policy_and_mass_delete_keys_parse_and_are_checked() {
+        let text = TEMPLATE
+            .replace("{windows}", &toml_string("C:/x"))
+            .replace("{linux}", &toml_string("~/x"))
+            .replace("# conflicts", "conflicts")
+            .replace("# mass-delete", "mass-delete");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert!(matches!(c.conflicts, Some(ConflictsArg::AlphaWins)));
+        let mass = c.mass_delete.unwrap();
+        assert_eq!((mass.count, mass.fraction), (Some(1000), Some(0.2)));
+        for bad in [
+            "conflicts = 'newest-wins'",
+            "mass-delete = { count = 5, limit = 3 }",
+        ] {
+            assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
+        }
+        let root = std::env::temp_dir().join(format!("jumelle-mass-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("jumelle.toml");
+        std::fs::write(
+            &config,
+            "windows = '.'
+linux = '~/x'
+mass-delete = { fraction = 1.5 }
+",
+        )
+        .unwrap();
+        let args = SyncArgs {
+            config: Some(config.clone()),
+            ..SyncArgs::default()
+        };
+        let error = resolve(&args).err().unwrap();
+        assert!(error.to_string().contains("fraction"), "{error}");
+        std::fs::write(
+            &config,
+            "windows = '.'
+linux = '~/x'
+conflicts = 'freeze'
+",
+        )
+        .unwrap();
+        let shown = format!("{:?}", resolve(&args).unwrap().options);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(shown.contains("conflicts: Freeze"), "{shown}");
+        assert!(shown.contains("state_dir: Some("), "{shown}");
     }
 
     #[test]

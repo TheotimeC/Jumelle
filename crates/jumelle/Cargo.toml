@@ -1,6 +1,6 @@
 [package]
 name = "jumelle"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
@@ -10,8 +10,12 @@ readme = "../../README.md"
 keywords = ["wsl", "sync", "windows", "filesystem", "mirror"]
 categories = ["filesystem", "command-line-utilities"]
 
+[features]
+# Entry points for the fuzz targets in fuzz/ (not a stable API).
+fuzzing = []
+
 [dependencies]
-jumelle-path = { version = "0.2.0", path = "../jumelle-path" }
+jumelle-path = { version = "0.3.0", path = "../jumelle-path" }
 cap-std = "3"
 cap-fs-ext = "3"
 # `pure` keeps SIMD (SSE4.1/AVX2 through Rust intrinsics) but needs no C compiler, so the
@@ -23,15 +27,17 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process", "event"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

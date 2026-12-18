@@ -33,13 +33,24 @@
 //!
 //! # What a sync does
 //!
-//! * A file present on one side only is copied to the other, in sub-folders too.
-//! * A file present on both sides with the same contents is left alone.
-//! * A file present on both sides with different contents is a **conflict**: both copies
-//!   are kept and the path is listed in [`SyncReport::conflicts`].
-//! * Deleting a file on one side does not delete it on the other: the next sync copies
-//!   it back. (Propagating deletions and edits needs a persistent common state; see the
-//!   roadmap.)
+//! Each side is compared with the *agreed state*: what both folders held after the last
+//! completed sync (kept in memory by a [`Session`], and on disk with
+//! [`SyncOptions::state_dir`]). Each side is only compared with its own previous state.
+//!
+//! * A file or folder created, edited or deleted on one side gets the same change on the
+//!   other, in sub-folders too. A file renamed or moved on one side (a whole folder
+//!   too) is renamed on the other side, without copying it again ([`SyncReport::moved`]).
+//! * A file edited on both sides is a **conflict**, decided by the [`ConflictPolicy`]
+//!   (Windows wins by default) and listed in [`SyncReport::resolved`]; with
+//!   [`ConflictPolicy::Freeze`] both copies are kept and the path is listed in
+//!   [`SyncReport::conflicts`]. An edit wins over a deletion.
+//! * Nothing is destroyed: a replaced or deleted file is moved to `.jumelle/trash/` on its
+//!   own side, a conflict loser to `.jumelle/conflicts/` ([`SyncReport::deleted`],
+//!   [`SyncReport::resolved`]). A round deleting many files on one side is held back
+//!   ([`SkipReason::MassDeletion`]), and a root whose tree identity (`.jumelle/id`) does
+//!   not match the saved state stops the round with an error.
+//! * Without an agreed state (first sync), files present on one side are copied, different
+//!   contents are reported as conflicts and nothing is deleted.
 //! * Anything that cannot be synced (links, special files, names Windows forbids, files
 //!   locked or changing during the sync...) is listed in [`SyncReport::skipped`] and the
 //!   rest of the sync continues.
@@ -49,29 +60,50 @@
 //! The Linux side is treated as untrusted. Names are validated by one parser
 //! ([`jumelle_path`]); every path is resolved from the root handle without following
 //! links or reparse points; protected names (`.git`) are never read or written; files
-//! are published atomically and never replace an existing file.
+//! are published atomically and never replace an existing file; a file that must go is
+//! moved into the trash or conflicts store first.
 
+mod apply;
+mod events;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
+mod lock;
 mod options;
 mod peer;
 mod plan;
 mod protocol;
 mod publish;
+mod reconcile;
+#[cfg(test)]
+mod reconcile_sim;
 mod report;
+mod restore;
 mod scan;
+mod scope;
 mod session;
+mod settle;
+mod state;
+mod store;
 mod trace;
 mod transfer;
 mod transport;
 mod tree;
+mod watch;
 mod wire;
 
 pub use options::{
-    DEFAULT_IGNORE_FILE, Direction, Durability, Progress, ProgressFn, Side, SyncOptions,
+    ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Progress, ProgressFn, Side,
+    SyncOptions,
 };
 pub use peer::{serve, serve_peer};
-pub use report::{Copied, SkipReason, Skipped, SyncReport, human_bytes};
+pub use report::{
+    Copied, Deleted, Moved, Resolved, SkipReason, Skipped, SyncReport, human_bytes, printable,
+};
+pub use restore::{Preserved, PreservedId, PreservedStore, RestoreOutcome};
 pub use session::Session;
 pub use transport::{FolderPair, Transport};
+pub use watch::{Round, RoundCause, StopToken, WatchEvent, WatchMode, WatchOptions, watch};
 
 /// Version of this crate, also reported by `jumelle-peer --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

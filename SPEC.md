@@ -1,17 +1,25 @@
 # Jumelle — Specification v0.1
 
-> Jumelle ships a Rust library and the `jumelle` command (ADRs 0003 and 0006). The earlier
-> working name `twinsync` remains in prototype crate names and in the target CLI and config
-> examples of §12.
+> Jumelle ships a Rust library and the `jumelle` command (ADRs 0003 and 0006). Commands in
+> the target CLI and config examples of §12 that do not exist yet (`jumelle run`, the daemon,
+> `status.json`) describe the design, not the current command line.
 
-Status: **partially implemented** (Jumelle 0.2). Implemented: the `jumelle` CLI and the
-library; one-shot and repeated sessions over both transports; copy of files present on one
-side; detection and reporting of divergent files (kept in place, never overwritten);
-atomic create-if-absent publication with optional durability (ADR 0005); skip-and-continue
-for hostile or unreadable entries (ADR 0004); gitignore exclusions. Not yet implemented:
-the agreed state, hence propagation of modifications and deletions (§4.2), conflict
-resolution policies and the conflicts store (§4.3, §8.5), tree identity (I7), watchers and
-the daemon. The remaining guarantees and milestones below are design targets. This
+Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
+detection of ADR 0012 and the `restore` command of ADR 0013).
+Implemented: the `jumelle` CLI and the library; one-shot and repeated sessions over both
+transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
+modifications, deletions, renames, empty folders and file/folder changes propagate both
+ways, a rename or move on one side being a rename on the other (§8.4 step 4); conflict policies `alpha-wins` (default), `beta-wins` and `freeze` (§4.3, global
+only); the trash and conflicts stores with trash pruning (§8.5); tree identity (I7); the
+mass-deletion guard (§8.6, approval by re-running with `--allow-mass-delete`); atomic
+create-if-absent publication with optional durability (ADR 0005); skip-and-continue for
+hostile or unreadable entries (ADR 0004); gitignore exclusions; a persistent Windows hash
+cache (ADR 0009); one owner per pair through a lock file (§5); `jumelle restore` to list
+and restore kept versions on either side (ADR 0013, create-if-absent). `jumelle watch` is event-driven (§7.5): it follows changes with native
+watchers and targeted rounds that propagate edits and deletions too. Not yet implemented:
+the journal and intent log of §11 (the state is a single snapshot saved after each
+completed round), per-path conflict rules, the `resolve` and `approve` commands, and the
+daemon. The remaining guarantees and milestones below are design targets. This
 document is the source of truth for scope, guarantees and architecture. When code and
 spec disagree, fix one of them in the same change and say which in the commit message.
 
@@ -19,14 +27,14 @@ spec disagree, fix one of them in the same change and say which in the commit me
 
 ## 1. Purpose
 
-twinsync keeps two copies of a directory tree in sync, one on Windows (NTFS) and one on
+Jumelle keeps two copies of a directory tree in sync, one on Windows (NTFS) and one on
 Linux (ext4, typically inside WSL2 or a container), **fast** and **safely**.
 
 The motivating case: a project lives on `C:\` so Windows tools (editors, `git.exe`,
 Explorer) can use it, while a build or a sandboxed AI coding agent works on a Linux copy,
 because touching files across the WSL2 boundary (9P / virtiofs) costs one round trip per
 metadata operation. Measured on a reference workstation, a 13-step file-heavy benchmark took
-**1 215 381 ms over virtiofs and 5 226 ms on native ext4** (×232). twinsync makes the ext4
+**1 215 381 ms over virtiofs and 5 226 ms on native ext4** (×232). Jumelle makes the ext4
 copy usable without giving up the Windows copy.
 
 What makes it different from general-purpose sync tools:
@@ -35,7 +43,7 @@ What makes it different from general-purpose sync tools:
    reserved names, reparse points, antivirus latency) and WSL2 transports are first-class,
    not afterthoughts.
 2. **The Linux side may be hostile.** The peer can be a sandbox where an untrusted agent
-   writes arbitrary names and contents. Nothing it writes can make twinsync write outside
+   writes arbitrary names and contents. Nothing it writes can make Jumelle write outside
    the Windows root, into `.git`, or destroy a Windows file without keeping a copy.
 3. **Nothing is ever destroyed silently.** Every overwritten or deleted version is kept
    (conflicts store, trash) until retention expires, and every unsynced path is reported
@@ -48,7 +56,7 @@ What makes it different from general-purpose sync tools:
 - Syncing more than two endpoints, or Linux ↔ Linux, or macOS.
 - Network sync over the internet (transports are pluggable, but v1 is tuned for local).
 - Syncing `.git` directories file-by-file (tools should exchange git objects, e.g. bundles).
-- A GUI. twinsync exposes a status file and an event stream; UIs consume them.
+- A GUI. Jumelle exposes a status file and an event stream; UIs consume them.
 - Running as a privileged service. Everything works as a standard (non-admin) user.
 
 ---
@@ -59,8 +67,8 @@ What makes it different from general-purpose sync tools:
 |---|---|
 | **alpha** | The Windows endpoint (NTFS root). Runs the controller. Trusted. |
 | **beta** | The Linux endpoint (ext4 root). Runs the peer. **Untrusted.** |
-| **controller** | The `twinsync` process on Windows: owns state, decides, applies on alpha. |
-| **peer** | The `twinsync peer` process on Linux: scans, reads and writes beta on request. Makes no decisions. |
+| **controller** | The `jumelle` process on Windows: owns state, decides, applies on alpha. |
+| **peer** | The `jumelle peer` process on Linux: scans, reads and writes beta on request. Makes no decisions. |
 | **session** | One alpha root + one beta root + configuration + state. |
 | **agreed state** | Per path, the last version both sides were known to hold (content hash + per-side metadata). |
 | **cycle** | Scan (or use change hints) → reconcile → plan → apply → record. |
@@ -77,7 +85,7 @@ violate one of them is a bug, whatever its performance benefit.
 
 | Id | Invariant |
 |---|---|
-| **I1 No loss** | Before twinsync replaces or deletes a file, it durably preserves the version it actually displaces. That version remains recoverable across crashes until its retention policy permits removal. If preservation cannot be guaranteed, leave the file in place and report the path as blocked. Changes made solely by external writers are outside this guarantee. |
+| **I1 No loss** | Before Jumelle replaces or deletes a file, it durably preserves the version it actually displaces. That version remains recoverable across crashes until its retention policy permits removal. If preservation cannot be guaranteed, leave the file in place and report the path as blocked. Changes made solely by external writers are outside this guarantee. |
 | **I2 Convergence** | With no new writes, both trees are equal (modulo exclusions and paths listed as blocked with a reason) after at most two cycles. |
 | **I3 Idempotence** | A cycle that follows a converged cycle applies no action. |
 | **I4 Confinement** | No write ever happens outside the alpha root or the beta root, nor inside a protected path (`.git` by default), whatever the names the beta side contains. |
@@ -138,7 +146,7 @@ other side's (no cross-side mtime comparison, ever). Doubtful cases are settled 
 |---|---|
 | `alpha-wins` **(default)** | Alpha's version is applied to beta; beta's version is **moved to the conflicts store**. Nothing to do for the user. |
 | `beta-wins` | Symmetric. |
-| `freeze` | Nothing applied for that path; both versions stay in place; path reported until resolved by `twinsync resolve`. |
+| `freeze` | Nothing applied for that path; both versions stay in place; path reported until resolved by `jumelle resolve`. |
 
 The default is the simplest one: conflicts resolve themselves, Windows wins, and the losing
 version is kept. Finer control is opt-in:
@@ -153,9 +161,11 @@ version is kept. Finer control is opt-in:
     { pattern = "*.lock",       policy = "freeze" },      # decide by hand
   ]
   ```
-- **Manual resolution** of frozen paths: `twinsync resolve <path> --keep alpha|beta`.
-- **Restore**: `twinsync restore <conflict-id>` puts a preserved version back (the current
-  one goes to the conflicts store in turn).
+- **Manual resolution** of frozen paths: `jumelle resolve <path> --keep alpha|beta`.
+- **Restore**: `jumelle restore <conflict-id>` puts a preserved version back (the current
+  one goes to the conflicts store in turn). As built (ADR 0013): `jumelle restore` copies
+  a kept version back only where nothing different is in the way, and suggests `--to`
+  otherwise.
 
 There is deliberately no "newest wins" policy: it would require comparing mtimes across
 sides, which the design forbids (clock drift between Windows and the WSL2 VM).
@@ -171,17 +181,17 @@ the rule that decided.
 
 ```
 crates/
-  twinsync-core/       no I/O, no clock, no threads: paths, rules, state model,
+  jumelle-core/       no I/O, no clock, no threads: paths, rules, state model,
                        reconcile, planner, protocol messages, error types
-  twinsync-proto/      framing, codec, versioning, flow control (no I/O: works on byte buffers)
-  twinsync-fs/         trait FileSystem + impls: ntfs (cfg windows), posix (cfg unix), mem (sim)
-  twinsync-transport/  trait Transport (bidirectional byte stream) + impls: process stdio,
+  jumelle-proto/      framing, codec, versioning, flow control (no I/O: works on byte buffers)
+  jumelle-fs/         trait FileSystem + impls: ntfs (cfg windows), posix (cfg unix), mem (sim)
+  jumelle-transport/  trait Transport (bidirectional byte stream) + impls: process stdio,
                        tcp+token; later vsock
-  twinsync-engine/     session driver: event loop, scheduling, watchers, executors, state store
-  twinsync-sim/        deterministic simulation harness (mem fs, simulated transport,
+  jumelle-engine/     session driver: event loop, scheduling, watchers, executors, state store
+  jumelle-sim/        deterministic simulation harness (mem fs, simulated transport,
                        fault injection, scripted and random actors)
-  twinsync-cli/        the `twinsync` binary (controller CLI and `twinsync peer`)
-  twinsync-bench/      benchmark harness (§13)
+  jumelle-cli/        the `jumelle` binary (controller CLI and `jumelle peer`)
+  jumelle-bench/      benchmark harness (§13)
 fuzz/                  cargo-fuzz targets (protocol decoder, path parser, state journal)
 docs/                  this spec, ADRs (docs/adr/NNNN-title.md), measurements
 ```
@@ -198,7 +208,7 @@ The engine executes commands through the `FileSystem` and `Transport` traits; th
 simulation executes them against in-memory implementations with a seeded scheduler.
 
 Consequences, all mandatory:
-- No `std::fs`, `std::time`, threads or randomness in `twinsync-core` and `twinsync-proto`.
+- No `std::fs`, `std::time`, threads or randomness in `jumelle-core` and `jumelle-proto`.
 - Time and randomness enter as event fields or injected providers.
 - The same core binary logic runs in production and in simulation.
 
@@ -206,14 +216,14 @@ Consequences, all mandatory:
 
 ```
 Windows                                          Linux (WSL2 distro or container)
-twinsync (controller)                            twinsync peer
+Jumelle (controller)                            Jumelle peer
   state store, core, alpha executor   <-- one bidirectional byte stream -->   beta executor
   watcher (ReadDirectoryChangesExW)                                            watcher (inotify)
   status.json, events.jsonl
 ```
 
 - The controller starts the peer through a transport (e.g. `wsl.exe -d <distro> --exec
-  twinsync peer --root <path>`, or `... podman exec -i <container> twinsync peer ...`).
+  Jumelle peer --root <path>`, or `... podman exec -i <container> Jumelle peer ...`).
 - One long-lived stream per session. The peer exits when the stream closes.
 - The peer keeps no authoritative state (only caches); losing it loses nothing.
 
@@ -221,17 +231,17 @@ twinsync (controller)                            twinsync peer
 
 | Way | Use | Lifetime |
 |---|---|---|
-| **Foreground** — `twinsync run [<session>]` | scripts, CI, integrations that own the lifecycle (e.g. a launcher that starts and stops sync with an agent session) | until Ctrl+C or the parent exits; final flush on exit |
-| **Background** — `twinsync daemon start` | everyday use: sessions keep syncing while the user works | until `twinsync daemon stop` or logoff |
+| **Foreground** — `jumelle run [<session>]` | scripts, CI, integrations that own the lifecycle (e.g. a launcher that starts and stops sync with an agent session) | until Ctrl+C or the parent exits; final flush on exit |
+| **Background** — `jumelle daemon start` | everyday use: sessions keep syncing while the user works | until `jumelle daemon stop` or logoff |
 
 Rules:
 - **One daemon per Windows user**, running as that user, no admin, no Windows service.
   Optional autostart at logon through a per-user mechanism (later milestone).
 - The CLI talks to the daemon over a **named pipe** whose ACL grants access to the current
-  user only (`\\.\pipe\twinsync-<user SID>`). Commands (`status`, `flush`, `mode`,
+  user only (`\\.\pipe\jumelle-<user SID>`). Commands (`status`, `flush`, `mode`,
   `resolve`…) go through the daemon when it runs.
 - A session is owned by **exactly one** controller at a time, enforced by an exclusive lock
-  file in the session's state directory. `twinsync run` on a session owned by the daemon
+  file in the session's state directory. `jumelle run` on a session owned by the daemon
   refuses with a clear message (or `--take-over` asks the daemon to release it).
 - Both ways run the same engine code; the daemon only adds the IPC server and the session
   registry.
@@ -311,10 +321,10 @@ closed. Everything above (framing, multiplexing, flow control) is the protocol's
   directory-only trailing `/`, last match wins). Implement with a proven matcher (e.g. the
   `ignore` crate's gitignore builder) rather than a hand-written one.
 - Sources, in order: built-in defaults (none except protected paths), the `[ignore]` patterns
-  of `twinsync.toml`, then a **`.twinsyncignore`** file at the alpha root (same syntax).
+  of `jumelle.toml`, then a **`.jumelleignore`** file at the alpha root (same syntax).
 - The project's own `.gitignore` files are **not** used by default (they often exclude files
   people want synced, such as local configuration). Opt-in: `use_gitignore = true`.
-- Protected paths (`.git`, twinsync's own directories) are always excluded and cannot be
+- Protected paths (`.git`, Jumelle's own directories) are always excluded and cannot be
   re-included by a negation.
 - Excluded directories are never entered by scans or watched (pruning is a major
   performance lever).
@@ -326,11 +336,49 @@ closed. Everything above (framing, multiplexing, flow control) is the protocol's
 ### 7.4 Change decision
 
 - Per side, a persistent scan cache: size, mtime (native unit), file id, and content hash.
+  Jumelle today persists only the Windows side's cache (ADR 0009), outside the synced
+  folder; the untrusted Linux side keeps its cache in memory for the life of a session.
 - Unchanged metadata → unchanged, **except** the racy rule: an entry whose mtime is not
   strictly older than the time its cache entry was written is re-hashed.
 - Same size, different mtime → hash before concluding (a `touch` is not a modification).
 - Hash: **BLAKE3** (full 256 bits). Cryptographic, because the beta side may try to forge
   collisions; computed during the copy in one pass.
+
+### 7.5 Following changes (`jumelle watch`, implemented in 0.3)
+
+Hints are never the source of truth; they only say where to look first.
+
+- **Sources.** Windows: `ReadDirectoryChangesExW` (1 MiB buffer, one overlapped read armed
+  *before* the first scan, so no change can fall in the gap). Linux: inotify, one watch per
+  directory, opened component by component without following links and watched through
+  `/proc/self/fd/N` (the exact directory that was opened); excluded and protected
+  directories are not watched; a moved or new directory is watched again and reported as a
+  deep hint.
+- **Hints.** A hint is a set of directories: *shallow* (rescan its direct entries) or *deep*
+  (rescan its subtree: new, moved-in, renamed or removed directories). At most 1 024 per
+  hint; more means "everything". The peer sends them as `HINT` frames (protocol 3), also
+  while the controller is idle; they are held back during a round and never block it.
+- **Targeted round.** Both sides scan only the union of the two sides' hints (the scope,
+  sent in `RoundConfig`); the plan compares the same scope on both sides, so a targeted
+  round can only do what a full round would have done (checked by simulation). The
+  controller refuses a peer manifest entry outside the scope. The hash cache keeps entries
+  outside the scope.
+- **Batching.** A round starts `debounce` (100 ms) after the last hint, or `max_delay` (1 s)
+  after the first one. Latency from a write to the copy is about 150 ms measured.
+- **Recovery.** A full scan runs at startup and after every reconnection; when a source
+  reports lost events (inotify queue overflow, directory-changes buffer overflow), at most
+  once per `min_full_gap` (5 s); every `rescan` (5 min) whatever the hints said; and when
+  the exclusions change (the watchers are restarted first). If a source cannot be trusted
+  (watch limit reached, folder replaced) or is unavailable, the session falls back to timed
+  full scans (`interval`, 2 s) like 0.2.
+- **Transient failures** (`Changed`, `Io`, `Exists`) are retried with growing delays
+  (1 s to 60 s) without waiting for a new event.
+- **Idle.** No timers other than the rescan, the retry and the peer's keepalive (a quarter
+  of `idle_timeout`). The controller listens to the peer on a thread that is stopped by a
+  `Ping`/`PONG` exchange before the next round.
+- **Hostile peer.** Hints are validated by the same path parser, bounded, and can only
+  cause scans of directories the peer could legitimately change, at most once per
+  `max_delay`.
 
 ---
 
@@ -386,17 +434,40 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 4. Move detection: a deletion and a creation with the same content hash (or same file id on
    one side) become one rename. Big win for `git mv`, refactors, branch switches.
 
+> Implemented (ADR 0011, ADR 0012) in this order on each side: displacements (deletions
+> and type changes, into the trash or conflicts store), **moves**, folder removals
+> (deepest first, only if empty), folder creations (shallowest first), file copies. Move
+> detection pairs, per side, an agreed file the round would delete with a file it would
+> create where nothing is, when both have the same content `Version`: one to one, in path
+> order; empty files only when the pair is unique. It runs on the final decisions, so
+> every check (protection, case collisions, direction, scope, mass deletion) applies to
+> both halves first; on Windows a destination that would reuse another entry's spelling
+> (except a case-only rename of the file itself) is left to delete-and-copy. A move is
+> conditional like a displacement (source stamp checked on a handle, no link followed,
+> rename by handle without replacing; Linux re-checks the moved inode) and creates the
+> destination's folders. A failed move leaves both paths at their agreed state; the next
+> round decides again. Moves are not deletions for the mass-deletion guard. Pairing by
+> file id is not implemented: a rename combined with an edit is a deletion and a copy.
+
 ### 8.5 Trash, conflicts, retention
+
+> Implemented (ADR 0011) **inside** each root, in `.jumelle/trash/<batch>/` and
+> `.jumelle/conflicts/<batch>/`, so that a displacement is a same-volume rename by handle
+> and needs no access outside the root (the peer is confined to it). `.jumelle/` is never
+> scanned or synced on either side, and `jumelle-path` refuses it as a synced name.
+> Pruning runs after full, non-dry rounds only, on each side for its own trash.
+> `jumelle restore` (ADR 0013) lists kept versions with IDs `<store>/<batch>/<path>` and
+> copies one back on its own side, create-if-absent; the next sync propagates it.
 
 - Per side, on the same volume/filesystem as the root, outside the root.
 - Retention: 7 days and 2 GiB per side by default (oldest first). The conflicts store is
   never purged automatically.
-- `twinsync restore` never overwrites a different existing file.
+- `jumelle restore` never overwrites a different existing file.
 
 ### 8.6 Mass-deletion guard
 
 A lot that would delete more than `max(N, F% of the tree)` paths (defaults: 1 000 and 20 %)
-is not applied; it is reported and needs `twinsync approve <lot-id>`. Both directions.
+is not applied; it is reported and needs `jumelle approve <lot-id>`. Both directions.
 
 ---
 
@@ -424,8 +495,13 @@ The path guard, used for every write, rename, trash and conflict placement:
 - Missing components are created one at a time and verified the same way after creation.
 - Case collisions (two beta names equal under NTFS case folding or NFC normalisation): one
   wins deterministically, the other is reported `unpublishable`.
-- Protected paths (default: `.git`, the twinsync state directory) are never written, matched
+- Protected paths (default: `.git`, the Jumelle state directory) are never written, matched
   case-insensitively and after the on-disk name check above.
+- Settings the alpha side reads (the ignore file, the CLI config file) are never created
+  from beta: a beta-only file at such a path is reported `Protected` and not copied
+  (ADR 0007). Beta must not choose exclusions or the command that starts the peer.
+- Text from beta (names, details, peer stderr) is printed with control and bidirectional
+  formatting characters escaped; it never reaches a terminal raw.
 
 ### 9.3 Protocol
 
@@ -471,24 +547,28 @@ The path guard, used for every write, rename, trash and conflict placement:
 
 ### 12.1 CLI
 
+The current `jumelle` CLI accepts `--wsl PATH` on `sync`, `watch`, `doctor`
+and `restore`. The WSL folder is explicit. The Windows root defaults to the current
+directory when neither a Windows argument nor the config supplies it (ADR 0014).
+
 ```
-twinsync init <alpha> <beta> --transport <spec> [--config twinsync.toml]
-twinsync run [<session>] [--take-over]      foreground session (continuous)
-twinsync daemon start|stop|status           per-user background controller (§5.4)
-twinsync session add|remove|list            sessions managed by the daemon
-twinsync status [<session>] [--json]        through the daemon when it runs
-twinsync flush | checkpoint | pull-now [--timeout 15s]
-twinsync mode two-way|push-only|pull-only|paused
-twinsync conflicts | resolve <path> --keep alpha|beta | restore <id>
-twinsync approve <lot-id>                   mass-deletion guard
-twinsync repair                             full re-reconciliation by hash, never deletes
-twinsync doctor                             diagnostic archive (no file contents)
-twinsync peer --root <path> [--staging <path>]   (run by the transport on Linux)
+Jumelle init <alpha> <beta> --transport <spec> [--config jumelle.toml]
+Jumelle run [<session>] [--take-over]      foreground session (continuous)
+Jumelle daemon start|stop|status           per-user background controller (§5.4)
+Jumelle session add|remove|list            sessions managed by the daemon
+Jumelle status [<session>] [--json]        through the daemon when it runs
+Jumelle flush | checkpoint | pull-now [--timeout 15s]
+Jumelle mode two-way|push-only|pull-only|paused
+Jumelle conflicts | resolve <path> --keep alpha|beta | restore <id>
+Jumelle approve <lot-id>                   mass-deletion guard
+Jumelle repair                             full re-reconciliation by hash, never deletes
+Jumelle doctor                             diagnostic archive (no file contents)
+Jumelle peer --root <path> [--staging <path>]   (run by the transport on Linux)
 ```
 
 Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 
-### 12.2 Config (`twinsync.toml`)
+### 12.2 Config (`jumelle.toml`)
 
 ```toml
 [session]
@@ -505,11 +585,11 @@ rules = [
 
 [transport]
 kind = "process"
-command = ["wsl.exe", "-d", "Ubuntu", "--exec", "twinsync", "peer", "--root", "/home/me/work/myproject"]
+command = ["wsl.exe", "-d", "Ubuntu", "--exec", "Jumelle", "peer", "--root", "/home/me/work/myproject"]
 
 [ignore]
 patterns = ["node_modules/", "target/", "dist/", ".venv/", "*.tmp"]   # gitignore syntax
-file = ".twinsyncignore"        # at the alpha root, gitignore syntax
+file = ".jumelleignore"        # at the alpha root, gitignore syntax
 use_gitignore = false           # honour the project's .gitignore files too
 protected = [".git"]            # always excluded, cannot be negated
 
@@ -571,7 +651,7 @@ All layers are required before a release.
 1. **Unit tests** of the core (rules, path parser, planner).
 2. **Property tests** (`proptest`) of reconcile/planner: for any agreed state and scans, the
    plan satisfies I1–I7.
-3. **Deterministic simulation** (`twinsync-sim`): two in-memory filesystems, a simulated
+3. **Deterministic simulation** (`jumelle-sim`): two in-memory filesystems, a simulated
    transport, a seeded scheduler, actors that write randomly on both sides (including hostile
    names), and fault injection at every I/O point (crash, delay, lock, disk full, stream
    cut, partial write). Invariants checked after every step. Failing seeds are minimised and
@@ -628,8 +708,8 @@ All layers are required before a release.
 | # | Question | Decision | Where |
 |---|---|---|---|
 | 1 | Default conflict policy | `alpha-wins` (simplest: automatic, loser kept); per-path rules, `beta-wins` and `freeze` available | §4.3 |
-| 2 | Background process or foreground only | **Both**: `twinsync run` (foreground) and a per-user daemon, same engine, one owner per session | §5.4 |
-| 3 | Exclusion syntax | **gitignore**, full semantics, `.twinsyncignore` + config; project `.gitignore` opt-in | §7.3 |
+| 2 | Background process or foreground only | **Both**: `jumelle run` (foreground) and a per-user daemon, same engine, one owner per session | §5.4 |
+| 3 | Exclusion syntax | **gitignore**, full semantics, `.jumelleignore` + config; project `.gitignore` opt-in | §7.3 |
 | 5 | Library API | **Public Rust library**. Callers select WSL stdio or authenticated loopback TCP per sync of a folder pair. | ADR 0003 |
 
 ### 17.2 Open

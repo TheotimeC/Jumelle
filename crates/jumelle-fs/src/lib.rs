@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
-use twinsync_core::{
+use jumelle_core::{
     path::TreePath,
     reconcile::{Disposition, Entry},
 };
+use std::collections::BTreeMap;
 
 /// Metadata model for deterministic simulations. The caller supplies file hashes.
 #[derive(Default)]
@@ -20,7 +20,7 @@ impl MemoryTree {
         &self.preserved
     }
 
-    /// External actors edit the tree independently of twinsync's retention store.
+    /// External actors edit the tree independently of jumelle's retention store.
     pub fn external_edit(&mut self, path: &TreePath, entry: Option<Entry>) {
         match entry {
             Some(entry) => {

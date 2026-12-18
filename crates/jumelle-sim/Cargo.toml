@@ -1,10 +1,10 @@
 [package]
-name = "twinsync-sim"
+name = "jumelle-sim"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
-twinsync-core = { path = "../twinsync-core" }
-twinsync-fs = { path = "../twinsync-fs" }
+jumelle-core = { path = "../jumelle-core" }
+jumelle-fs = { path = "../jumelle-fs" }

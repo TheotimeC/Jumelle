@@ -2,7 +2,7 @@
 
 use crate::Side;
 use serde::{Deserialize, Serialize};
-use std::{fmt, time::Duration};
+use std::{borrow::Cow, fmt, time::Duration};
 
 /// Why a path was not synced. Nothing was written for it; other paths continued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,6 +33,17 @@ pub enum SkipReason {
     Exists,
     /// An I/O error, such as a file locked by another program.
     Io,
+    /// A Jumelle settings file (`jumelle.toml`, the ignore file, or a path given to
+    /// [`SyncOptions::protect`](crate::SyncOptions::protect)) that exists only in WSL.
+    /// Settings are never copied to Windows: the WSL side must not choose them.
+    Protected,
+    /// Deleting it would take this round over the mass-deletion threshold (a count and
+    /// a fraction of the agreed files on one side). Nothing was deleted; run again with
+    /// approval (`--allow-mass-delete`) to apply the deletions.
+    MassDeletion,
+    /// The root's tree identity does not match the agreed state. Reserved: this version
+    /// stops the whole sync with an error instead (nothing is reconciled, SPEC I7).
+    Identity,
 }
 
 impl fmt::Display for SkipReason {
@@ -50,6 +61,9 @@ impl fmt::Display for SkipReason {
             Self::Changed => "changed during the sync",
             Self::Exists => "destination appeared during the sync",
             Self::Io => "I/O error",
+            Self::Protected => "settings file, never copied from WSL",
+            Self::MassDeletion => "deletion held back by the mass-deletion guard",
+            Self::Identity => "tree identity does not match the agreed state",
         })
     }
 }
@@ -83,11 +97,54 @@ impl Skipped {
     }
 }
 
+impl fmt::Display for Resolved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let loser = match self.winner {
+            Side::Windows => Side::Wsl,
+            Side::Wsl => Side::Windows,
+        };
+        write!(f, "{}: {} version kept", printable(&self.path), self.winner)?;
+        if !self.kept.is_empty() {
+            write!(f, ", {loser} version moved to {}", printable(&self.kept))?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Deleted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", printable(&self.path), self.side)?;
+        if !self.kept.is_empty() {
+            write!(f, ", kept in {}", printable(&self.kept))?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Moved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} -> {} ({})",
+            printable(&self.from),
+            printable(&self.to),
+            self.side
+        )
+    }
+}
+
 impl fmt::Display for Skipped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}): {}", self.path, self.side, self.reason)?;
+        // Paths and details may come from the WSL side: never let them drive the terminal.
+        write!(
+            f,
+            "{} ({}): {}",
+            printable(&self.path),
+            self.side,
+            self.reason
+        )?;
         if !self.detail.is_empty() {
-            write!(f, " ({})", self.detail)?;
+            write!(f, " ({})", printable(&self.detail))?;
         }
         Ok(())
     }
@@ -104,6 +161,44 @@ pub struct Copied {
     pub bytes: u64,
 }
 
+/// A conflict the [`ConflictPolicy`](crate::ConflictPolicy) decided (or, for a file
+/// against a folder, the folder won). The losing version was moved, not deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolved {
+    /// Tree-relative path, `/`-separated.
+    pub path: String,
+    /// The side whose version both folders now hold.
+    pub winner: Side,
+    /// Where the losing version is kept, relative to the losing side's folder
+    /// (`.jumelle/conflicts/<batch>/<path>`). Empty in a dry run.
+    pub kept: String,
+}
+
+/// A file the sync deleted because the other side deleted it. It was moved, not unlinked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    /// Tree-relative path, `/`-separated.
+    pub path: String,
+    /// The side where the sync deleted it.
+    pub side: Side,
+    /// Where the deleted version is kept, relative to that side's folder
+    /// (`.jumelle/trash/<batch>/<path>`). Empty in a dry run.
+    pub kept: String,
+}
+
+/// A file the sync renamed on one side because the other side renamed or moved it
+/// (ADR 0012). No data was copied and nothing went to the trash: the same version is now
+/// at `to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    /// Tree-relative path it had, `/`-separated.
+    pub from: String,
+    /// Tree-relative path it has now.
+    pub to: String,
+    /// The side where the sync renamed it.
+    pub side: Side,
+}
+
 /// Outcome of one sync.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -118,45 +213,126 @@ pub struct SyncReport {
     pub bytes_to_wsl: u64,
     /// Every copied file (planned files in a dry run), sorted by path.
     pub copied: Vec<Copied>,
-    /// Paths present on both sides with different contents. Both copies are kept.
+    /// Conflicts left unresolved: both versions are kept in place (policy
+    /// [`Freeze`](crate::ConflictPolicy::Freeze), the first sync of a pair, or a
+    /// resolution that could not be applied). Sorted.
     pub conflicts: Vec<String>,
+    /// Conflicts decided by the policy in this sync, the losing version kept. Sorted.
+    pub resolved: Vec<Resolved>,
+    /// Files deleted because the other side deleted them (planned ones in a dry run).
+    /// Sorted by path.
+    pub deleted: Vec<Deleted>,
+    /// Files deleted on the Windows side.
+    pub deleted_windows: usize,
+    /// Files deleted on the WSL side.
+    pub deleted_wsl: usize,
+    /// Files renamed because the other side renamed or moved them (planned ones in a dry
+    /// run), sorted by `from`. A moved file is in neither [`copied`](Self::copied) nor
+    /// [`deleted`](Self::deleted), and its bytes are not counted as copied.
+    pub moved: Vec<Moved>,
+    /// Files renamed on the Windows side.
+    pub moved_windows: usize,
+    /// Files renamed on the WSL side.
+    pub moved_wsl: usize,
     /// Paths that could not be synced, with the reason. Sorted by path.
     pub skipped: Vec<Skipped>,
     /// Files seen in the Windows folder (after exclusions).
     pub windows_files: usize,
     /// Files seen in the WSL folder (after exclusions).
     pub wsl_files: usize,
+    /// True if only part of the tree was scanned (a round triggered by change events).
+    /// Then the counts and lists above concern that part only.
+    pub targeted: bool,
     /// True if nothing was written because of [`SyncOptions::dry_run`](crate::SyncOptions::dry_run).
     pub dry_run: bool,
     /// Wall-clock duration of the sync.
     pub elapsed: Duration,
+    /// Folders a dry run would create or remove (they are not listed).
+    pub(crate) planned_folders: usize,
 }
 
 impl SyncReport {
     /// True when, after this sync, both folders hold the same files (modulo exclusions and
-    /// the copy direction): no conflict, nothing skipped, and in a dry run nothing to copy.
+    /// the direction): no unresolved conflict, nothing skipped, and in a dry run nothing
+    /// to do. Conflicts the policy resolved do not count.
     pub fn is_converged(&self) -> bool {
         self.conflicts.is_empty()
             && self.skipped.is_empty()
-            && (!self.dry_run || self.copied.is_empty())
+            && (!self.dry_run
+                || (self.copied.is_empty()
+                    && self.deleted.is_empty()
+                    && self.moved.is_empty()
+                    && self.resolved.is_empty()
+                    && self.planned_folders == 0))
     }
 }
 
 impl fmt::Display for SyncReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let verb = if self.dry_run { "would copy" } else { "copied" };
+        let (copy, delete, rename) = if self.dry_run {
+            ("would copy", "would delete", "would move")
+        } else {
+            ("copied", "deleted", "moved")
+        };
         write!(
             f,
-            "{verb} {} file(s) to Windows ({}), {} file(s) to WSL ({}); {} conflict(s), {} skipped, in {:.2?}",
+            "{copy} {} file(s) to Windows ({}), {} file(s) to WSL ({}); ",
             self.to_windows,
             human_bytes(self.bytes_to_windows),
             self.to_wsl,
             human_bytes(self.bytes_to_wsl),
+        )?;
+        if self.moved_windows + self.moved_wsl > 0 {
+            write!(
+                f,
+                "{rename} {} on Windows, {} in WSL; ",
+                self.moved_windows, self.moved_wsl
+            )?;
+        }
+        if self.deleted_windows + self.deleted_wsl > 0 {
+            write!(
+                f,
+                "{delete} {} on Windows, {} in WSL; ",
+                self.deleted_windows, self.deleted_wsl
+            )?;
+        }
+        if !self.resolved.is_empty() {
+            write!(f, "{} conflict(s) resolved, ", self.resolved.len())?;
+        }
+        write!(
+            f,
+            "{} conflict(s), {} skipped, in {:.2?}",
             self.conflicts.len(),
             self.skipped.len(),
             self.elapsed
         )
     }
+}
+
+/// `text` made safe to print on a terminal. Control characters (C0, DEL and C1, which
+/// start escape sequences) and bidirectional formatting characters (which reorder what is
+/// shown) are replaced by `\u{..}`. Use it on anything that may come from the WSL side
+/// before printing it. Applying it twice gives the same result as once.
+pub fn printable(text: &str) -> Cow<'_, str> {
+    fn hostile(c: char) -> bool {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    }
+    if !text.chars().any(hostile) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if hostile(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Formats a byte count for humans (`1.5 MiB`).
@@ -172,5 +348,29 @@ pub fn human_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printable_neutralises_terminal_controls() {
+        assert!(matches!(printable("src/main.rs"), Cow::Borrowed(_)));
+        assert_eq!(printable("café 中文"), "café 中文");
+        assert_eq!(printable("a\x1b]0;pwned\x07b"), r"a\u{1b}]0;pwned\u{7}b");
+        assert_eq!(printable("x\u{9b}2Jy\r\n"), r"x\u{9b}2Jy\u{d}\u{a}");
+        assert_eq!(printable("evil\u{202e}txt.exe"), r"evil\u{202e}txt.exe");
+        let once = printable("\x1b[31m").into_owned();
+        assert_eq!(printable(&once), once);
+    }
+
+    #[test]
+    fn skipped_display_escapes_peer_strings() {
+        let s = Skipped::new("a\x1b[2Jb", Side::Wsl, SkipReason::Io, "boom\x07");
+        let shown = s.to_string();
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.contains(r"a\u{1b}[2Jb") && shown.contains(r"boom\u{7}"));
     }
 }

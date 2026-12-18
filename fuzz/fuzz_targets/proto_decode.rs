@@ -1,6 +1,8 @@
+//! The prototype's frame codec (`jumelle-proto`). The real protocol's decoders are
+//! fuzzed by `peer_round`, `peer_restore`, `peer_idle` and `saved_files`.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use twinsync_proto::decode;
+use jumelle_proto::decode;
 
 fuzz_target!(|input: &[u8]| {
     if let Ok(Some((frame, used))) = decode(input, 2 << 20) {

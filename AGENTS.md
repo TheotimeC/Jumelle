@@ -4,28 +4,30 @@ Guidance for AI coding agents (and humans) working on this repository.
 
 ## What this project is
 
-**Jumelle** (working name in the design: twinsync) keeps a directory tree in sync between Windows (NTFS) and Linux (ext4, usually
+**Jumelle** keeps a directory tree in sync between Windows (NTFS) and Linux (ext4, usually
 inside WSL2 or a container), fast and safely. A controller runs on Windows; a peer runs on
 Linux; they talk over one bidirectional byte stream (e.g. the stdio of `wsl.exe`).
 
 The Linux side may be a sandbox where an untrusted AI agent writes files. **Treat everything
 coming from the Linux side (names, contents, metadata, peer messages) as hostile.**
 
-Current state (0.2): the `jumelle` library and CLI copy files present on one side and
-report divergent files; the agreed state (edit and delete propagation) is not built yet.
+Current state (0.3, unreleased: ADRs 0011 to 0013): the `jumelle` library and CLI
+reconcile both sides against a persisted agreed state, so edits, deletions, renames and
+folders propagate; replaced and deleted files go to `.jumelle/trash` or
+`.jumelle/conflicts` in each root, and `jumelle restore` lists and restores them.
 See the status at the top of SPEC.md. The stable interfaces today are the `jumelle` CLI
 (exit codes, `--json`), `jumelle.toml` and the wire protocol version (ADR 0006).
 
 Target product shape (decided, see SPEC §17.1):
 - **CLI only.** All crates are internal (`publish = false`); there is no Rust library API to
-  keep stable. The stable interfaces are the CLI, `twinsync.toml`, `status.json` and
+  keep stable. The stable interfaces are the CLI, `jumelle.toml`, `status.json` and
   `events.jsonl`: changing any of them needs an ADR.
-- The controller runs **in the foreground** (`twinsync run`) **or as a per-user daemon**
-  (`twinsync daemon start`); both use the same engine. One owner per session, enforced by a
+- The controller runs **in the foreground** (`jumelle run`) **or as a per-user daemon**
+  (`jumelle daemon start`); both use the same engine. One owner per session, enforced by a
   lock file.
 - Conflicts default to **alpha (Windows) wins, loser kept**; per-path rules, `beta-wins` and
   `freeze` are opt-in.
-- Exclusions use **gitignore** syntax (`.twinsyncignore` + config), via a proven matcher.
+- Exclusions use **gitignore** syntax (`.jumelleignore` + config), via a proven matcher.
 
 The full specification is in [`docs/SPEC.md`](docs/SPEC.md). Read sections 3 (invariants),
 5 (architecture) and 9 (security) before changing code. Design decisions are recorded as ADRs
@@ -38,10 +40,10 @@ crates/jumelle/             library: scan, plan, transfer, publish, protocol, pe
 crates/jumelle-path/        the one place where names and paths are parsed and checked
 crates/jumelle-cli/         the `jumelle` binary (sync, watch, init, install-peer, doctor)
 crates/jumelle-bench/       benchmark harness (Windows + WSL, records a canary)
-crates/twinsync-core/       prototype: pure reconcile/planner logic for the agreed state
-crates/twinsync-proto/      prototype: framing, codec, flow control
-crates/twinsync-fs/         prototype: FileSystem trait + mem implementation
-crates/twinsync-sim/        prototype: deterministic simulation harness with fault injection
+crates/jumelle-core/       prototype: pure reconcile/planner logic for the agreed state
+crates/jumelle-proto/      prototype: framing, codec, flow control
+crates/jumelle-fs/         prototype: FileSystem trait + mem implementation
+crates/jumelle-sim/        prototype: deterministic simulation harness with fault injection
 fuzz/                       cargo-fuzz targets
 docs/                       adr/, measurements/
 SPEC.md                     the design
@@ -54,8 +56,8 @@ cargo build --workspace
 cargo test --workspace                       # unit tests + in-process end-to-end (tests/local.rs)
 cargo peer                                   # Linux peer, cross-compiled (alias in .cargo/config.toml)
 # real Windows <-> WSL suite: see CONTRIBUTING.md (JUMELLE_TEST_PEER, --ignored)
-cargo test -p twinsync-sim                   # simulation, fixed seed set
-TWINSYNC_SIM_SEEDS=100000 cargo test -p twinsync-sim --release -- --ignored   # long run
+cargo test -p jumelle-sim                   # simulation, fixed seed set
+JUMELLE_SIM_SEEDS=100000 cargo test -p jumelle-sim --release -- --ignored   # long run
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo +nightly fuzz run proto_decode         # fuzzing (needs cargo-fuzz)
@@ -78,7 +80,7 @@ change touches reconcile, planner, apply or state, it must come with simulation 
 ### Core purity
 
 - No `std::fs`, `std::net`, `std::time::SystemTime/Instant`, threads, or randomness in
-  `twinsync-core` and `twinsync-proto`. Time and randomness are passed in.
+  `jumelle-core` and `jumelle-proto`. Time and randomness are passed in.
 - All decisions happen in the core. Executors (fs, engine) execute commands and report
   results; they contain no business rules.
 
@@ -97,9 +99,10 @@ change touches reconcile, planner, apply or state, it must come with simulation 
   checks elsewhere.
 - No `panic!`, `unwrap()` or `expect()` on data that comes from the peer, the disk or the
   network. Return typed errors.
-- `unsafe` only in platform modules (`jumelle::publish` today; `twinsync-fs` and
-  `twinsync-transport` in the prototypes), each block with a `// SAFETY:` comment
-  explaining the invariant.
+- `unsafe` only in platform modules (`jumelle::publish`, `jumelle::events::windows`,
+  `jumelle::scan::ntfs`, `jumelle::store`, the `jumelle-sparse-lab` experiment's `fsx`;
+  `jumelle-fs` and `jumelle-transport` in the prototypes), each block with a
+  `// SAFETY:` comment explaining the invariant.
 
 ### Performance
 
@@ -130,8 +133,8 @@ change touches reconcile, planner, apply or state, it must come with simulation 
 ## Simulation tips
 
 - Every failing simulation prints its seed. Reproduce with
-  `TWINSYNC_SIM_SEED=<seed> cargo test -p twinsync-sim reproduce -- --nocapture`.
-- Minimise the failing trace, then add it to `crates/twinsync-sim/regressions/`.
+  `JUMELLE_SIM_SEED=<seed> cargo test -p jumelle-sim reproduce -- --nocapture`.
+- Minimise the failing trace, then add it to `crates/jumelle-sim/regressions/`.
 - When you add a new I/O operation to the FileSystem trait, add its fault points to the
   simulated implementation in the same change.
 
@@ -162,4 +165,4 @@ change touches reconcile, planner, apply or state, it must come with simulation 
 - Writing a gitignore matcher by hand: use a proven implementation; the edge cases
   (negation, anchoring, `**`, directory-only patterns) are where bugs hide.
 - Putting logic in the daemon: it only hosts sessions and the named-pipe IPC; the engine is
-  the same as in `twinsync run`.
+  the same as in `jumelle run`.
