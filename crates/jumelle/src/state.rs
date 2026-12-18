@@ -1325,6 +1325,41 @@ mod tests {
         assert_eq!(reopen(&disk).1.saved, Some(next));
     }
 
+    /// The intent is flushed before `begin` returns (SPEC §11): a power cut at any later
+    /// point keeps it, so the interrupted round is recovered and its lot id never issued
+    /// again. Review finding: nothing failed if it was written without a flush.
+    #[test]
+    fn the_intent_survives_a_power_cut_right_after_it() {
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let t = [dir_entry("t")];
+        for base in [Some(sample()), None] {
+            let mut s = store.clone();
+            let syncs = s.disk_mut().syncs;
+            let first = base.is_none();
+            let i = Intent {
+                first,
+                ..intent(&t)
+            };
+            let lot = s.begin(base.as_ref(), i, &[]).unwrap();
+            assert!(s.disk_mut().syncs > syncs, "the intent was not flushed");
+            // Progress (not flushed), then the power goes during the next write.
+            s.progress(lot, &t).unwrap();
+            s.disk_mut().power_cut = true;
+            s.disk_mut().crash_in = Some(0);
+            assert!(s.progress(lot, &t).is_err());
+            let (again, loaded) = reopen(s.disk_mut());
+            assert!(again.next_seq() > lot, "lot {lot} could be issued again");
+            if first {
+                assert_eq!(loaded.saved, None, "the reset was lost");
+            } else {
+                assert_eq!(loaded.saved, Some(sample()), "unflushed progress kept");
+                let open: Vec<u64> = loaded.open.iter().map(|l| l.lot).collect();
+                assert_eq!(open, [lot], "the interrupted round is not recovered");
+            }
+        }
+    }
+
     #[test]
     fn a_recovery_closes_the_lots_after_one_it_keeps_open() {
         let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
