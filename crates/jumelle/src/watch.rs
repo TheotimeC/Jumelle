@@ -827,6 +827,16 @@ impl Run<'_> {
             self.last_full = Some(started);
             self.force = None;
         }
+        // A trigger narrower than the mode (`pull-now` in two-way) consumed the change
+        // events and the retries of the whole tree but only applied one direction: what
+        // it queued for the other would wait for the next rescan (never, with `rescan =
+        // "never"`). A full round in the mode follows at once.
+        let normal = mode.map_or(base, Mode::direction);
+        if let Some(narrower) = direction
+            && !normal.within(narrower)
+        {
+            self.force = Some(RoundCause::Mode);
+        }
         self.absorb(&session.take_hints());
         self.plan_retry(&report, scope.as_ref());
         Ok(Some(record(

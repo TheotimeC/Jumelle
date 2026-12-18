@@ -2802,6 +2802,11 @@ fn run_mode_seed(seed: u64, steps: usize) -> Result<(), String> {
         // A crashed round is recovered by the next full one; open lots survive the scoped
         // rounds in between (ADR 0016, review fixes).
         mode_round(&mut world, &mut rng, direction, round).map_err(|e| fail(&world, e))?;
+        // A trigger narrower than the mode (pull-now in two-way) is followed at once by a
+        // full round in the mode, as the engine does (`Run::execute`).
+        if full && !mode.within(direction) {
+            widened = true;
+        }
         check_quiescent(&world, &mut rng)?;
         if rng.chance(30) {
             let restricted = MODES[1 + rng.below(3)];
