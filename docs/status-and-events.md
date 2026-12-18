@@ -26,8 +26,8 @@ folder:
 
 `<pair>` is the same 32-hex-digit name as `<pair>.state` and `<pair>.journal`: a hash of
 the Windows folder (its real path), the Linux folder as configured and the distribution.
-`jumelle status --json` prints the path as `status_file`; the library gives it as
-`FolderPair::status_file(state_dir)` or `Session::status_file()`.
+`jumelle status --json` prints the path as `status_file` (so does `jumelle session list
+--json`, for each session).
 
 Who writes them: the process that owns the pair (it holds the pair lock), i.e. a running
 `jumelle sync`, `jumelle run` (or `watch`), a session of the daemon, or a one-off `flush`,
