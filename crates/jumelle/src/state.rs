@@ -20,6 +20,8 @@
 //!   compaction (no `--reset-state` needed). A snapshot is written to a temporary file,
 //!   flushed to disk, then renamed over the old one.
 //! * `<key>.journal`, the append-only **journal** and intent log of [`crate::journal`].
+//! * `<key>.decisions`, what waits for the user (held deletions, frozen conflicts) as
+//!   described in [`crate::decisions`]; replaced atomically when it changes (ADR 0017).
 //!
 //! A missing or damaged snapshot reads as "no agreed state" (its journal is then
 //! ignored): the next round behaves like a first sync (union of both trees, nothing
@@ -27,6 +29,7 @@
 //! refused with an error instead of being misread or replaced.
 
 use crate::{
+    decisions::Decisions,
     journal::{self, Change, Cursor, HEADER, Intent, Newer, OpenLot, Record, Stop, put_path},
     reconcile::Agreed,
     tree::Version,
@@ -77,6 +80,12 @@ pub(crate) fn state_file(dir: &Path, key: &[u8]) -> PathBuf {
 /// The journal of the snapshot `state`: same name, `.journal` extension.
 pub(crate) fn journal_file(state: &Path) -> PathBuf {
     state.with_extension("journal")
+}
+
+/// The decisions file of the state file `state`: same name, `.decisions` extension (see
+/// [`crate::decisions`]).
+pub(crate) fn decisions_file(state: &Path) -> PathBuf {
+    state.with_extension("decisions")
 }
 
 /// The lock file of the state file `state`: same name, `.lock` extension (see
@@ -153,6 +162,10 @@ fn decode_known(bytes: &[u8]) -> Option<(Saved, u64)> {
         SNAPSHOT_VERSION => r.u64()?,
         _ => return None,
     };
+    // Past any real journal: damage (and arithmetic on it could overflow).
+    if last_seq > journal::MAX_SEQ {
+        return None;
+    }
     let windows_id = r.array()?;
     let wsl_id = r.array()?;
     let mut files = BTreeMap::new();
@@ -196,6 +209,10 @@ pub(crate) trait Disk {
     fn replace_snapshot(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// The snapshot's name, for messages.
     fn name(&self) -> String;
+    /// The decisions file's contents, `None` if it does not exist.
+    fn read_decisions(&mut self) -> io::Result<Contents>;
+    /// Replaces the decisions file atomically, like the snapshot.
+    fn replace_decisions(&mut self, bytes: &[u8]) -> io::Result<()>;
 }
 
 /// The two files of a pair on the local disk. The journal stays open between writes.
@@ -284,26 +301,50 @@ impl Disk for FileDisk {
     }
 
     fn replace_snapshot(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let path = &self.snapshot;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-        let written = (|| {
-            let mut file = File::create(&temp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            rename_retrying(&temp, path)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        written.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        replace_file(&self.snapshot, bytes)
     }
 
     fn name(&self) -> String {
         self.snapshot.display().to_string()
+    }
+
+    fn read_decisions(&mut self) -> io::Result<Contents> {
+        read_optional(&decisions_file(&self.snapshot))
+    }
+
+    fn replace_decisions(&mut self, bytes: &[u8]) -> io::Result<()> {
+        replace_file(&decisions_file(&self.snapshot), bytes)
+    }
+}
+
+/// Replaces `path` atomically: a temporary file, written and flushed, renamed over it.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let written = (|| {
+        let mut file = File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        rename_retrying(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Reads the decisions file of a pair. A missing or damaged file reads as nothing
+/// waiting; a newer format is an error.
+pub(crate) fn read_decisions(disk: &mut impl Disk) -> io::Result<Decisions> {
+    match disk.read_decisions()? {
+        None => Ok(Decisions::default()),
+        Some(bytes) => match Decisions::decode(&bytes) {
+            Ok(found) => Ok(found.unwrap_or_default()),
+            Err(n) => Err(newer(disk, "decisions file", n)),
+        },
     }
 }
 
@@ -327,10 +368,16 @@ pub(crate) struct StateStore<D> {
     next_seq: u64,
     /// Where the next record goes; 0: the journal must be started (header first).
     end: u64,
+    /// Just past the last record whose number counts (see `journal::Decoded::raw_end`):
+    /// a journal started again without a snapshot goes on from there, so that a write
+    /// cut by a crash never takes away a number already handed out.
+    raw_end: u64,
     /// Size of the snapshot on disk.
     snapshot_len: u64,
     /// The files do not describe the state in memory (a write failed, or the files are
-    /// someone else's): the next write starts again from a snapshot.
+    /// someone else's), or the next number does not follow the last record read (numbers
+    /// were skipped so as never to reuse one, which a record appended there would read as
+    /// a gap): the next write starts again from a snapshot.
     rebase: bool,
     /// Lots without a commit in the journal. A snapshot cannot hold them, so the journal
     /// is not compacted while there are any (a full round recovers and closes them).
@@ -383,10 +430,12 @@ impl<D: Disk> StateStore<D> {
             Stop::Malformed => "journal: unreadable record; it and what follows ignored".to_owned(),
         });
         let snapshot_len = snapshot.as_ref().map_or(0, |b| b.len() as u64);
+        let last_read = decoded.records.last().map_or(base_seq, |(seq, _)| *seq);
         let mut store = Self {
             disk,
             next_seq: base_seq.max(decoded.last_seq) + 1,
             end: decoded.end,
+            raw_end: decoded.raw_end,
             snapshot_len,
             rebase: false,
             open: Vec::new(),
@@ -396,8 +445,9 @@ impl<D: Disk> StateStore<D> {
             if snapshot.is_some() {
                 note = Some("snapshot damaged or foreign: no agreed state".to_owned());
             }
-            // Records apply to a snapshot: without one, the journal starts again.
-            store.end = 0;
+            // Records apply to a snapshot: without one, what the journal holds is
+            // ignored, and new records go after it (they keep its numbers counted).
+            store.end = store.raw_end;
             return Ok((
                 store,
                 Loaded {
@@ -406,6 +456,9 @@ impl<D: Disk> StateStore<D> {
                 },
             ));
         };
+        // Numbers skipped after the records read (see `journal::Decoded::last_seq`): the
+        // next record cannot follow them.
+        store.rebase = store.next_seq != last_read.saturating_add(1);
         let (windows_id, wsl_id) = (saved.windows_id, saved.wsl_id);
         let replayed = journal::replay(Some(saved.agreed), decoded.records);
         store.open = replayed.open.iter().map(|l| l.lot).collect();
@@ -440,11 +493,64 @@ impl<D: Disk> StateStore<D> {
             disk,
             next_seq: base_seq.max(decoded.last_seq) + 1,
             end: decoded.end,
+            raw_end: decoded.raw_end,
             snapshot_len: snapshot.map_or(0, |b| b.len() as u64),
             rebase: true,
             open: Vec::new(),
             compact_at: 1 << 20,
         })
+    }
+
+    /// Sequence number of the next record: every lot id seen so far is below it.
+    #[cfg(test)]
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The next write starts again from a snapshot (which drops open lots).
+    #[cfg(test)]
+    pub(crate) fn rebase_pending(&self) -> bool {
+        self.rebase
+    }
+
+    /// Makes the next sequence number at least `seq` (never lower: a lot id is never
+    /// reused).
+    pub(crate) fn raise_next_seq(&mut self, seq: u64) {
+        let seq = seq.min(journal::MAX_SEQ + 1);
+        if seq > self.next_seq {
+            self.next_seq = seq;
+            // Records appended after the last one would read as a gap.
+            self.rebase = true;
+        }
+    }
+
+    /// Reads what waits for the user (see [`read_decisions`]), and keeps every lot id it
+    /// names below the next sequence number, even if the journal lost the records that
+    /// numbered them. With `has_state` false (no agreed state: a first sync, a reset or
+    /// a damaged snapshot), nothing it held or froze applies any more: only its lot
+    /// numbering is kept. Also returns whether the file must be rewritten.
+    pub(crate) fn load_decisions(&mut self, has_state: bool) -> io::Result<(Decisions, bool)> {
+        let found = match read_decisions(&mut self.disk) {
+            Ok(found) => found,
+            // Starting over (like `open_fresh`): a newer file is replaced, not misread.
+            Err(_) if !has_state => return Ok((Decisions::default(), true)),
+            Err(e) => return Err(e),
+        };
+        self.raise_next_seq(found.last_lot.saturating_add(1));
+        if has_state {
+            return Ok((found, false));
+        }
+        let kept = Decisions {
+            last_lot: found.last_lot,
+            ..Decisions::default()
+        };
+        let dirty = kept != found;
+        Ok((kept, dirty))
+    }
+
+    /// Replaces what waits for the user.
+    pub(crate) fn save_decisions(&mut self, decisions: &Decisions) -> io::Result<()> {
+        self.disk.replace_decisions(&decisions.encode())
     }
 
     #[cfg(test)]
@@ -471,6 +577,7 @@ impl<D: Disk> StateStore<D> {
         match self.disk.write_journal(offset, &bytes, sync) {
             Ok(()) => {
                 self.end = offset + bytes.len() as u64;
+                self.raw_end = self.end;
                 self.next_seq += records.len() as u64;
                 Ok(first_seq)
             }
@@ -490,10 +597,12 @@ impl<D: Disk> StateStore<D> {
         intent: &Intent,
         now: &[Change],
     ) -> io::Result<u64> {
-        if self.rebase
-            && let Some(saved) = base
-        {
-            self.compact(saved)?;
+        if self.rebase {
+            match base {
+                Some(saved) => self.compact(saved)?,
+                // Appended after every counted record: replayed, it forgets the state.
+                None => self.end = self.raw_end,
+            }
         }
         // A first-sync intent needs no snapshot: replayed, it forgets the state.
         self.rebase = false;
@@ -584,6 +693,7 @@ impl<D: Disk> StateStore<D> {
             // The old records stay where they are, already in the snapshot.
             Err(_) => self.end = 0,
         }
+        self.raw_end = self.end;
         Ok(())
     }
 }
@@ -611,6 +721,7 @@ fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
 pub(crate) struct MemDisk {
     pub snapshot: Option<Vec<u8>>,
     pub journal: Option<Vec<u8>>,
+    pub decisions: Option<Vec<u8>>,
     /// Operations left before the crash; `None`: no crash.
     pub crash_in: Option<usize>,
     /// Chooses how many bytes a cut write leaves.
@@ -677,6 +788,20 @@ impl Disk for MemDisk {
 
     fn name(&self) -> String {
         "memory".to_owned()
+    }
+
+    fn read_decisions(&mut self) -> io::Result<Contents> {
+        Ok(self.decisions.clone())
+    }
+
+    fn replace_decisions(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.tick() {
+            return Err(crashed());
+        }
+        self.decisions = Some(bytes.to_vec());
+        self.writes += 1;
+        self.syncs += 1;
+        Ok(())
     }
 }
 
@@ -1044,5 +1169,120 @@ mod tests {
         let (_, loaded) = reopen(moved.disk_mut());
         assert_eq!(loaded.saved, Some(sample()));
         assert_eq!(loaded.open.len(), 1);
+    }
+
+    /// A store with a snapshot and lots 2..=5 in its journal (each committed).
+    fn journaled() -> (StateStore<MemDisk>, Vec<u64>) {
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let t = [("t".to_owned(), Some(Entry::Dir))];
+        let mut lots = Vec::new();
+        for _ in 0..2 {
+            let lot = store.begin(Some(&sample()), &intent(&t), &[]).unwrap();
+            store.commit(false, Some(lot), 0, &[], &sample()).unwrap();
+            lots.push(lot);
+        }
+        (store, lots)
+    }
+
+    #[test]
+    fn lot_ids_are_never_reused_after_a_damaged_record() {
+        let (store, lots) = journaled();
+        let disk = store.into_disk();
+        let journal = disk.journal.clone().unwrap();
+        // Damage the first record's body: the records after it are walked, not lost.
+        let mut damaged = disk.clone();
+        damaged.journal.as_mut().unwrap()[HEADER.len() + 40] ^= 1;
+        let (mut again, loaded) = reopen(&damaged);
+        assert!(loaded.note.is_some());
+        let last = *lots.last().unwrap();
+        assert!(
+            again.next_seq() > last + 1,
+            "{} after {last}",
+            again.next_seq()
+        );
+        // The skipped numbers are written down in a snapshot before anything else, so
+        // that the next records read back.
+        let lot = again.begin(Some(&sample()), &intent(&[]), &[]).unwrap();
+        assert!(lot > last + 1);
+        let t = [("u".to_owned(), None)];
+        again.commit(false, Some(lot), 0, &t, &sample()).unwrap();
+        let (third, loaded) = reopen(&again.into_disk());
+        assert_eq!(loaded.saved, Some(sample()));
+        assert!(loaded.open.is_empty());
+        assert!(third.next_seq() > lot);
+        assert_ne!(journal, damaged.journal.unwrap());
+    }
+
+    #[test]
+    fn a_journal_started_again_without_a_snapshot_keeps_its_numbers() {
+        // A first sync's intent, then a crash: no snapshot yet.
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        let first = Intent {
+            first: true,
+            ..Intent::default()
+        };
+        assert_eq!(store.begin(None, &first, &[]).unwrap(), 1);
+        // The next session's intent is cut by a crash at every length: lot 1 is never
+        // handed out again.
+        for tear in 0..60 {
+            let (mut next, loaded) = reopen(store.disk_mut());
+            assert_eq!(loaded.saved, None);
+            next.disk_mut().crash_in = Some(0);
+            next.disk_mut().tear = tear;
+            assert!(next.begin(None, &first, &[]).is_err());
+            let (mut third, _) = reopen(next.disk_mut());
+            assert!(third.begin(None, &first, &[]).unwrap() > 1, "tear {tear}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_numbered_out_of_range_is_damage() {
+        for seq in [journal::MAX_SEQ + 1, u64::MAX] {
+            let disk = MemDisk {
+                snapshot: Some(encode_snapshot(&sample(), seq)),
+                ..MemDisk::default()
+            };
+            let (mut store, loaded) = reopen(&disk);
+            assert_eq!(loaded.saved, None);
+            assert!(loaded.note.is_some());
+            store.begin(None, &Intent::default(), &[]).unwrap();
+        }
+        // The largest number accepted still leaves room for the next one.
+        let disk = MemDisk {
+            snapshot: Some(encode_snapshot(&sample(), journal::MAX_SEQ)),
+            ..MemDisk::default()
+        };
+        let (store, loaded) = reopen(&disk);
+        assert_eq!(loaded.saved, Some(sample()));
+        assert_eq!(store.next_seq(), journal::MAX_SEQ + 1);
+    }
+
+    #[test]
+    fn held_lot_ids_stay_below_the_next_number_when_the_journal_lost_them() {
+        let (mut store, lots) = journaled();
+        let decisions = Decisions {
+            last_lot: 40,
+            ..Decisions::default()
+        };
+        store.save_decisions(&decisions).unwrap();
+        // The journal is lost (an outside truncation): the decisions file still knows.
+        let mut disk = store.into_disk();
+        disk.journal = Some(HEADER.to_vec());
+        let (mut again, loaded) = reopen(&disk);
+        assert_eq!(loaded.saved, Some(sample()));
+        assert!(again.next_seq() <= *lots.last().unwrap());
+        let (found, dirty) = again.load_decisions(true).unwrap();
+        assert_eq!((found, dirty), (decisions.clone(), false));
+        assert_eq!(again.next_seq(), 41);
+        let lot = again.begin(Some(&sample()), &intent(&[]), &[]).unwrap();
+        assert_eq!(lot, 41);
+        again.commit(false, Some(lot), 0, &[], &sample()).unwrap();
+        let (mut third, loaded) = reopen(&again.into_disk());
+        assert_eq!(loaded.saved, Some(sample()));
+        assert!(third.next_seq() > 41);
+        // Without agreed state, only the numbering is kept.
+        let (kept, _) = third.load_decisions(false).unwrap();
+        assert_eq!(kept.last_lot, 40);
     }
 }

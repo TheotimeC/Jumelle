@@ -154,16 +154,20 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle restore --list [PATH-PREFIX]` | Lists the versions kept in `.jumelle/trash` and `.jumelle/conflicts` on both sides, newest first, with an ID for each. |
 | `jumelle restore <ID\|PATH> [--to NEW-PATH]` | Puts a kept version back on its side, without replacing anything ([details](#%EF%B8%8F-restore-a-file)). |
 | `jumelle status [--json]` | What the running (or last) `sync`/`watch` of the pair reports: state, last round, conflicts, blocked paths, held deletions. Reads a file only. Exit code `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status ([details](#-status-for-uis-and-scripts)). |
+| `jumelle conflicts` | Lists what waits for a decision, from the last sync: conflicts frozen by their policy (both sizes and hashes, the rule) and deletions held by the mass-deletion guard (lot id). Needs no WSL; works while `watch` runs. Exit code `1` if a conflict is frozen. |
+| `jumelle resolve <PATH> --keep alpha\|beta` | Resolves a frozen conflict: keeps the Windows (`alpha`) or WSL (`beta`) version on both sides; the other one goes to `.jumelle/conflicts/` first. Refused (exit code `2`) if either side changed the file since it was reported. |
+| `jumelle approve <LOT-ID>` | Applies the deletions the mass-deletion guard held, by the lot id the sync printed: only those whose files both sides still hold as they were. |
 
-Common flags for `sync`, `watch` and `doctor` (`restore` takes the folder, `--config`,
-`--distro`, `--peer`, `--transport` and `--json` ones):
+Common flags for `sync`, `watch` and `doctor` (`restore`, `conflicts`, `resolve` and
+`approve` take the folder, `--config`, `--distro`, `--peer`, `--transport` and `--json`
+ones):
 
 | Flag | Meaning |
 |---|---|
 | `-n, --dry-run` | Plan only: show what would be copied, deleted or resolved; changes nothing and saves no state. |
 | `--direction to-wsl\|to-windows\|both` | One-way sync. |
-| `--conflicts alpha-wins\|beta-wins\|freeze` | Who wins when both sides changed a file: Windows (default), WSL, or nobody (both kept, reported). The loser is kept in `.jumelle/conflicts/`. |
-| `--allow-mass-delete` | Apply deletions held back by the mass-deletion guard. |
+| `--conflicts alpha-wins\|beta-wins\|freeze` | Who wins when both sides changed a file: Windows (default), WSL, or nobody (both kept, reported until `jumelle resolve`). The loser is kept in `.jumelle/conflicts/`. Replaces the default policy only: per-path rules still apply. |
+| `--allow-mass-delete` | Apply every deletion the mass-deletion guard would hold, for this run (`jumelle approve` applies one reviewed lot instead). |
 | `--reset-state` | Forget the saved agreed state (after a tree identity error, or to start over); the next pass behaves like a first sync. |
 | `-i, --ignore PATTERN` | Extra exclusion, gitignore syntax (repeatable). |
 | `--fast` | Skip power-loss flushes (see [durability](#durability)). |
@@ -194,10 +198,19 @@ workers = 8                           # threads per side (default: CPU count, 2 
 idle-timeout = "120s"                 # stop a peer that makes no progress; "none" to disable
 ignore-file = ".jumelleignore"        # "" to disable
 hash-cache = true                     # keep Windows file hashes between runs (see below)
-conflicts = "alpha-wins"              # or "beta-wins", "freeze"
+conflicts = "alpha-wins"              # or "beta-wins", "freeze"; or the table below
 mass-delete = { count = 1000, fraction = 0.2 }   # deletions per side held without approval
 
 ignore = ["node_modules/", "target/", ".venv/", "*.tmp"]
+
+# Instead of `conflicts = "..."` (one or the other): a default and per-path rules
+# (gitignore patterns, first match wins).
+# [conflicts]
+# default = "alpha-wins"
+# rules = [
+#     { pattern = "*.lock", policy = "freeze" },         # decide by hand: jumelle resolve
+#     { pattern = "generated/", policy = "beta-wins" },  # files the Linux side owns
+# ]
 
 [watch]
 events = true                         # false: poll every `interval` instead
@@ -314,8 +327,12 @@ Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gi
 
 **Mass-deletion guard.** If one sync would delete more files on one side than
 `max(count, fraction × synced files)` (by default `max(1000, 20%)`), none of those
-deletions are applied: they are reported as skipped (exit code `1`) and stay pending.
-Run once with `--allow-mass-delete` to apply them. Copies and edits still go through.
+deletions are applied: they are reported as skipped (exit code `1`) and stay pending, as a
+lot with an id (`jumelle conflicts` shows it). Check them, then run `jumelle approve
+<LOT-ID>`: it applies exactly those deletions whose files both sides still hold as they
+were; anything changed since is synced as usual. A later sync that holds a different set
+of deletions replaces the lot (its old id is refused). `--allow-mass-delete` approves
+every deletion of one run instead. Copies and edits still go through.
 
 **One sync at a time.** A `sync`, `watch` or `restore` holds a lock on its pair of
 folders (`%LOCALAPPDATA%\jumelle\state\<pair>.lock`) for its whole run; a second one on
@@ -512,7 +529,10 @@ figures, caveats and public sources:
   killed, so there is never a stale lock to delete. `jumelle doctor` reports the same
   error in its dry run while a `watch` runs.
 - **"deletion held back by the mass-deletion guard"**: check that the deletions are
-  intended, then run `jumelle sync --allow-mass-delete` once.
+  intended, then run the `jumelle approve <LOT-ID>` the message names.
+- **"changed since it was reported as a frozen conflict"** (`jumelle resolve`): a side
+  edited the file after the sync that froze it. Run `jumelle sync` (or look at `jumelle
+  conflicts`), then resolve again.
 - **Linux folder on `/mnt/c/...`**: that is the Windows disk seen through 9P; pick a
   folder under `~` instead.
 - **TCP transport refused or slow to start**: it depends on WSL localhost forwarding,

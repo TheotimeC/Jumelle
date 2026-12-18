@@ -900,10 +900,11 @@ fn conflict_entries(
         .collect()
 }
 
-/// The `held_lots` list. Today (before persisted held lots) it is derived from the
-/// standing blocked paths with reason [`SkipReason::MassDeletion`]: one entry per side,
-/// whose id is the lot of the round that last held deletions on that side (`round_lot`,
-/// if `this_round` holds some there), and whose `created` is kept from `previous`.
+/// The `held_lots` list, from the standing blocked paths with reason
+/// [`SkipReason::MassDeletion`]: one entry per side, whose id is the lot waiting for
+/// `jumelle approve` (ADR 0017: [`SyncReport::held_lot`], passed as `round_lot`, when
+/// `this_round` holds deletions on that side; otherwise the id shown before), and whose
+/// `created` is kept from `previous`.
 fn held_lots(
     standing: &[Skipped],
     this_round: &[Skipped],
@@ -1391,7 +1392,13 @@ impl Shared {
         } else {
             &inner.held
         };
-        let held = held_lots(standing.skipped, &report.skipped, report.lot, previous, now);
+        let held = held_lots(
+            standing.skipped,
+            &report.skipped,
+            report.held_lot,
+            previous,
+            now,
+        );
         for lot in &held {
             let before = inner.held.iter().find(|l| l.side == lot.side);
             if before.is_none_or(|b| (b.id, b.count) != (lot.id, lot.count)) {

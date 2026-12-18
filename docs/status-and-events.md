@@ -178,7 +178,7 @@ Conflicts the policy decided are not listed: they are settled (see the `conflict
 
 | Field | Type | Meaning | Since |
 |---|---|---|---|
-| `id` | string | Stable id: 16 hex digits of a keyed BLAKE3 hash of the full path, so it names the conflict even when `path` is truncated. | 1 |
+| `id` | string | Stable id: 16 hex digits of a keyed BLAKE3 hash of the full path, so it names the conflict even when `path` is truncated. It names the path, not the versions: the `id` of `jumelle conflicts --json` (which also changes when either version changes) is a different value. `jumelle resolve` takes the path. | 1 |
 | `path` | string | Tree-relative path, `/`-separated. | 1 |
 | `truncated` | boolean, optional | Present and true if `path` was cut. | 1 |
 | `since` | timestamp | When it was first seen (kept across writers while it stands). | 1 |
@@ -198,7 +198,7 @@ in `blocked` with reason `MassDeletion`.
 
 | Field | Type | Meaning | Since |
 |---|---|---|---|
-| `id` | integer \| null | The journal lot id holding them, to approve them by id (`jumelle approve <lot-id>`, when available). `null` when no lot was recorded (no state folder, or a round with nothing else to apply). | 1 |
+| `id` | integer \| null | The id of the lot waiting for approval: `jumelle approve <id>` applies it (ADR 0017). `null` when no lot was recorded (no state folder, or a dry run). | 1 |
 | `side` | string | Where the deletions would happen. | 1 |
 | `count` | integer | Held deletions. | 1 |
 | `created` | timestamp | When they were first seen held. | 1 |

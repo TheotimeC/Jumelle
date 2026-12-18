@@ -1,6 +1,7 @@
 //! `jumelle`: sync a Windows folder with a WSL folder from the command line.
 
 mod config;
+mod decide;
 mod restore;
 mod setup;
 mod status;
@@ -85,6 +86,23 @@ enum Command {
     /// heartbeat is older than three intervals, is shown as offline. Exit code: 0 synced, 1
     /// syncing, pending, conflict or offline, 2 error or no status.
     Status(status::StatusArgs),
+    /// List what waits for a decision, from the last sync: conflicts frozen by their
+    /// policy (with both versions) and deletions held by the mass-deletion guard (with
+    /// their lot id). Needs no WSL and works while `watch` runs. Exit code: 1 if a
+    /// conflict is frozen, 0 otherwise.
+    Conflicts(decide::ConflictsArgs),
+    /// Resolve a frozen conflict: keep alpha's (Windows) or beta's (WSL) version on both
+    /// sides; the other version goes to its side's .jumelle/conflicts first. Refused if
+    /// either side changed the file since it was reported. Exit code: 0 resolved, 2
+    /// refused or error.
+    ///
+    /// Example: `jumelle resolve Cargo.lock --keep alpha`.
+    Resolve(decide::ResolveArgs),
+    /// Apply the deletions the mass-deletion guard held back, by the lot id the sync
+    /// reported: only those whose files both sides still hold as they were; anything
+    /// changed since is synced as usual. Exit codes as for sync; 2 if the lot is not the
+    /// one waiting (unknown, applied or superseded by a newer sync).
+    Approve(decide::ApproveArgs),
 }
 
 #[derive(Args)]
@@ -137,6 +155,9 @@ fn main() -> ExitCode {
         Command::Doctor(args) => setup::doctor(&args),
         Command::Restore(args) => restore::run(&args),
         Command::Status(args) => status::run(&args),
+        Command::Conflicts(args) => decide::conflicts(&args),
+        Command::Resolve(args) => decide::resolve(&args),
+        Command::Approve(args) => decide::approve(&args),
     };
     match result {
         Ok(code) => ExitCode::from(code),

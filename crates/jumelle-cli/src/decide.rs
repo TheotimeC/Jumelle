@@ -1,0 +1,426 @@
+//! `jumelle conflicts`, `jumelle resolve` and `jumelle approve` (ADR 0017): what waits for
+//! the user, and the user's decisions.
+
+use crate::config::{self, Resolved, SyncArgs, TransportArg};
+use clap::{Args, ValueEnum};
+use jumelle::{PendingDecisions, Session, Side, SyncReport, human_bytes, printable};
+use std::{io, path::PathBuf, time::UNIX_EPOCH};
+
+/// The folder pair, as for `jumelle restore`.
+#[derive(Args, Clone, Default)]
+pub struct PairArgs {
+    /// Windows folder (overrides `windows` in the config).
+    #[arg(long, value_name = "PATH")]
+    windows: Option<PathBuf>,
+    /// Linux folder: absolute or ~/... (overrides `linux`).
+    #[arg(long, visible_alias = "wsl", value_name = "PATH")]
+    linux: Option<String>,
+    /// Config file (default: ./jumelle.toml if it exists).
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// WSL distribution (default: the WSL default distribution).
+    #[arg(short, long)]
+    distro: Option<String>,
+    /// Linux path of jumelle-peer [default: ~/.local/bin/jumelle-peer].
+    #[arg(long)]
+    peer: Option<String>,
+    /// Transport between Windows and WSL.
+    #[arg(long, value_enum)]
+    transport: Option<TransportArg>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+impl PairArgs {
+    fn resolve(&self) -> io::Result<Resolved> {
+        config::resolve(&SyncArgs {
+            windows: self.windows.clone(),
+            wsl: self.linux.clone(),
+            config: self.config.clone(),
+            distro: self.distro.clone(),
+            peer: self.peer.clone(),
+            transport: self.transport,
+            json: self.json,
+            ..SyncArgs::default()
+        })
+    }
+}
+
+#[derive(Args)]
+pub struct ConflictsArgs {
+    #[command(flatten)]
+    pair: PairArgs,
+}
+
+#[derive(Args)]
+pub struct ResolveArgs {
+    /// The frozen path, as `jumelle conflicts` lists it.
+    path: String,
+    /// The version to keep: alpha (Windows) or beta (WSL). The other side's version is
+    /// moved to its .jumelle/conflicts first.
+    #[arg(long, value_enum)]
+    keep: KeepArg,
+    #[command(flatten)]
+    pair: PairArgs,
+}
+
+#[derive(Args)]
+pub struct ApproveArgs {
+    /// The lot id the sync reported (`jumelle conflicts` shows it too).
+    #[arg(value_name = "LOT-ID")]
+    lot: u64,
+    #[command(flatten)]
+    pair: PairArgs,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KeepArg {
+    /// The Windows version.
+    #[value(alias = "windows")]
+    Alpha,
+    /// The WSL version.
+    #[value(alias = "wsl")]
+    Beta,
+}
+
+impl From<KeepArg> for Side {
+    fn from(k: KeepArg) -> Self {
+        match k {
+            KeepArg::Alpha => Side::Windows,
+            KeepArg::Beta => Side::Wsl,
+        }
+    }
+}
+
+/// Lists what waits, from the saved state (no peer, no lock: works while `watch` runs).
+/// Exit code 1 if a conflict is frozen, 0 otherwise.
+pub fn conflicts(args: &ConflictsArgs) -> io::Result<u8> {
+    let r = args.pair.resolve()?;
+    let pending = r.pair.pending_decisions(&r.options)?;
+    let (text, code) = show_pending(&pending, r.json);
+    print!("{text}");
+    Ok(code)
+}
+
+pub fn resolve(args: &ResolveArgs) -> io::Result<u8> {
+    let r = args.pair.resolve()?;
+    let mut session = r.pair.connect(r.transport, r.options.clone())?;
+    let (report, code) = run_resolve(&mut session, &args.path, args.keep.into())?;
+    crate::print_report(&report, &r);
+    Ok(code)
+}
+
+pub fn approve(args: &ApproveArgs) -> io::Result<u8> {
+    let r = args.pair.resolve()?;
+    let mut session = r.pair.connect(r.transport, r.options.clone())?;
+    let (report, code) = run_approve(&mut session, args.lot)?;
+    crate::print_report(&report, &r);
+    Ok(code)
+}
+
+/// Resolves `path` keeping `keep`'s version. Exit code 0 when resolved; every refusal is
+/// an error (exit code 2).
+fn run_resolve(session: &mut Session, path: &str, keep: Side) -> io::Result<(SyncReport, u8)> {
+    Ok((session.resolve(path, keep)?, 0))
+}
+
+/// Approves lot `lot`. Exit codes as for `jumelle sync` (0 in sync, 1 something left);
+/// an unknown or superseded lot is an error (exit code 2).
+fn run_approve(session: &mut Session, lot: u64) -> io::Result<(SyncReport, u8)> {
+    let report = session.approve(lot)?;
+    let code = if report.is_converged() { 0 } else { 1 };
+    Ok((report, code))
+}
+
+/// The listing of `jumelle conflicts` and its exit code.
+fn show_pending(p: &PendingDecisions, json: bool) -> (String, u8) {
+    let code = u8::from(!p.frozen.is_empty());
+    if json {
+        return (format!("{}\n", pending_json(p)), code);
+    }
+    let mut out = String::new();
+    if p.frozen.is_empty() {
+        out.push_str("no frozen conflicts\n");
+    } else {
+        out.push_str(&format!(
+            "{} frozen conflict(s) (both versions kept; resolve with `jumelle resolve <path> \
+             --keep alpha|beta`):\n",
+            p.frozen.len()
+        ));
+        for f in &p.frozen {
+            out.push_str(&format!(
+                "  {}  [{}]  Windows {} {}, WSL {} {}  ({})\n",
+                printable(&f.path),
+                f.id,
+                human_bytes(f.windows_size),
+                &f.windows_hash[..12.min(f.windows_hash.len())],
+                human_bytes(f.wsl_size),
+                &f.wsl_hash[..12.min(f.wsl_hash.len())],
+                printable(&f.rule)
+            ));
+        }
+    }
+    for lot in &p.held {
+        out.push_str(&format!(
+            "held deletions: lot {}, {} file(s) on {} (approve with `jumelle approve {}`)\n",
+            lot.id, lot.count, lot.side, lot.id
+        ));
+    }
+    (out, code)
+}
+
+fn pending_json(p: &PendingDecisions) -> serde_json::Value {
+    let frozen: Vec<_> = (p.frozen.iter())
+        .map(|f| {
+            serde_json::json!({
+                "id": f.id,
+                "path": f.path,
+                "windows": { "size": f.windows_size, "hash": f.windows_hash },
+                "wsl": { "size": f.wsl_size, "hash": f.wsl_hash },
+                "rule": f.rule,
+            })
+        })
+        .collect();
+    let held: Vec<_> = (p.held.iter())
+        .map(|h| {
+            serde_json::json!({
+                "id": h.id,
+                "side": h.side,
+                "count": h.count,
+                "created": h.created.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            })
+        })
+        .collect();
+    serde_json::json!({ "frozen": frozen, "held": held })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jumelle::{ConflictPolicy, SyncOptions, serve};
+    use std::{fs, path::Path, thread::JoinHandle};
+
+    /// A Windows and a WSL folder in a temporary folder, synced in-process.
+    struct Pair {
+        tmp: tempfile::TempDir,
+    }
+
+    impl Pair {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            for side in ["windows", "wsl", "state"] {
+                fs::create_dir(tmp.path().join(side)).unwrap();
+            }
+            Self { tmp }
+        }
+
+        fn root(&self, side: Side) -> std::path::PathBuf {
+            self.tmp.path().join(match side {
+                Side::Windows => "windows",
+                Side::Wsl => "wsl",
+            })
+        }
+
+        fn write(&self, side: Side, path: &str, data: &str) {
+            let p = self.root(side).join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, data).unwrap();
+        }
+
+        fn read(&self, side: Side, path: &str) -> Option<String> {
+            fs::read_to_string(self.root(side).join(path)).ok()
+        }
+
+        fn options(&self) -> SyncOptions {
+            SyncOptions::default()
+                .state_dir(Some(self.tmp.path().join("state")))
+                .conflicts(ConflictPolicy::AlphaWins)
+                .conflict_rule("*.lock", ConflictPolicy::Freeze)
+                .mass_delete(2, 0.0)
+        }
+
+        fn connect(&self) -> (Session, JoinHandle<io::Result<()>>) {
+            let (from_peer, to_controller) = io::pipe().unwrap();
+            let (from_controller, to_peer) = io::pipe().unwrap();
+            let root = self.root(Side::Wsl);
+            let peer = std::thread::spawn(move || serve(&root, from_controller, to_controller));
+            let session =
+                Session::from_streams(self.root(Side::Windows), from_peer, to_peer, self.options())
+                    .unwrap();
+            (session, peer)
+        }
+
+        /// One sync in a new session; what waits afterwards.
+        fn sync(&self) -> (SyncReport, PendingDecisions) {
+            let (mut session, peer) = self.connect();
+            let report = session.sync().unwrap();
+            let pending = session.pending_decisions();
+            drop(session);
+            peer.join().unwrap().unwrap();
+            (report, pending)
+        }
+
+        fn with_session<T>(&self, f: impl FnOnce(&mut Session) -> T) -> T {
+            let (mut session, peer) = self.connect();
+            let out = f(&mut session);
+            drop(session);
+            peer.join().unwrap().unwrap();
+            out
+        }
+    }
+
+    fn json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_frozen_conflict_is_listed_then_resolved() {
+        let p = Pair::new();
+        p.write(Side::Windows, "Cargo.lock", "base");
+        p.write(Side::Windows, "src/main.rs", "base");
+        p.sync();
+        p.write(Side::Windows, "Cargo.lock", "windows");
+        p.write(Side::Wsl, "Cargo.lock", "wsl");
+        p.write(Side::Windows, "src/main.rs", "windows");
+        p.write(Side::Wsl, "src/main.rs", "wsl");
+        let (report, pending) = p.sync();
+        // The rule froze the lock file; the default decided the other one.
+        assert_eq!(report.conflicts, ["Cargo.lock"]);
+        assert_eq!(p.read(Side::Wsl, "src/main.rs").as_deref(), Some("windows"));
+
+        let (text, code) = show_pending(&pending, true);
+        assert_eq!(code, 1);
+        let v = json(&text);
+        let f = &v["frozen"][0];
+        assert_eq!(f["path"], "Cargo.lock");
+        assert_eq!(f["rule"], "rules[0] \"*.lock\" (freeze)");
+        assert_eq!(f["windows"]["size"], 7);
+        assert_eq!(f["wsl"]["size"], 3);
+        assert_eq!(f["windows"]["hash"].as_str().unwrap().len(), 64);
+        assert_ne!(f["windows"]["hash"], f["wsl"]["hash"]);
+        assert_eq!(f["id"].as_str().unwrap().len(), 16);
+        assert_eq!(v["held"], serde_json::json!([]));
+        let (text, _) = show_pending(&pending, false);
+        assert!(
+            text.contains("Cargo.lock") && text.contains("1 frozen"),
+            "{text}"
+        );
+
+        // Not frozen: refused, nothing changed.
+        let e = p.with_session(|s| run_resolve(s, "src/main.rs", Side::Wsl).unwrap_err());
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        // Changed since it was reported: refused.
+        p.write(Side::Wsl, "Cargo.lock", "wsl, again");
+        let e = p.with_session(|s| run_resolve(s, "Cargo.lock", Side::Wsl).unwrap_err());
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(
+            p.read(Side::Windows, "Cargo.lock").as_deref(),
+            Some("windows")
+        );
+        // Seen again by a sync: resolvable.
+        let (_, pending) = p.sync();
+        assert_eq!(pending.frozen[0].wsl_size, 10);
+        let (report, code) = p
+            .with_session(|s| run_resolve(s, "Cargo.lock", Side::Wsl))
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(report.resolved.len(), 1);
+        assert_eq!(
+            p.read(Side::Windows, "Cargo.lock").as_deref(),
+            Some("wsl, again")
+        );
+        let (_, pending) = p.sync();
+        assert_eq!(show_pending(&pending, false).1, 0);
+        let kept = p.root(Side::Windows).join(".jumelle").join("conflicts");
+        assert!(kept.is_dir(), "the Windows version is kept");
+        assert!(config::report_json(&report).contains("\"held_lot\":null"));
+    }
+
+    #[test]
+    fn held_deletions_are_approved_by_their_lot_id() {
+        let p = Pair::new();
+        for name in ["a", "b", "c", "d"] {
+            p.write(Side::Windows, name, name);
+        }
+        p.sync();
+        for name in ["a", "b", "c"] {
+            fs::remove_file(p.root(Side::Wsl).join(name)).unwrap();
+        }
+        let (report, pending) = p.sync();
+        let lot = report.held_lot.expect("held");
+        assert_eq!(pending.held.len(), 1);
+        assert_eq!((pending.held[0].id, pending.held[0].count), (lot, 3));
+        assert_eq!(pending.held[0].side, Side::Windows);
+        let v = json(&config::report_json(&report));
+        assert_eq!(v["held_lot"], lot);
+        let (text, code) = show_pending(&pending, true);
+        assert_eq!(code, 0, "held deletions are not conflicts");
+        assert_eq!(json(&text)["held"][0]["id"], lot);
+        assert!(json(&text)["held"][0]["created"].as_u64().unwrap() > 0);
+
+        // An unknown lot: refused, with the waiting one named.
+        let e = p.with_session(|s| run_approve(s, lot + 100).unwrap_err());
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().contains(&format!("is {lot}")), "{e}");
+        assert!(p.read(Side::Windows, "a").is_some());
+
+        // A path changed since it was held is not deleted by the approval.
+        p.write(Side::Windows, "c", "edited");
+        let (report, code) = p.with_session(|s| run_approve(s, lot)).unwrap();
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(p.read(Side::Windows, "a"), None);
+        assert_eq!(p.read(Side::Windows, "b"), None);
+        assert_eq!(p.read(Side::Wsl, "c").as_deref(), Some("edited"));
+        // Applied: the lot is gone.
+        let e = p.with_session(|s| run_approve(s, lot).unwrap_err());
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().contains("no deletions are waiting"), "{e}");
+    }
+
+    #[test]
+    fn a_newer_sync_supersedes_a_held_lot() {
+        let p = Pair::new();
+        for name in ["a", "b", "c", "d", "e"] {
+            p.write(Side::Windows, name, name);
+        }
+        p.sync();
+        for name in ["a", "b", "c"] {
+            fs::remove_file(p.root(Side::Wsl).join(name)).unwrap();
+        }
+        let first = p.sync().0.held_lot.unwrap();
+        fs::remove_file(p.root(Side::Wsl).join("d")).unwrap();
+        let second = p.sync().0.held_lot.unwrap();
+        assert!(second > first);
+        let e = p.with_session(|s| run_approve(s, first).unwrap_err());
+        assert!(e.to_string().contains("superseded"), "{e}");
+        let (_, code) = p.with_session(|s| run_approve(s, second)).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(p.read(Side::Windows, "d"), None);
+        assert!(Path::new(&p.root(Side::Windows).join("e")).exists());
+    }
+
+    #[test]
+    fn keep_accepts_alpha_beta_and_side_names() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            resolve: ResolveArgs,
+        }
+        for (word, side) in [
+            ("alpha", Side::Windows),
+            ("windows", Side::Windows),
+            ("beta", Side::Wsl),
+            ("wsl", Side::Wsl),
+        ] {
+            let cli = Cli::try_parse_from(["x", "a.txt", "--keep", word]).unwrap();
+            assert_eq!(Side::from(cli.resolve.keep), side);
+        }
+        assert!(Cli::try_parse_from(["x", "a.txt", "--keep", "newest"]).is_err());
+        assert!(
+            Cli::try_parse_from(["x", "a.txt"]).is_err(),
+            "--keep is required"
+        );
+    }
+}

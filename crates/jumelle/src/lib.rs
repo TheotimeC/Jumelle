@@ -64,6 +64,8 @@
 //! moved into the trash or conflicts store first.
 
 mod apply;
+mod conflict_rules;
+mod decisions;
 mod events;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -94,6 +96,7 @@ mod tree;
 mod watch;
 mod wire;
 
+pub use decisions::{FrozenConflict, HeldLot, PendingDecisions};
 pub use options::{
     ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Progress, ProgressFn, Side,
     SyncOptions,

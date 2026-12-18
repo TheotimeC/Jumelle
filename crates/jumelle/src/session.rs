@@ -4,9 +4,11 @@
 use crate::peer::Duplex;
 use crate::trace::trace;
 use crate::{
-    ConflictPolicy, DEFAULT_IGNORE_FILE, Progress, Side, SkipReason, Skipped, SyncOptions,
-    SyncReport,
+    ConflictPolicy, DEFAULT_IGNORE_FILE, PendingDecisions, Progress, Side, SkipReason, Skipped,
+    SyncOptions, SyncReport,
     apply::{Applied, LocalPlan, apply},
+    conflict_rules::Rules,
+    decisions::{Decisions, FrozenRecord, HeldChange, HeldLotRecord, held_change},
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     lock::{PairLock, acquire as acquire_lock},
     plan::Protection,
@@ -24,8 +26,13 @@ use crate::{
         Done, View, check_identity, hold_unreadable, peer_displaced, peer_failures, peer_moved,
         planned, settle,
     },
-    state::{FileDisk, PROGRESS_BATCH, Saved, StateStore, TreeId, lock_file, pair_key, state_file},
-    store::{self, Bin, META_DIR, Meta, RestoreError, Restored, list_kept, restore_kept},
+    state::{
+        FileDisk, PROGRESS_BATCH, Saved, StateStore, TreeId, lock_file, pair_key, read_decisions,
+        state_file,
+    },
+    store::{
+        self, Bin, META_DIR, Meta, RestoreError, Restored, list_kept, restore_kept, utc_stamp,
+    },
     transfer::{Outcome, parse, receive_files, send_files},
     transport::Link,
     tree::Tree,
@@ -68,6 +75,14 @@ pub struct Session {
     open_lots: Vec<OpenLot>,
     /// Held while `state_file` is set: one owner per folder pair.
     lock: Option<PairLock>,
+    /// What waits for the user: held deletions and frozen conflicts (ADR 0017).
+    decisions: Decisions,
+    /// The decisions file does not match `decisions`: rewrite it at the next round.
+    decisions_dirty: bool,
+    /// Lot ids of held deletions when there is no journal to number them.
+    memory_lots: u64,
+    /// Why the last round refused to resolve a path; the session stays usable.
+    refused: Option<String>,
     /// The agreed state and both tree identities; `None` until a round completes (or
     /// when no saved state could be read): the next round is then a first sync.
     saved: Option<Saved>,
@@ -131,7 +146,7 @@ impl Session {
         link: Option<Link>,
         pair: Option<(&str, &str)>,
     ) -> io::Result<Self> {
-        let root = std::path::absolute(local_root)?;
+        let (root, state_key) = folder_key(local_root, pair)?;
         let tree = Tree::open(&root)?;
         let cache_file = options
             .hash_cache_dir
@@ -141,7 +156,6 @@ impl Session {
             .as_deref()
             .map(HashCache::load)
             .unwrap_or_default();
-        let state_key = session_key(&root, pair);
         let state_file = options
             .state_dir
             .as_deref()
@@ -151,7 +165,7 @@ impl Session {
             .as_deref()
             .map(|file| acquire_lock(&lock_file(file), options.lock_slot.as_ref()))
             .transpose()?;
-        let (store, saved, open_lots) = match &state_file {
+        let (mut store, saved, open_lots) = match &state_file {
             Some(file) if options.reset_state => (
                 Some(StateStore::open_fresh(FileDisk::new(file))?),
                 None,
@@ -166,6 +180,10 @@ impl Session {
             }
             None => (None, None, Vec::new()),
         };
+        let (decisions, decisions_dirty) = match &mut store {
+            Some(store) => store.load_decisions(saved.is_some())?,
+            None => (Decisions::default(), false),
+        };
         let mut session = Self {
             tree,
             options,
@@ -177,6 +195,10 @@ impl Session {
             store,
             open_lots,
             lock,
+            decisions,
+            decisions_dirty,
+            memory_lots: 0,
+            refused: None,
             saved,
             reader: FrameReader::new(input),
             writer: SharedWriter::new(output),
@@ -219,6 +241,7 @@ impl Session {
         if file != self.state_file {
             self.store = None;
             self.state_file = file;
+            self.decisions_dirty = true;
         }
         let wanted = self.state_file.as_deref().map(lock_file);
         if wanted.as_deref() != self.lock.as_ref().map(PairLock::path) {
@@ -240,7 +263,10 @@ impl Session {
         {
             // Another folder: it gets a snapshot of the state in memory at the next write.
             match StateStore::open_fresh(FileDisk::new(file)) {
-                Ok(store) => self.store = Some(store),
+                Ok(mut store) => {
+                    store.raise_next_seq(self.decisions.last_lot.saturating_add(1));
+                    self.store = Some(store);
+                }
                 Err(e) => {
                     trace!("controller", "agreed state not saved: {e}");
                     self.state_file = None;
@@ -257,13 +283,142 @@ impl Session {
 
     /// Runs one round that looks only at `scope` (on both sides), or at everything.
     pub(crate) fn sync_scoped(&mut self, scope: Option<&Scope>) -> io::Result<SyncReport> {
+        self.special_round(scope, Special::default())
+    }
+
+    /// What waits for the user on this pair, as the last rounds left it: conflicts frozen
+    /// by their policy, and the lot of deletions the mass-deletion guard holds back.
+    /// Read from the saved state when the session opened (with
+    /// [`SyncOptions::state_dir`]), then kept up to date by each round.
+    pub fn pending_decisions(&self) -> PendingDecisions {
+        PendingDecisions::from(&self.decisions)
+    }
+
+    /// The held lot waiting for approval, once per side that holds deletions (see
+    /// [`pending_decisions`](Self::pending_decisions)).
+    pub fn held_lots(&self) -> Vec<crate::HeldLot> {
+        self.pending_decisions().held
+    }
+
+    /// Applies the deletions of the held lot `lot` (SPEC §8.6, ADR 0017) in a full round:
+    /// each one only if both sides still hold exactly what they held when it was held
+    /// back; anything that changed since is reconciled as usual, and deletions beyond the
+    /// threshold that were not in the lot are held again (a new lot). The round is
+    /// otherwise a normal sync, journaled like any other.
+    ///
+    /// Fails with [`io::ErrorKind::NotFound`] if `lot` is not the lot waiting for
+    /// approval (unknown, already applied, or superseded by a newer one); the session
+    /// stays usable.
+    pub fn approve(&mut self, lot: u64) -> io::Result<SyncReport> {
+        let Some(held) = self.decisions.held.clone().filter(|h| h.id == lot) else {
+            let waiting = match &self.decisions.held {
+                Some(h) => format!(
+                    "the lot waiting for approval is {} ({} deletion(s) on Windows, {} in \
+                     WSL)",
+                    h.id,
+                    h.count(Side::Windows),
+                    h.count(Side::Wsl)
+                ),
+                None => "no deletions are waiting for approval".to_owned(),
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "lot {lot} is not waiting for approval (unknown, already applied or \
+                     superseded by a newer sync); {waiting}"
+                ),
+            ));
+        };
+        self.special_round(
+            None,
+            Special {
+                approve: Some(&held),
+                resolve: None,
+            },
+        )
+    }
+
+    /// Resolves the frozen conflict at `path` by hand (SPEC §4.3, ADR 0017): `keep`'s
+    /// version is applied to the other side, whose version is moved to its
+    /// `.jumelle/conflicts` first. The round is targeted at that one path and journaled
+    /// like any other.
+    ///
+    /// Fails, changing nothing and leaving the session usable, if `path` is not frozen
+    /// ([`io::ErrorKind::NotFound`]), if either side changed it since it was reported
+    /// ([`io::ErrorKind::InvalidData`]: sync again and look), or if the direction or a
+    /// protection forbids writing the other side ([`io::ErrorKind::PermissionDenied`]).
+    pub fn resolve(&mut self, path: &str, keep: Side) -> io::Result<SyncReport> {
+        let path = path.trim_matches('/').replace('\\', "/");
+        parse(&path)?;
+        let Some(record) = self.decisions.frozen.get(&path).cloned() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} is not a frozen conflict (see `jumelle conflicts`; a conflict is \
+                     frozen by a freeze policy and recorded by the sync that found it)",
+                    printable(&path)
+                ),
+            ));
+        };
+        let target = match keep {
+            Side::Windows => Side::Wsl,
+            Side::Wsl => Side::Windows,
+        };
+        let protected = target == Side::Windows && self.protection()?.covers(&path);
+        if !self.options.direction.allows(target) || protected {
+            let why = if protected {
+                "it is a settings file, which never comes from WSL"
+            } else {
+                "the direction of this session does not allow writing there"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cannot keep the {keep} version of {}: {why}",
+                    printable(&path)
+                ),
+            ));
+        }
+        let mut scope = Scope::default();
+        scope.add_shallow(path.rsplit_once('/').map_or("", |(dir, _)| dir));
+        let report = self.special_round(
+            Some(&scope),
+            Special {
+                approve: None,
+                resolve: Some((&record, keep)),
+            },
+        )?;
+        if let Some(why) = self.refused.take() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        if !report.resolved.iter().any(|r| r.path == path) {
+            let why = report
+                .skipped
+                .iter()
+                .find(|s| s.path == path)
+                .map_or("it could not be applied".to_owned(), |s| s.to_string());
+            return Err(io::Error::other(format!(
+                "{} was not resolved: {}",
+                printable(&path),
+                printable(&why)
+            )));
+        }
+        Ok(report)
+    }
+
+    fn special_round(
+        &mut self,
+        scope: Option<&Scope>,
+        special: Special<'_>,
+    ) -> io::Result<SyncReport> {
         if self.broken {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "this session failed earlier; open a new one",
             ));
         }
-        let result = self.round(scope);
+        self.refused = None;
+        let result = self.round(scope, special);
         // Cached folder handles would keep the user from renaming or deleting those
         // folders on Windows until the next round.
         self.tree.reset();
@@ -300,6 +455,25 @@ impl Session {
             }
         }
         Ok(patterns)
+    }
+
+    /// The conflict policy of every path: the options' rules and default, and the path
+    /// being resolved, if any.
+    fn rules(&self, resolve: Option<(&str, Side)>) -> io::Result<Rules> {
+        let policy = |p: ConflictPolicy| match p {
+            ConflictPolicy::AlphaWins => Policy::AlphaWins,
+            ConflictPolicy::BetaWins => Policy::BetaWins,
+            ConflictPolicy::Freeze => Policy::Freeze,
+        };
+        let list: Vec<(&str, Policy)> = (self.options.conflict_rules.iter())
+            .map(|(pattern, p)| (pattern.as_str(), policy(*p)))
+            .collect();
+        let rules = Rules::new(policy(self.options.conflicts), &list)?;
+        Ok(match resolve {
+            Some((path, Side::Windows)) => rules.resolve(path, Policy::AlphaWins),
+            Some((path, Side::Wsl)) => rules.resolve(path, Policy::BetaWins),
+            None => rules,
+        })
     }
 
     /// What may never be copied to Windows: the caller's list, the ignore file and
@@ -552,7 +726,7 @@ impl Session {
     /// One round (ADR 0011): identity, scans of both sides, reconciliation with the
     /// agreed state, the Windows steps here while the peer does the WSL ones, copies, then
     /// the new agreed state. The state is only replaced after a round that completed.
-    fn round(&mut self, scope: Option<&Scope>) -> io::Result<SyncReport> {
+    fn round(&mut self, scope: Option<&Scope>, special: Special<'_>) -> io::Result<SyncReport> {
         let started = Instant::now();
         let options = self.options.clone();
         options.notify(Progress::Started {
@@ -562,6 +736,9 @@ impl Session {
         let patterns = self.patterns()?;
         let ignore = matcher(&patterns)?;
         let protected = self.protection()?;
+        let rules = self.rules(special.resolve.map(|(r, keep)| (r.path.as_str(), keep)))?;
+        let only = special.resolve.map(|(r, _)| r.path.as_str());
+        let approved = special.approve.map(HeldLotRecord::approved);
         let first = self.saved.is_none();
         // Pruning walks the trash: only after full rounds, not after every watch event.
         let prune = (!options.dry_run && scope.is_none()).then_some(TrashLimits {
@@ -683,6 +860,26 @@ impl Session {
             }
             self.open_lots.clear();
         }
+        if let Some((record, _)) = special.resolve {
+            // Both sides must still hold what was reported (each compared with the record,
+            // never with each other's metadata), and nothing decided the path since.
+            let path = record.path.as_str();
+            if !record.still_holds(
+                &windows.files,
+                &wsl.files,
+                saved.as_ref().map(|s| &s.agreed),
+            ) {
+                self.finish_empty()?;
+                self.saved = saved;
+                self.refused = Some(format!(
+                    "{} changed since it was reported as a frozen conflict; nothing was \
+                     changed. Run `jumelle sync` to see the current state, then resolve it again",
+                    printable(path)
+                ));
+                report.elapsed = started.elapsed();
+                return Ok(report);
+            }
+        }
         let agreed = saved.as_ref().map(|s| &s.agreed);
         let inputs = Inputs {
             agreed,
@@ -695,18 +892,16 @@ impl Session {
                 dirs: &wsl.dirs,
             },
             direction: options.direction,
-            policy: match options.conflicts {
-                ConflictPolicy::AlphaWins => Policy::AlphaWins,
-                ConflictPolicy::BetaWins => Policy::BetaWins,
-                ConflictPolicy::Freeze => Policy::Freeze,
-            },
+            rules: &rules,
             protection: &protected,
             scope,
+            only,
             mass: MassDelete {
                 count: options.mass_delete_count,
                 fraction: options.mass_delete_fraction,
             },
             allow_mass_delete: options.allow_mass_delete,
+            approved: approved.as_ref(),
         };
         let actions = reconcile(&inputs);
         let bytes = actions
@@ -739,11 +934,14 @@ impl Session {
             journal::changes(agreed, &actions, &HashSet::new())
         };
         let (early, now) = Early::new(&actions, &targets);
+        // Held deletions other than the waiting lot's make a new lot: its id is the
+        // sequence number of this round's intent, written even if nothing else changes.
+        let held = held_change(self.decisions.held.as_ref(), &actions.held, scope.is_none());
         let lot = match &mut self.store {
-            Some(store) if !actions.is_empty() => {
+            Some(store) if !actions.is_empty() || held == HeldChange::New => {
                 let intent = Intent {
                     first,
-                    mass_approved: options.allow_mass_delete,
+                    mass_approved: actions.mass_approved,
                     summary: Summary::of(&actions),
                     targets,
                 };
@@ -821,6 +1019,10 @@ impl Session {
             }
         }
         self.saved = Some(next);
+        self.record_decisions(scope, only, &rules, &actions, held, lot, &mut report);
+        if let Some(file) = &self.state_file {
+            log_conflicts(file, &rules, &actions, &report, [&windows, &wsl]);
+        }
         if prune.is_some() {
             match meta.prune_trash(
                 SystemTime::now(),
@@ -841,6 +1043,70 @@ impl Session {
         );
         report.elapsed = started.elapsed();
         Ok(report)
+    }
+
+    /// Keeps what waits for the user up to date after a round that ran (not a dry run):
+    /// the held lot (a new one, the same, or none after a full round that held nothing)
+    /// and the frozen conflicts of the paths the round decided; rewrites the decisions
+    /// file when they changed. Names the held lot in the report.
+    #[allow(clippy::too_many_arguments)]
+    fn record_decisions(
+        &mut self,
+        scope: Option<&Scope>,
+        only: Option<&str>,
+        rules: &Rules,
+        actions: &crate::reconcile::Actions,
+        held: HeldChange,
+        lot: Option<u64>,
+        report: &mut SyncReport,
+    ) {
+        let created = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
+            .map(|f| FrozenRecord {
+                path: f.path.clone(),
+                versions: f.versions,
+                agreed: f.agreed,
+                rule: rules.label(f.rule),
+            })
+            .collect();
+        let memory_lots = &mut self.memory_lots;
+        let new_id = || {
+            lot.unwrap_or_else(|| {
+                *memory_lots += 1;
+                *memory_lots
+            })
+        };
+        let changed = self
+            .decisions
+            .record(held, &actions.held, new_id, created, frozen, |path| {
+                scope.is_none_or(|s| s.covers(path)) && only.is_none_or(|o| o == path)
+            })
+            || self.decisions_dirty;
+        if changed {
+            self.decisions_dirty = match &mut self.store {
+                Some(store) => match store.save_decisions(&self.decisions) {
+                    Ok(()) => false,
+                    Err(e) => {
+                        trace!("controller", "decisions not saved: {e}");
+                        true
+                    }
+                },
+                None => false,
+            };
+        }
+        if !actions.held.is_empty()
+            && let Some(lot) = &self.decisions.held
+        {
+            report.held_lot = Some(lot.id);
+            let hint = format!("; approve them with `jumelle approve {}`", lot.id);
+            for s in &mut report.skipped {
+                if s.reason == SkipReason::MassDeletion {
+                    s.detail.push_str(&hint);
+                }
+            }
+        }
     }
 
     fn forget(&mut self, paths: &[String]) {
@@ -1144,6 +1410,93 @@ impl From<Store> for PreservedStore {
     }
 }
 
+/// A round that does more than a sync: approve a held lot, or resolve one frozen path by
+/// keeping one side's version.
+#[derive(Default, Clone, Copy)]
+struct Special<'a> {
+    approve: Option<&'a HeldLotRecord>,
+    resolve: Option<(&'a FrozenRecord, Side)>,
+}
+
+/// Appends one line per conflict the round resolved to `<pair>.conflicts.jsonl`, next to
+/// the agreed state (SPEC §4.3: the conflicts store records path, hash, side, time and the
+/// rule that decided). Written by the controller only, never read back; a failure is
+/// traced and costs nothing but the record.
+fn log_conflicts(
+    state: &Path,
+    rules: &Rules,
+    actions: &crate::reconcile::Actions,
+    report: &SyncReport,
+    views: [&View; 2],
+) {
+    if report.resolved.is_empty() {
+        return;
+    }
+    let time = utc_stamp(SystemTime::now());
+    let mut lines = String::new();
+    for r in &report.resolved {
+        let (loser, displaced) = match r.winner {
+            Side::Windows => (Side::Wsl, &actions.displace_wsl),
+            Side::Wsl => (Side::Windows, &actions.displace_windows),
+        };
+        let Some(lost) = displaced.iter().find(|d| d.path == r.path) else {
+            continue;
+        };
+        let winner = views[usize::from(r.winner == Side::Wsl)]
+            .files
+            .get(&r.path)
+            .map(|v| v.hash);
+        let rule = (actions.decided.iter())
+            .find(|(p, _, _)| *p == r.path)
+            .map(|(_, _, rule)| rules.label(*rule));
+        let side = |s: Side| match s {
+            Side::Windows => "windows",
+            Side::Wsl => "wsl",
+        };
+        let hex = |h: &[u8; 32]| blake3::Hash::from_bytes(*h).to_hex().to_string();
+        lines.push_str(&format!(
+            "{{\"version\":1,\"time\":{},\"path\":{},\"side\":\"{}\",\"kept\":{},\
+             \"size\":{},\"hash\":\"{}\",\"winner\":\"{}\",\"winner_hash\":{},\"rule\":{}}}\n",
+            json_string(&time),
+            json_string(&r.path),
+            side(loser),
+            json_string(&r.kept),
+            lost.expected.len,
+            hex(&lost.expected.hash),
+            side(r.winner),
+            winner.map_or("null".to_owned(), |h| format!("\"{}\"", hex(&h))),
+            rule.map_or("null".to_owned(), |l| json_string(&l)),
+        ));
+    }
+    let path = state.with_extension("conflicts.jsonl");
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| f.write_all(lines.as_bytes()));
+    if let Err(e) = written {
+        trace!("controller", "conflicts log {}: {e}", path.display());
+    }
+}
+
+/// `text` as a JSON string.
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// What an idle session's listener reports.
 pub(crate) enum IdleEvent {
     Hint(Pending),
@@ -1237,6 +1590,30 @@ impl Drop for Session {
             slot.keep(lock);
         }
     }
+}
+
+/// The absolute Windows folder and the key of its folder pair (`pair`: the Linux folder
+/// and the distribution; `None` for a custom transport).
+fn folder_key(local_root: &Path, pair: Option<(&str, &str)>) -> io::Result<(PathBuf, Vec<u8>)> {
+    let root = std::path::absolute(local_root)?;
+    let key = session_key(&root, pair);
+    Ok((root, key))
+}
+
+/// What waits for the user on a folder pair, read from its saved state without connecting
+/// and without the pair lock (the files are replaced atomically, so a running `watch` is
+/// no obstacle). Nothing is written. Empty without [`SyncOptions::state_dir`].
+pub(crate) fn saved_decisions(
+    local_root: &Path,
+    pair: Option<(&str, &str)>,
+    options: &SyncOptions,
+) -> io::Result<PendingDecisions> {
+    let Some(dir) = options.state_dir.as_deref() else {
+        return Ok(PendingDecisions::default());
+    };
+    let (_, key) = folder_key(local_root, pair)?;
+    let mut disk = FileDisk::new(&state_file(dir, &key));
+    Ok(PendingDecisions::from(&read_decisions(&mut disk)?))
 }
 
 /// The cache file of the Windows folder `root` inside `dir`: named after a hash of the

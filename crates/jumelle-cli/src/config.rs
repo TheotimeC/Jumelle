@@ -6,9 +6,12 @@ use jumelle::{
     WatchOptions,
     status::{EventLogOptions, ReporterOptions},
 };
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, Visitor},
+};
 use std::{
-    io,
+    fmt, io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -115,6 +118,76 @@ pub enum ConflictsArg {
     Freeze,
 }
 
+impl From<ConflictsArg> for ConflictPolicy {
+    fn from(c: ConflictsArg) -> Self {
+        match c {
+            ConflictsArg::AlphaWins => ConflictPolicy::AlphaWins,
+            ConflictsArg::BetaWins => ConflictPolicy::BetaWins,
+            ConflictsArg::Freeze => ConflictPolicy::Freeze,
+        }
+    }
+}
+
+/// `conflicts` in `jumelle.toml`: a policy (`conflicts = "freeze"`, as in 0.3), or a
+/// table with a default and ordered per-path rules (ADR 0017):
+///
+/// ```toml
+/// [conflicts]
+/// default = "alpha-wins"
+/// rules = [{ pattern = "*.lock", policy = "freeze" }]
+/// ```
+#[derive(Default)]
+struct ConflictsConfig {
+    default: Option<ConflictsArg>,
+    rules: Vec<ConflictRule>,
+}
+
+/// One rule: gitignore `pattern` (matched against the path from the root), `policy`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConflictRule {
+    pattern: String,
+    policy: ConflictsArg,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConflictsTable {
+    default: Option<ConflictsArg>,
+    #[serde(default)]
+    rules: Vec<ConflictRule>,
+}
+
+impl<'de> Deserialize<'de> for ConflictsConfig {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Either;
+        impl<'de> Visitor<'de> for Either {
+            type Value = ConflictsConfig;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a policy (\"alpha-wins\", \"beta-wins\" or \"freeze\") or a table with \
+                     `default` and `rules`",
+                )
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let policy = ConflictsArg::deserialize(de::value::StrDeserializer::<E>::new(v))?;
+                Ok(ConflictsConfig {
+                    default: Some(policy),
+                    rules: Vec::new(),
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let t = ConflictsTable::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(ConflictsConfig {
+                    default: t.default,
+                    rules: t.rules,
+                })
+            }
+        }
+        d.deserialize_any(Either)
+    }
+}
+
 /// The `mass-delete` table of `jumelle.toml`.
 #[derive(Deserialize, Default, Clone, Copy)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +213,8 @@ struct Config {
     peer: Option<String>,
     transport: Option<TransportArg>,
     direction: Option<DirectionArg>,
-    conflicts: Option<ConflictsArg>,
+    #[serde(default)]
+    conflicts: ConflictsConfig,
     mass_delete: Option<MassDeleteConfig>,
     durability: Option<DurabilityArg>,
     #[serde(default)]
@@ -280,11 +354,12 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
             DirectionArg::ToWindows => Direction::ToWindows,
         });
     }
-    options = options.conflicts(match args.conflicts.or(config.conflicts) {
-        None | Some(ConflictsArg::AlphaWins) => ConflictPolicy::AlphaWins,
-        Some(ConflictsArg::BetaWins) => ConflictPolicy::BetaWins,
-        Some(ConflictsArg::Freeze) => ConflictPolicy::Freeze,
-    });
+    // `--conflicts` replaces the default only: the per-path rules still come first.
+    let default = args.conflicts.or(config.conflicts.default);
+    options = options.conflicts(default.map_or(ConflictPolicy::AlphaWins, ConflictPolicy::from));
+    for rule in config.conflicts.rules {
+        options = options.conflict_rule(&rule.pattern, rule.policy.into());
+    }
     let mass = config.mass_delete.unwrap_or_default();
     let fraction = mass.fraction.unwrap_or(0.2);
     if !(0.0..=1.0).contains(&fraction) {
@@ -516,6 +591,7 @@ pub fn report_json(r: &SyncReport) -> String {
         "moved": r.moved,
         "conflicts": r.conflicts,
         "skipped": r.skipped,
+        "held_lot": r.held_lot,
     });
     value.to_string()
 }
@@ -550,6 +626,15 @@ ignore = [
     "__pycache__/",
     "*.tmp",
 ]
+
+# Per-path conflict policies (gitignore patterns, first match wins). Replaces the
+# `conflicts = "..."` line above, whose policy becomes `default`.
+# [conflicts]
+# default = "alpha-wins"
+# rules = [
+#     { pattern = "*.lock", policy = "freeze" },     # list with `jumelle conflicts`
+#     { pattern = "generated/", policy = "beta-wins" },
+# ]
 
 # `jumelle watch` reacts to file changes on both sides. Uncomment to tune.
 # [watch]
@@ -754,7 +839,8 @@ debounse = '1s'"
             .replace("# conflicts", "conflicts")
             .replace("# mass-delete", "mass-delete");
         let c: Config = toml::from_str(&text).unwrap();
-        assert!(matches!(c.conflicts, Some(ConflictsArg::AlphaWins)));
+        assert!(matches!(c.conflicts.default, Some(ConflictsArg::AlphaWins)));
+        assert!(c.conflicts.rules.is_empty());
         let mass = c.mass_delete.unwrap();
         assert_eq!((mass.count, mass.fraction), (Some(1000), Some(0.2)));
         for bad in [
@@ -829,6 +915,73 @@ events = true
 event = true"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn per_path_conflict_rules_parse_and_the_flag_replaces_only_the_default() {
+        // The template's table, uncommented.
+        let text = TEMPLATE
+            .replace("{windows}", &toml_string("C:/x"))
+            .replace("{linux}", &toml_string("~/x"))
+            .replace("# [conflicts]", "[conflicts]")
+            .replace("# default", "default")
+            .replace("# rules = [", "rules = [")
+            .replace("#     {", "    {")
+            .replace("# ]", "]");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert!(matches!(c.conflicts.default, Some(ConflictsArg::AlphaWins)));
+        let rules: Vec<&str> = c
+            .conflicts
+            .rules
+            .iter()
+            .map(|r| r.pattern.as_str())
+            .collect();
+        assert_eq!(rules, ["*.lock", "generated/"]);
+        assert!(matches!(c.conflicts.rules[0].policy, ConflictsArg::Freeze));
+        // Without a default.
+        let c: Config =
+            toml::from_str("conflicts = { rules = [{ pattern = 'a', policy = 'beta-wins' }] }")
+                .unwrap();
+        assert!(c.conflicts.default.is_none());
+        for bad in [
+            "conflicts = { default = 'newest-wins' }",
+            "conflicts = { defaults = 'freeze' }",
+            "conflicts = { rules = [{ pattern = 'a' }] }",
+            "conflicts = { rules = [{ pattern = 'a', policy = 'freeze', why = 'x' }] }",
+            "conflicts = 3",
+            "conflicts = 'freeze'\n[conflicts]\ndefault = 'freeze'",
+        ] {
+            let e = toml::from_str::<Config>(bad).err();
+            assert!(e.is_some(), "{bad} accepted");
+        }
+
+        let root = std::env::temp_dir().join(format!("jumelle-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("jumelle.toml");
+        std::fs::write(
+            &config,
+            "windows = '.'\nlinux = '~/x'\n[conflicts]\ndefault = 'freeze'\n\
+             rules = [{ pattern = '*.lock', policy = 'beta-wins' }]\n",
+        )
+        .unwrap();
+        let mut args = SyncArgs {
+            config: Some(config),
+            ..SyncArgs::default()
+        };
+        let shown = format!("{:?}", resolve(&args).unwrap().options);
+        assert!(shown.contains("conflicts: Freeze"), "{shown}");
+        assert!(
+            shown.contains(r#"conflict_rules: [("*.lock", BetaWins)]"#),
+            "{shown}"
+        );
+        args.conflicts = Some(ConflictsArg::AlphaWins);
+        let shown = format!("{:?}", resolve(&args).unwrap().options);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(shown.contains("conflicts: AlphaWins"), "{shown}");
+        assert!(
+            shown.contains(r#"conflict_rules: [("*.lock", BetaWins)]"#),
+            "{shown}"
         );
     }
 

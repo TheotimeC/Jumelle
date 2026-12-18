@@ -45,6 +45,17 @@
 //! stops at the first record that is incomplete, fails its checksum, breaks the sequence
 //! or does not parse: what follows is ignored (a torn tail after a crash), and the next
 //! write truncates it. A journal or snapshot of a newer format version is refused.
+//!
+//! The numbers of ignored records are not reused either (ADR 0017: a lot id must never
+//! name two lots): [`Decoded::last_seq`] also counts the checksum-valid records found
+//! past the point where reading stopped (a damaged record in the middle, a gap), walking
+//! on while the framing holds, plus one for a checksum-valid record that does not parse.
+//! A damaged tail with nothing valid after it is a write cut by a crash: an intent is
+//! flushed before the controller uses its number, and flushing writes everything before
+//! it, so a cut tail never holds an intent and its numbers were never handed out. An
+//! unreadable header counts as many numbers as the file could hold records. Sequence
+//! numbers above [`MAX_SEQ`] are refused as damage, so that no arithmetic on them can
+//! overflow.
 
 use crate::{
     apply::Applied,
@@ -73,6 +84,12 @@ const RECORD_OVERHEAD: usize = 4 + 32;
 /// Most entries a record may claim, so that damaged bytes cannot make us allocate without
 /// limit (the same bound as the snapshot).
 pub(crate) const MAX_ENTRIES: usize = 10_000_000;
+/// Highest sequence number (and lot id) accepted from a file; larger ones are damage.
+/// Far beyond any real journal (one per round), and far from overflowing.
+pub(crate) const MAX_SEQ: u64 = 1 << 62;
+/// Smallest encoded record (a progress record without entries): bounds how many records
+/// a stretch of unreadable bytes may have held.
+const MIN_RECORD: usize = RECORD_OVERHEAD + 8 + 1 + 8 + 8;
 
 const KIND_INTENT: u8 = 1;
 const KIND_PROGRESS: u8 = 2;
@@ -184,8 +201,14 @@ pub(crate) struct Decoded {
     /// or 0 if the journal must be started again (no valid header, or nothing after the
     /// snapshot).
     pub end: u64,
-    /// The highest sequence number seen in a valid record (snapshot included or not).
+    /// The highest sequence number that may have been handed out: seen in a
+    /// checksum-valid record (whether kept, already in the snapshot, or after the point
+    /// where reading stopped), one more for a valid record that does not parse, or what
+    /// an unreadable header could hide. At most [`MAX_SEQ`].
     pub last_seq: u64,
+    /// Offset just past the last checksum-valid record, read or not (0 without a valid
+    /// header): where a write that must not cut a counted number may start.
+    pub raw_end: u64,
     pub stop: Option<Stop>,
 }
 
@@ -237,14 +260,19 @@ fn put_entries(out: &mut Vec<u8>, entries: &[Change]) {
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for (path, state) in entries {
         put_path(out, path);
-        match state {
-            None => out.push(0),
-            Some(Entry::Dir) => out.push(1),
-            Some(Entry::File(v)) => {
-                out.push(2);
-                out.extend_from_slice(&v.len.to_le_bytes());
-                out.extend_from_slice(&v.hash);
-            }
+        put_state(out, *state);
+    }
+}
+
+/// A state: `0` absent, `1` folder, `2` file followed by its length and hash.
+pub(crate) fn put_state(out: &mut Vec<u8>, state: State) {
+    match state {
+        None => out.push(0),
+        Some(Entry::Dir) => out.push(1),
+        Some(Entry::File(v)) => {
+            out.push(2);
+            out.extend_from_slice(&v.len.to_le_bytes());
+            out.extend_from_slice(&v.hash);
         }
     }
 }
@@ -276,13 +304,21 @@ pub(crate) fn put_path(out: &mut Vec<u8>, path: &str) {
 /// (it stops there, see [`Stop`]); only a newer format version is an error.
 pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> {
     let mut out = Decoded::default();
+    let snapshot_seq = snapshot_seq.min(MAX_SEQ);
+    // An unreadable header hides every record behind it: count them all as used.
+    let unreadable = |mut out: Decoded| {
+        out.stop = Some(Stop::Header);
+        out.last_seq = lost(snapshot_seq, bytes.len());
+        out
+    };
     let Some((header, mut rest)) = bytes.split_at_checked(HEADER.len()) else {
-        out.stop = (!bytes.is_empty()).then_some(Stop::Header);
-        return Ok(out);
+        if bytes.is_empty() {
+            return Ok(out);
+        }
+        return Ok(unreadable(out));
     };
     if header[..7] != HEADER_PREFIX[..] {
-        out.stop = Some(Stop::Header);
-        return Ok(out);
+        return Ok(unreadable(out));
     }
     if header[7] > VERSION {
         return Err(Newer {
@@ -291,43 +327,63 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
         });
     }
     if header[7] != VERSION {
-        out.stop = Some(Stop::Header);
-        return Ok(out);
+        return Ok(unreadable(out));
     }
     let mut offset = HEADER.len();
+    out.raw_end = offset as u64;
     let mut expected = snapshot_seq + 1;
     let mut fresh_end = None;
+    // The highest number used so far: past the point where reading stops, records are
+    // still walked (while their framing holds) only to learn their numbers.
+    let mut high = 0u64;
+    let stop = |out: &mut Decoded, why: Stop| {
+        out.stop.get_or_insert(why);
+    };
     while !rest.is_empty() {
         let Some((len, body, tail)) = split_record(rest) else {
-            out.stop = Some(Stop::Torn);
+            // A cut write, or a damaged length: nothing can be framed after it.
+            stop(&mut out, Stop::Torn);
             break;
         };
         if checksum(&len, body).as_bytes() != &rest[4..RECORD_OVERHEAD] {
-            out.stop = Some(Stop::Checksum);
-            break;
+            // Walk on: valid records after it still count their numbers.
+            stop(&mut out, Stop::Checksum);
+            offset += RECORD_OVERHEAD + body.len();
+            rest = tail;
+            continue;
         }
-        let Some((seq, record)) = parse_body(body) else {
-            out.stop = Some(Stop::Malformed);
-            break;
-        };
-        if seq <= snapshot_seq && out.records.is_empty() {
-            // Already in the snapshot (compaction stopped before truncating).
-            out.last_seq = out.last_seq.max(seq);
-        } else if seq != expected {
-            out.stop = Some(Stop::Gap {
-                expected,
-                found: seq,
-            });
-            break;
-        } else {
-            out.records.push((seq, record));
-            out.last_seq = out.last_seq.max(seq);
-            expected += 1;
-            fresh_end = Some(offset + RECORD_OVERHEAD + body.len());
+        out.raw_end = (offset + RECORD_OVERHEAD + body.len()) as u64;
+        match parse_body(body) {
+            None => {
+                // The framing holds: it used (at most) the next number.
+                stop(&mut out, Stop::Malformed);
+                high = lost(high.max(snapshot_seq), 1);
+            }
+            Some((seq, record)) => {
+                high = high.max(seq);
+                if out.stop.is_some() {
+                    // Ignored; only its number counts.
+                } else if seq <= snapshot_seq && out.records.is_empty() {
+                    // Already in the snapshot (compaction stopped before truncating).
+                } else if seq != expected {
+                    stop(
+                        &mut out,
+                        Stop::Gap {
+                            expected,
+                            found: seq,
+                        },
+                    );
+                } else {
+                    out.records.push((seq, record));
+                    expected += 1;
+                    fresh_end = Some(offset + RECORD_OVERHEAD + body.len());
+                }
+            }
         }
         offset += RECORD_OVERHEAD + body.len();
         rest = tail;
     }
+    out.last_seq = high;
     // Without a record after the snapshot, the journal is started again: what it holds is
     // either in the snapshot or unusable.
     out.end = fresh_end.map_or(0, |end| end as u64);
@@ -336,6 +392,13 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
         out.end = HEADER.len() as u64;
     }
     Ok(out)
+}
+
+/// The highest number records after `high` may have used in `bytes` unreadable bytes
+/// (records are numbered consecutively, each at least [`MIN_RECORD`] bytes long).
+fn lost(high: u64, bytes: usize) -> u64 {
+    let records = bytes.div_ceil(MIN_RECORD) as u64;
+    high.saturating_add(records).min(MAX_SEQ)
 }
 
 /// Splits `bytes` into a record's length prefix, body and what follows, if the record is
@@ -379,7 +442,15 @@ fn parse_body(body: &[u8]) -> Option<(u64, Record)> {
         },
         _ => return None,
     };
-    if !r.0.is_empty() || seq == 0 {
+    if !r.0.is_empty() || seq == 0 || seq > MAX_SEQ {
+        return None;
+    }
+    let lot = match &record {
+        Record::Intent(_) => 0,
+        Record::Progress { lot, .. } => *lot,
+        Record::Commit { lot, closes, .. } => (*lot).max(*closes),
+    };
+    if lot > MAX_SEQ {
         return None;
     }
     Some((seq, record))
@@ -399,7 +470,7 @@ impl<'a> Cursor<'a> {
         self.take(N)?.try_into().ok()
     }
 
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         Some(self.array::<1>()?[0])
     }
 
@@ -432,18 +503,22 @@ impl<'a> Cursor<'a> {
         })
     }
 
+    /// A state written by [`put_state`].
+    pub(crate) fn state(&mut self) -> Option<State> {
+        Some(match self.u8()? {
+            0 => None,
+            1 => Some(Entry::Dir),
+            2 => Some(Entry::File(self.version()?)),
+            _ => return None,
+        })
+    }
+
     fn entries(&mut self) -> Option<Vec<Change>> {
         let n = self.count()?;
         let mut out = Vec::new();
         for _ in 0..n {
             let path = self.path()?;
-            let state = match self.u8()? {
-                0 => None,
-                1 => Some(Entry::Dir),
-                2 => Some(Entry::File(self.version()?)),
-                _ => return None,
-            };
-            out.push((path, state));
+            out.push((path, self.state()?));
         }
         Some(out)
     }
@@ -531,7 +606,7 @@ fn set(agreed: &mut Agreed, path: &str, state: State) {
     }
 }
 
-fn agreed_state(agreed: &Agreed, path: &str) -> State {
+pub(crate) fn agreed_state(agreed: &Agreed, path: &str) -> State {
     match agreed.files.get(path) {
         Some(v) => Some(Entry::File(*v)),
         None if agreed.dirs.contains(path) => Some(Entry::Dir),
@@ -840,7 +915,76 @@ mod tests {
                 ends[complete]
             };
             assert_eq!(d.end, expected_end as u64, "length {len}");
+            // A cut write never held a number in use: nothing more is counted.
+            assert_eq!(d.last_seq, complete as u64, "length {len}");
+            assert_eq!(d.raw_end, ends[complete] as u64, "length {len}");
         }
+    }
+
+    #[test]
+    fn numbers_past_a_damaged_record_are_never_reused() {
+        let records = sample();
+        let bytes = journal(1, &records);
+        let mut ends = vec![HEADER.len()];
+        for (i, r) in records.iter().enumerate() {
+            ends.push(ends[i] + encode(i as u64 + 1, r).len());
+        }
+        // Damage in the checksum or body of record 2: reading stops there, but the
+        // records after it are walked to count their numbers.
+        for i in ends[1] + 4..ends[2] {
+            let mut damaged = bytes.clone();
+            damaged[i] ^= 0x01;
+            let d = decode(&damaged, 0).unwrap();
+            assert_eq!(d.records, numbered(1, &records[..1]), "byte {i}");
+            assert_eq!(d.stop, Some(Stop::Checksum), "byte {i}");
+            assert_eq!((d.last_seq, d.raw_end), (4, bytes.len() as u64), "byte {i}");
+            // The next write truncates after record 1.
+            assert_eq!(d.end, ends[1] as u64);
+        }
+        // Damage in the last record: a cut write, its number was never handed out.
+        let mut damaged = bytes.clone();
+        damaged[ends[3] + 40] ^= 0x01;
+        let d = decode(&damaged, 0).unwrap();
+        assert_eq!((d.last_seq, d.raw_end), (3, ends[3] as u64));
+        // A gap: the records after it count too.
+        let mut gap = journal(1, &records[..2]);
+        gap.extend_from_slice(&encode(7, &records[2]));
+        assert_eq!(decode(&gap, 0).unwrap().last_seq, 7);
+        // An unreadable header: as many numbers as the file could hold records.
+        let mut header = bytes.clone();
+        header[0] = b'X';
+        let d = decode(&header, 10).unwrap();
+        assert_eq!(d.stop, Some(Stop::Header));
+        assert!(d.last_seq >= 10 + records.len() as u64, "{}", d.last_seq);
+        assert_eq!(d.raw_end, 0);
+    }
+
+    #[test]
+    fn sequence_numbers_out_of_range_are_damage_not_overflow() {
+        for seq in [MAX_SEQ + 1, u64::MAX] {
+            let mut bytes = HEADER.to_vec();
+            bytes.extend_from_slice(&encode(seq, &sample()[0]));
+            let d = decode(&bytes, 0).unwrap();
+            assert_eq!((d.records.len(), d.stop), (0, Some(Stop::Malformed)));
+            assert_eq!(
+                d.last_seq, 1,
+                "one number counted for the unreadable record"
+            );
+            // A snapshot claiming more is capped.
+            let d = decode(&bytes, u64::MAX).unwrap();
+            assert!(d.last_seq <= MAX_SEQ);
+        }
+        // A record naming a lot out of range does not parse either.
+        let mut bytes = HEADER.to_vec();
+        bytes.extend_from_slice(&encode(
+            1,
+            &Record::Commit {
+                lot: u64::MAX,
+                closes: 0,
+                entries: Vec::new(),
+            },
+        ));
+        assert_eq!(decode(&bytes, 0).unwrap().stop, Some(Stop::Malformed));
     }
 
     #[test]

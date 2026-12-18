@@ -38,8 +38,9 @@ pub enum SkipReason {
     /// Settings are never copied to Windows: the WSL side must not choose them.
     Protected,
     /// Deleting it would take this round over the mass-deletion threshold (a count and
-    /// a fraction of the agreed files on one side). Nothing was deleted; run again with
-    /// approval (`--allow-mass-delete`) to apply the deletions.
+    /// a fraction of the agreed files on one side). Nothing was deleted; approve the
+    /// held lot (`jumelle approve <lot-id>`, see [`SyncReport::held_lot`]) or run again
+    /// with `--allow-mass-delete` to apply the deletions.
     MassDeletion,
     /// The root's tree identity does not match the agreed state. Reserved: this version
     /// stops the whole sync with an error instead (nothing is reconciled, SPEC I7).
@@ -251,6 +252,11 @@ pub struct SyncReport {
     /// the agreed state is saved ([`SyncOptions::state_dir`](crate::SyncOptions::state_dir))
     /// and the round had actions to apply. `None` otherwise.
     pub lot: Option<u64>,
+    /// The id of the lot of deletions the mass-deletion guard held back in this sync
+    /// (listed in [`skipped`](Self::skipped) as [`SkipReason::MassDeletion`]), to approve
+    /// with `jumelle approve <id>` or [`Session::approve`](crate::Session::approve). `None`
+    /// in a dry run, or when nothing was held.
+    pub held_lot: Option<u64>,
     /// Folders a dry run would create or remove (they are not listed).
     pub(crate) planned_folders: usize,
 }
