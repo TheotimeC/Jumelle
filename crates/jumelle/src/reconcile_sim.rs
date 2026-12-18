@@ -324,9 +324,13 @@ impl ModelSide {
         (files, dirs)
     }
 
-    fn derived_dirs(&self) -> BTreeSet<String> {
+    /// The folders of the files `protection` does not cover: a folder that holds only
+    /// protected files is still created on the other side, which `plan()` (files only)
+    /// does not model.
+    fn dirs_of_unprotected(&self, protection: &Protection) -> BTreeSet<String> {
         self.files
             .keys()
+            .filter(|p| !protection.covers(p))
             .flat_map(|p| ancestors(p).map(str::to_owned))
             .collect()
     }
@@ -858,8 +862,8 @@ impl World {
 
         if scope.is_none()
             && self.agreed.is_none()
-            && wd == self.w.derived_dirs()
-            && ld == self.l.derived_dirs()
+            && wd == self.w.dirs_of_unprotected(&protection)
+            && ld == self.l.dirs_of_unprotected(&protection)
         {
             let p = plan(&wf, &lf, round.direction, &protection);
             count(&STATS.first_sync_compared, 1);
