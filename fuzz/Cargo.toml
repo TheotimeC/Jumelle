@@ -78,3 +78,10 @@ path = "fuzz_targets/ipc_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sddl_decode"
+path = "fuzz_targets/sddl_decode.rs"
+test = false
+doc = false
+bench = false

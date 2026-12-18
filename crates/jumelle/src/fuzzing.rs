@@ -20,7 +20,7 @@ use crate::{
     settle::{peer_displaced, peer_failures, peer_moved},
     state::{MemDisk, Saved, StateStore, decode_snapshot, encode_snapshot, snapshot_id},
     tree::Version,
-    wire::{FrameReader, check_magic},
+    wire::{FrameReader, check_magic, check_magic_or_message},
 };
 use std::io;
 
@@ -95,6 +95,8 @@ pub fn peer_restore(data: &[u8]) {
 pub fn peer_idle(data: &[u8]) {
     if let Some((hello, rest)) = data.split_first_chunk::<8>() {
         let _ = check_magic(hello);
+        // As the controller reads it: a wsl.exe message in place of the magic.
+        let _ = check_magic_or_message(hello, &mut &rest[..]);
         let mut r = reader(rest);
         for _ in 0..64 {
             if r.idle().is_err() {
@@ -573,6 +575,51 @@ pub fn sample_ipc_server() -> Vec<u8> {
     crate::ipc::fuzz::sample_server()
 }
 
+/// The owner and integrity label a daemon client (and the daemon's bind probe) reads from
+/// the security descriptor of whatever process holds the pipe name, a squatter's
+/// included, as SDDL text (`sddl_identity`), then the checks made on the result. The
+/// input is read as UTF-8 and as UTF-16LE (how Windows writes SDDL).
+pub fn sddl_decode(data: &[u8]) {
+    use crate::ipc::{Identity, Role, check_peer, sddl_identity};
+    let utf16: Vec<u16> = (data.as_chunks::<2>().0.iter())
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let own = Identity {
+        user_sid: "S-1-5-21-1-2-3-1001".into(),
+        integrity: crate::ipc::INTEGRITY_MEDIUM,
+    };
+    for text in [
+        String::from_utf8_lossy(data).into_owned(),
+        String::from_utf16_lossy(&utf16),
+    ] {
+        if let Some(peer) = sddl_identity(&text) {
+            // The owner is a SID string taken from the text.
+            assert!(peer.user_sid.starts_with("S-1-") && text.contains(&peer.user_sid));
+            for role in [Role::Server, Role::Pipe, Role::Client] {
+                let _ = check_peer(&own, &peer, role);
+            }
+        }
+    }
+}
+
+/// Security descriptors as SDDL: the daemon's own pipe, a squatter's with a low label and
+/// labels hidden in conditional and resource-attribute ACEs, and an inherit-only label.
+pub fn sample_sddl() -> [Vec<u8>; 3] {
+    let sid = "S-1-5-21-1-2-3-1001";
+    [
+        format!("O:{sid}G:{sid}D:P(A;;FA;;;{sid})S:AI(ML;;NWNR;;;ME)").into_bytes(),
+        format!(
+            "O:{sid}D:(XA;;FA;;;WD;(@User.x == \"S:(ML;;NW;;;HI)\"))S:(ML;;NW;;;LW)\
+             (RA;;;;;WD;(\"n\",TS,0,\"(ML;;;;;SI)\"))"
+        )
+        .into_bytes(),
+        format!("O:{sid}D:(A;;GA;;;WD)S:(ML;OICIIO;NW;;;HI)(ML;;NW;;;S-1-16-4096)")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+    ]
+}
+
 /// A writer whose bytes can be taken back.
 #[derive(Clone, Default)]
 struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -611,6 +658,9 @@ mod tests {
             (sample_decisions(), decisions_files as fn(&[u8])),
             (sample_ipc_client(), ipc_decode as fn(&[u8])),
             (sample_ipc_server(), ipc_decode as fn(&[u8])),
+            (sample_sddl()[0].clone(), sddl_decode as fn(&[u8])),
+            (sample_sddl()[1].clone(), sddl_decode as fn(&[u8])),
+            (sample_sddl()[2].clone(), sddl_decode as fn(&[u8])),
         ] {
             assert!(sample.len() > 64);
             for len in 0..=sample.len() {
@@ -651,6 +701,22 @@ mod tests {
             ] {
                 client_request(&mut c, &r, None).expect("server sample reply");
             }
+        }
+
+        {
+            use crate::ipc::{INTEGRITY_LOW, INTEGRITY_MEDIUM, sddl_identity};
+            let [own, squatter, utf16] = sample_sddl();
+            let read = |b: &[u8]| sddl_identity(std::str::from_utf8(b).expect("UTF-8"));
+            assert_eq!(read(&own).map(|i| i.integrity), Some(INTEGRITY_MEDIUM));
+            assert_eq!(read(&squatter).map(|i| i.integrity), Some(INTEGRITY_LOW));
+            let units: Vec<u16> = (utf16.as_chunks::<2>().0.iter())
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let text = String::from_utf16(&units).expect("UTF-16");
+            assert_eq!(
+                sddl_identity(&text).map(|i| i.integrity),
+                Some(INTEGRITY_LOW)
+            );
         }
 
         let [state, cache] = sample_saved_files();
@@ -694,6 +760,7 @@ mod tests {
         };
         let root = std::path::PathBuf::from(root);
         let [state, cache] = sample_saved_files();
+        let [own, squatter, utf16] = sample_sddl();
         let mut targeted = sample_peer_round();
         targeted[0] = 1; // the same stream read as a targeted round
         for (target, name, bytes) in [
@@ -706,6 +773,9 @@ mod tests {
             ("decisions_decode", "held-and-frozen", sample_decisions()),
             ("ipc_decode", "client", sample_ipc_client()),
             ("ipc_decode", "server", sample_ipc_server()),
+            ("sddl_decode", "daemon-pipe", own),
+            ("sddl_decode", "squatter-hidden-labels", squatter),
+            ("sddl_decode", "inherit-only-utf16", utf16),
             ("journal_decode", "journal", sample_journal()),
             ("journal_decode", "paired-state", sample_state_files()),
         ] {
@@ -736,6 +806,7 @@ mod tests {
             state_files(&data);
             decisions_files(&data);
             ipc_decode(&data);
+            sddl_decode(&data);
         }
     }
 }
