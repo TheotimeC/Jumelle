@@ -24,7 +24,7 @@ blake3 = { version = "1", features = ["pure"] }
 getrandom = "0.4"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process", "event"] }
