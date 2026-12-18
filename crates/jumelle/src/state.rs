@@ -547,11 +547,14 @@ impl<D: Disk> StateStore<D> {
         let last_read = records.last().map_or(base_seq, |(seq, _)| *seq);
         // The next write starts again from a snapshot: if numbers were skipped after the
         // records read (see `journal::Decoded::last_seq`), which the next record cannot
-        // follow; if the journal belongs to another snapshot; or if the snapshot is of an
-        // older format, which an older Jumelle could write again byte for byte.
+        // follow; if the journal belongs to another snapshot; if the snapshot is of an
+        // older format, which an older Jumelle could write again byte for byte; or if the
+        // journal is of format 1, whose header binds no snapshot (records appended to it
+        // would not be read back next to a format-3 snapshot).
         store.rebase = store.next_seq != last_read.saturating_add(1)
             || !belongs
-            || base.version != SNAPSHOT_VERSION;
+            || base.version != SNAPSHOT_VERSION
+            || decoded.version == journal::VERSION_1;
         let saved = base.saved;
         let (windows_id, wsl_id) = (saved.windows_id, saved.wsl_id);
         let replayed = journal::replay(Some(saved.agreed), base.open, records);
@@ -1212,6 +1215,31 @@ mod tests {
             ..downgraded
         };
         assert_eq!(reopen(&empty).1.note, None);
+    }
+
+    #[test]
+    fn an_empty_journal_of_format_1_is_rewritten_before_records_follow_it() {
+        // Found by fuzzing: a current snapshot next to a format-1 journal holding no
+        // record (an unreleased build's, cut at a compaction). Records appended after its
+        // header would be ignored at the next read, as a format-1 journal is replayed
+        // only on a format-2 snapshot.
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let disk = MemDisk {
+            journal: Some(journal_v1(1, &[])),
+            ..store.into_disk()
+        };
+        let (mut store, loaded) = reopen(&disk);
+        assert_eq!(loaded.saved, Some(sample()));
+        assert!(store.rebase_pending());
+        let t = [dir_entry("t")];
+        let mut next = sample();
+        journal::apply(&mut next.agreed, &t);
+        let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
+        store.commit(false, Some(lot), 0, &t, &next).unwrap();
+        let disk = store.into_disk();
+        assert_eq!(disk.journal.as_ref().unwrap()[7], journal::VERSION);
+        assert_eq!(reopen(&disk).1.saved, Some(next));
     }
 
     #[test]
