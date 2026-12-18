@@ -120,7 +120,9 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
   trusted daemon (another user, or a lower-integrity process of this user), `serve`
   exits with an error naming its pid and integrity level ("... is held by a process
   jumelle does not trust"), and every command prints a warning and works without the
-  daemon. End that process, then start the daemon again.
+  daemon. End that process, then start the daemon again. If this user may not open the
+  pipe at all (a descriptor that keeps this user out, or a daemon of this user running
+  elevated), `serve` exits with "access to ... is denied" and logs it so.
 - It runs every registered session on a thread of its own, each holding its pair lock and
   keeping its `status.json` (`command: "daemon"`). A lost peer is reconnected with growing
   delays (from the poll interval to 60 s) and reported (`state: offline`, the log); a
