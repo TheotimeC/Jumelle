@@ -1437,13 +1437,16 @@ impl World {
         } else {
             if kind == 0 {
                 let layout = journal_layout(bytes);
-                let seqs = |records: &[(usize, usize, u64)]| {
-                    records.iter().map(|r| r.2).max().unwrap_or(0)
+                let seqs = |records: &[(usize, usize, u64, bool)]| {
+                    (records.iter().filter(|r| r.3))
+                        .map(|r| r.2)
+                        .max()
+                        .unwrap_or(0)
                 };
                 floor = floor.max(
                     match layout
                         .iter()
-                        .position(|&(start, end, _)| start <= i && i < end)
+                        .position(|&(start, end, _, _)| start <= i && i < end)
                     {
                         // In a record's checksum or body: walked past, the records after
                         // it still count.
@@ -1898,9 +1901,10 @@ fn check_read_back(
     Ok(())
 }
 
-/// The records of an intact journal: start, end and sequence number (read here without
-/// the journal's own code: length u32, checksum 32 bytes, body starting with the number).
-fn journal_layout(bytes: &[u8]) -> Vec<(usize, usize, u64)> {
+/// The records of a journal: start, end, sequence number, and whether the checksum holds
+/// (read here without the journal's own code: length u32, BLAKE3 of length and body,
+/// body starting with the number). Earlier damage may still be there.
+fn journal_layout(bytes: &[u8]) -> Vec<(usize, usize, u64, bool)> {
     let mut out = Vec::new();
     let mut at = journal::HEADER.len();
     while let Some(len) = bytes.get(at..at + 4) {
@@ -1909,7 +1913,11 @@ fn journal_layout(bytes: &[u8]) -> Vec<(usize, usize, u64)> {
         let Some(seq) = bytes.get(body..body + 8).filter(|_| end <= bytes.len()) else {
             break;
         };
-        out.push((at, end, u64::from_le_bytes(seq.try_into().unwrap())));
+        let mut h = blake3::Hasher::new();
+        h.update(len);
+        h.update(&bytes[body..end]);
+        let valid = h.finalize().as_bytes() == &bytes[at + 4..body];
+        out.push((at, end, u64::from_le_bytes(seq.try_into().unwrap()), valid));
         at = end;
     }
     out
