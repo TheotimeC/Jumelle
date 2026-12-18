@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 /// Protocol magic. The last byte is the protocol version.
@@ -47,6 +48,12 @@ pub(crate) const LIST_CHUNK: usize = 2048;
 /// otherwise make the controller hold `limit / LIST_CHUNK` messages of 16 MiB each (8 GiB
 /// for a million entries). A real manifest of a million files is about 250 MiB.
 const MAX_LIST_BYTES: usize = 1 << 30;
+
+/// How many idle timeouts a controller waits for an answer while the peer sends only
+/// keepalives and hints (30 minutes with the default 120 s): long enough for a peer to
+/// scan and hash a very large folder before its manifest, short enough that a peer that
+/// only pretends to work cannot hold a session forever.
+pub(crate) const PATIENCE_FACTOR: u32 = 15;
 
 const MESSAGE: u8 = 1;
 const DATA: u8 = 2;
@@ -222,6 +229,37 @@ pub(crate) struct FrameReader {
     pub payload: Vec<u8>,
     /// Hints received since the last [`take_hints`](FrameReader::take_hints), merged.
     hints: Pending,
+    /// Since when an answer is awaited (see [`Waiting`]).
+    waiting: Arc<Waiting>,
+    /// How long keepalives and hints alone may put an awaited answer off; `None` forever.
+    patience: Option<Duration>,
+}
+
+/// Since when a reader has been waiting for an answer: a frame other than a keepalive or
+/// a hint, which prove the other side alive but not that it makes progress. Shared with
+/// whoever may have to stop a session whose peer never answers.
+#[derive(Default)]
+pub(crate) struct Waiting(Mutex<Option<Instant>>);
+
+impl Waiting {
+    fn slot(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An answer is awaited from now on.
+    pub fn begin(&self) {
+        *self.slot() = Some(Instant::now());
+    }
+
+    /// The answer came (or the wait ended otherwise).
+    pub fn end(&self) {
+        *self.slot() = None;
+    }
+
+    /// How long the current wait has lasted; `None` when nothing is awaited.
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.slot().map(|since| since.elapsed())
+    }
 }
 
 /// What an idle controller waits for.
@@ -236,7 +274,37 @@ impl FrameReader {
             input: BufReader::with_capacity(CHUNK + 64, input),
             payload: Vec::with_capacity(CHUNK),
             hints: Pending::default(),
+            waiting: Arc::default(),
+            patience: None,
         }
+    }
+
+    /// Fails a wait for an answer that keepalives and hints alone have put off for longer
+    /// than `patience` (a peer can otherwise hold a round forever while looking alive).
+    pub fn with_patience(mut self, patience: Option<Duration>) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    /// The reader's wait clock, for a watcher on another thread.
+    pub fn waiting(&self) -> Arc<Waiting> {
+        self.waiting.clone()
+    }
+
+    /// Fails if the current wait has lasted longer than the patience allows.
+    fn check_patience(&self) -> io::Result<()> {
+        if let (Some(limit), Some(waited)) = (self.patience, self.waiting.elapsed())
+            && waited > limit
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the peer kept the connection alive for {}s without answering",
+                    waited.as_secs()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The hints that arrived (in any read) since the last call.
@@ -276,7 +344,9 @@ impl FrameReader {
     }
 
     /// Waits, while no round is running, for the peer to say something: a hint or the
-    /// answer to a ping. Anything else is a protocol violation.
+    /// answer to a ping. Anything else is a protocol violation. Once the ping is sent
+    /// (the caller starts the [`waiting`](Self::waiting) clock), keepalives and hints may
+    /// put the pong off for the patience at most.
     pub fn idle(&mut self) -> io::Result<Idle> {
         loop {
             match self.frame()? {
@@ -286,12 +356,16 @@ impl FrameReader {
                         "the other side closed the connection",
                     ));
                 }
-                Some(KEEPALIVE) => {}
+                Some(KEEPALIVE) => self.check_patience()?,
                 Some(HINT) => {
                     self.absorb_hint()?;
+                    self.check_patience()?;
                     return Ok(Idle::Hint);
                 }
-                Some(PONG) => return Ok(Idle::Pong),
+                Some(PONG) => {
+                    self.waiting.end();
+                    return Ok(Idle::Pong);
+                }
                 Some(_) => return Err(invalid("unexpected data from an idle peer")),
             }
         }
@@ -304,8 +378,16 @@ impl FrameReader {
     }
 
     /// Reads the next frame, or `None` on a clean end of stream between frames. Keepalives
-    /// and pongs never surface, and hints are set aside.
+    /// and pongs never surface, and hints are set aside; they may not put the frame off
+    /// for longer than the patience.
     pub fn next(&mut self) -> io::Result<Option<Frame>> {
+        self.waiting.begin();
+        let next = self.next_frame();
+        self.waiting.end();
+        next
+    }
+
+    fn next_frame(&mut self) -> io::Result<Option<Frame>> {
         loop {
             return Ok(Some(match self.frame()? {
                 None => return Ok(None),
@@ -314,9 +396,13 @@ impl FrameReader {
                 Some(END) => Frame::End(decode(&self.payload)?),
                 Some(HINT) => {
                     self.absorb_hint()?;
+                    self.check_patience()?;
                     continue;
                 }
-                Some(_) => continue,
+                Some(_) => {
+                    self.check_patience()?;
+                    continue;
+                }
             }));
         }
     }
@@ -558,5 +644,64 @@ mod tests {
         let mut r = FrameReader::new(Box::new(io::Cursor::new(bytes)));
         assert!(r.list::<u8>(2).is_err());
         Ok(())
+    }
+
+    /// Endless keepalives, then hints, each after a short pause, as a peer that pretends
+    /// to work would send them.
+    struct Pretender {
+        frames: u32,
+    }
+
+    impl Read for Pretender {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(5));
+            self.frames += 1;
+            let frame = if self.frames.is_multiple_of(2) {
+                vec![KEEPALIVE, 0, 0, 0, 0]
+            } else {
+                let hint =
+                    postcard::to_stdvec(&Pending::default()).map_err(|e| invalid(e.to_string()))?;
+                let mut frame = vec![HINT];
+                frame.extend_from_slice(&(hint.len() as u32).to_le_bytes());
+                frame.extend_from_slice(&hint);
+                frame
+            };
+            buf[..frame.len()].copy_from_slice(&frame);
+            Ok(frame.len())
+        }
+    }
+
+    #[test]
+    fn keepalives_and_hints_put_an_answer_off_for_the_patience_at_most() {
+        let patience = Some(Duration::from_millis(200));
+        let reader = || FrameReader::new(Box::new(Pretender { frames: 0 })).with_patience(patience);
+
+        let mut r = reader();
+        let started = Instant::now();
+        let e = r.next().err().expect("no frame ever comes");
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(r.waiting().elapsed().is_none(), "the wait is over");
+
+        // Idle: hints are what it waits for, for as long as no ping was sent...
+        let mut r = reader();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(400) {
+            assert!(matches!(r.idle(), Ok(Idle::Hint)));
+        }
+        // ... after the ping they may not put the pong off forever.
+        r.waiting().begin();
+        let started = Instant::now();
+        let e = loop {
+            match r.idle() {
+                Ok(_) => assert!(started.elapsed() < Duration::from_secs(5)),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+
+        // Without patience a reader waits as before.
+        let mut r = FrameReader::new(Box::new(io::Cursor::new(vec![KEEPALIVE, 0, 0, 0, 0])));
+        assert!(r.next().unwrap().is_none());
     }
 }

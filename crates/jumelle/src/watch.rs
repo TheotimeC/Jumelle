@@ -24,12 +24,13 @@ use crate::{
     scan::matcher,
     scope::{Dirty, Pending, Scope},
     session::IdleEvent,
+    transport::Breaker,
 };
 use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
     },
     time::{Duration, Instant},
@@ -63,6 +64,12 @@ pub struct WatchOptions {
     /// a source that keeps overflowing, or a peer that says so, cannot keep the
     /// controller scanning.
     pub min_full_gap: Duration,
+    /// How long a stop waits for a peer that does not answer before cutting the
+    /// connection (default 30 s): once the stop is this old and the session has been
+    /// waiting this long for the peer (a blocked read or write, or keepalives without an
+    /// answer), the peer process is stopped and the round fails, to be recovered by the
+    /// next one. A round that makes progress is never cut.
+    pub stop_grace: Duration,
 }
 
 impl Default for WatchOptions {
@@ -74,6 +81,7 @@ impl Default for WatchOptions {
             rescan: Some(Duration::from_secs(300)),
             poll_interval: Duration::from_secs(2),
             min_full_gap: Duration::from_secs(5),
+            stop_grace: Duration::from_secs(30),
         }
     }
 }
@@ -222,6 +230,35 @@ struct StopInner {
     waiters: Mutex<Vec<Sender<Msg>>>,
     /// The mode of a [`Control`]led session; `None`: the session's own direction.
     mode: Mutex<Option<Mode>>,
+    /// The connection being served, which a stop may have to cut.
+    armed: Mutex<Option<Armed>>,
+    /// Numbers [`Armed`] connections.
+    connections: AtomicU64,
+}
+
+/// A connection a stop cuts if its peer keeps it waiting for `grace`.
+#[derive(Clone)]
+struct Armed {
+    id: u64,
+    breaker: Breaker,
+    grace: Duration,
+    /// A watcher thread already looks after it.
+    watched: bool,
+}
+
+/// Disarms the connection it was made for when dropped.
+struct Disarm {
+    stop: StopToken,
+    id: u64,
+}
+
+impl Drop for Disarm {
+    fn drop(&mut self) {
+        let mut armed = self.stop.armed();
+        if armed.as_ref().is_some_and(|a| a.id == self.id) {
+            *armed = None;
+        }
+    }
 }
 
 impl StopToken {
@@ -230,7 +267,9 @@ impl StopToken {
         Self::default()
     }
 
-    /// Makes [`watch`] return as soon as it can.
+    /// Makes [`watch`] return as soon as it can. A round in progress finishes, unless
+    /// the peer keeps it waiting for [`WatchOptions::stop_grace`]: the connection is then
+    /// cut.
     pub fn stop(&self) {
         self.0.stopped.store(true, Ordering::SeqCst);
         for waiter in self
@@ -242,6 +281,64 @@ impl StopToken {
         {
             let _ = waiter.send(Msg::Stop);
         }
+        self.watch_stall();
+    }
+
+    fn armed(&self) -> std::sync::MutexGuard<'_, Option<Armed>> {
+        self.0.armed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets a stop cut the connection `breaker` belongs to, until the guard is dropped.
+    fn arm(&self, breaker: Option<Breaker>, grace: Duration) -> Option<Disarm> {
+        let breaker = breaker?;
+        let id = self.0.connections.fetch_add(1, Ordering::Relaxed);
+        *self.armed() = Some(Armed {
+            id,
+            breaker,
+            grace,
+            watched: false,
+        });
+        if self.is_stopped() {
+            self.watch_stall();
+        }
+        Some(Disarm {
+            stop: self.clone(),
+            id,
+        })
+    }
+
+    /// After a stop: cuts the armed connection once the stop and the session's wait for
+    /// the peer are both older than the grace period.
+    fn watch_stall(&self) {
+        let armed = {
+            let mut slot = self.armed();
+            match slot.as_mut() {
+                Some(armed) if !armed.watched => {
+                    armed.watched = true;
+                    armed.clone()
+                }
+                _ => return,
+            }
+        };
+        let token = self.clone();
+        let stopped = Instant::now();
+        let watcher = move || {
+            loop {
+                std::thread::sleep(armed.grace.min(Duration::from_millis(100)));
+                if token.armed().as_ref().is_none_or(|a| a.id != armed.id) {
+                    return; // The connection ended on its own.
+                }
+                let stalled = armed.breaker.stalled_for().unwrap_or_default();
+                if stopped.elapsed() >= armed.grace && stalled >= armed.grace {
+                    armed.breaker.cut();
+                    return;
+                }
+            }
+        };
+        // Without a thread the stop still works for any round that ends by itself.
+        let _ = std::thread::Builder::new()
+            .name("jumelle-stop".into())
+            .spawn(watcher);
     }
 
     /// True once [`stop`](Self::stop) was called.
@@ -773,8 +870,9 @@ impl Run<'_> {
         match message {
             Msg::Local => self.notified.store(false, Ordering::Release),
             Msg::Peer => {
-                let hints =
-                    std::mem::take(&mut *self.queued_peer.lock().unwrap_or_else(|e| e.into_inner()));
+                let hints = std::mem::take(
+                    &mut *self.queued_peer.lock().unwrap_or_else(|e| e.into_inner()),
+                );
                 self.absorb(&hints);
             }
             Msg::Failed(e) => return Some(Action::Fail(e)),
@@ -1071,6 +1169,7 @@ fn serve(
 ) -> io::Result<Option<SyncReport>> {
     let (tx, rx) = mpsc::channel::<Msg>();
     stop.register(tx.clone());
+    let _armed = stop.arm(session.breaker(), options.stop_grace);
     let mut run = Run {
         options,
         stop,
