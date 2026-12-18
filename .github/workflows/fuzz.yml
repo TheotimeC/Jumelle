@@ -53,6 +53,8 @@ jobs:
           SECONDS_PER_TARGET: ${{ inputs.seconds || '300' }}
         run: |
           mkdir -p "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET"
+          # Optimised, like the release build. `-a` (debug assertions, overflow checks)
+          # makes the peer_* targets about 13 times slower; run it by hand instead.
           cargo fuzz run -O "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- \
             -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048 -timeout=10 \
             -print_final_stats=1
