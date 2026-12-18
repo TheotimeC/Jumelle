@@ -1664,3 +1664,265 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
     );
     Ok(())
 }
+
+/// `status.json` and `events.jsonl` written by a [`status::Reporter`] around real rounds
+/// (ADR 0018).
+mod reported {
+    use super::*;
+    use jumelle::status::{
+        self, EventLogOptions, Outcome, Reporter, ReporterOptions, SessionInfo, State, Status,
+    };
+
+    /// One session of `rounds` syncs reported like `jumelle sync` does; returns the
+    /// written status, the events and the last result.
+    fn reported(
+        p: &Pair,
+        options: SyncOptions,
+        rounds: usize,
+    ) -> io::Result<(Status, Vec<serde_json::Value>, io::Result<SyncReport>)> {
+        let state = p._tmp.path().join("state");
+        let reporter = Reporter::new(
+            SessionInfo::new(
+                "sync",
+                &p.local.display().to_string(),
+                &p.remote.display().to_string(),
+                "",
+            ),
+            ReporterOptions::default().events(Some(EventLogOptions::default())),
+        );
+        let options = options
+            .state_dir(Some(state.clone()))
+            .on_progress(reporter.progress_hook());
+        let mut c = p.connect(options)?;
+        let file = c.session.as_ref().unwrap().status_file().unwrap();
+        assert!(file.starts_with(&state), "{}", file.display());
+        reporter.attach(file.clone());
+        reporter.connected();
+        let mut result = Err(io::Error::other("no round"));
+        for _ in 0..rounds {
+            result = c.sync();
+            reporter.sync_result(&result);
+        }
+        let events = reporter.events_file().unwrap();
+        reporter.finish();
+        drop(c);
+        let written = status::read_status(&file).map_err(io::Error::other)?;
+        Ok((written, status::read_events(&events)?, result))
+    }
+
+    fn of_kind<'a>(events: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+        events.iter().filter(|e| e["event"] == kind).collect()
+    }
+
+    #[test]
+    fn a_converged_sync_writes_synced() -> io::Result<()> {
+        let p = Pair::new();
+        p.write(Side::Windows, "a.txt", b"a");
+        p.write(Side::Wsl, "b.txt", b"bb");
+        let (s, events, r) = reported(&p, SyncOptions::default(), 1)?;
+        assert!(r?.is_converged());
+        assert_eq!(s.state, State::Synced);
+        assert!(!s.running && s.error.is_none());
+        assert_eq!(
+            (s.counts.windows_files, s.counts.wsl_files),
+            (Some(1), Some(1))
+        );
+        let cycle = s.last_cycle.unwrap();
+        assert_eq!(cycle.outcome, Outcome::Ok);
+        assert_eq!(
+            (cycle.changes.copied_to_windows, cycle.changes.copied_to_wsl),
+            (1, 1)
+        );
+        assert_eq!(s.pid, std::process::id());
+        assert_eq!(s.command, "sync");
+        let names: Vec<&str> = events
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "session-start",
+                "peer-connected",
+                "cycle-start",
+                "cycle-end",
+                "session-stop"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_conflicts_and_blocked_paths_are_listed_with_events() -> io::Result<()> {
+        let p = Pair::new();
+        // A first sync: different contents are an unresolved conflict; a file against a
+        // folder is a blocked path.
+        p.write(Side::Windows, "clash.txt", b"windows");
+        p.write(Side::Wsl, "clash.txt", b"wsl!");
+        p.write(Side::Windows, "both", b"a file");
+        p.write(Side::Wsl, "both/inner", b"a folder");
+        let options = SyncOptions::default().conflicts(ConflictPolicy::Freeze);
+        let (s, events, r) = reported(&p, options.clone(), 1)?;
+        let r = r?;
+        assert_eq!(r.conflicts, ["clash.txt"]);
+        assert_eq!(s.state, State::Conflict);
+        assert_eq!(s.conflicts.len(), 1);
+        assert_eq!(s.conflicts[0].path, "clash.txt");
+        assert_eq!(s.conflicts[0].id, status::conflict_id("clash.txt"));
+        assert_eq!(s.counts.blocked, 2);
+        let blocked: Vec<(&str, Side, &str)> = s
+            .blocked
+            .iter()
+            .map(|b| (b.path.as_str(), b.side, b.reason.as_str()))
+            .collect();
+        assert_eq!(
+            blocked,
+            [
+                ("both", Side::Wsl, "TypeConflict"),
+                ("both/inner", Side::Windows, "TypeConflict"),
+            ]
+        );
+        assert_eq!(of_kind(&events, "blocked").len(), 2);
+        assert_eq!(of_kind(&events, "conflict").len(), 1);
+
+        // Another session of two rounds (the first settles the file against the folder):
+        // the events file goes on; a new writer announces the frozen conflict once, the
+        // settlement as a resolved conflict.
+        let (s, events, _) = reported(&p, options, 2)?;
+        assert_eq!((s.state, s.counts.blocked), (State::Conflict, 0));
+        let starts = of_kind(&events, "session-start").len();
+        assert_eq!(starts, 2);
+        let last = events
+            .iter()
+            .rposition(|e| e["event"] == "session-start")
+            .unwrap();
+        let events = &events[last..];
+        let conflicts = of_kind(events, "conflict");
+        let seen: Vec<(&str, &str)> = conflicts
+            .iter()
+            .map(|e| {
+                (
+                    e["path"].as_str().unwrap(),
+                    e["resolution"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(seen, [("both", "resolved"), ("clash.txt", "unresolved")]);
+        let ends = of_kind(events, "cycle-end");
+        assert_eq!(ends.len(), 2);
+        assert!(ends.iter().all(|e| e["state"] == "conflict"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_policy_decision_is_an_event_not_a_standing_conflict() -> io::Result<()> {
+        let p = Pair::new();
+        p.write(Side::Windows, "doc", b"agreed");
+        p.sync(SyncOptions::default().state_dir(Some(p._tmp.path().join("state"))))?;
+        p.write(Side::Windows, "doc", b"windows edit");
+        p.write(Side::Wsl, "doc", b"wsl edit");
+        let (s, events, r) = reported(&p, SyncOptions::default(), 1)?;
+        assert_eq!(r?.resolved.len(), 1);
+        assert_eq!(s.state, State::Synced);
+        assert_eq!(s.last_cycle.unwrap().changes.resolved, 1);
+        let conflicts = of_kind(&events, "conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0]["resolution"], "resolved");
+        assert_eq!(conflicts[0]["winner"], "Windows");
+        assert!(
+            conflicts[0]["kept"]
+                .as_str()
+                .unwrap()
+                .starts_with(".jumelle/conflicts/")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn held_mass_deletions_are_pending_with_a_held_lot() -> io::Result<()> {
+        let p = Pair::new();
+        for i in 0..5 {
+            p.write(Side::Windows, &format!("f{i}"), b"x");
+        }
+        let guarded = || {
+            SyncOptions::default()
+                .mass_delete(2, 0.0)
+                .state_dir(Some(p._tmp.path().join("state")))
+        };
+        p.sync(guarded())?;
+        for i in 0..3 {
+            fs::remove_file(p.path(Side::Wsl, &format!("f{i}")))?;
+        }
+        p.write(Side::Wsl, "new", b"copied anyway");
+        let (s, events, r) = reported(&p, guarded(), 1)?;
+        let r = r?;
+        assert!(r.lot.is_some(), "the copy makes a lot");
+        assert_eq!(s.state, State::Pending);
+        assert_eq!(s.counts.held_deletions, 3);
+        assert_eq!(s.held_lots.len(), 1);
+        let lot = &s.held_lots[0];
+        assert_eq!((lot.side, lot.count, lot.id), (Side::Windows, 3, r.lot));
+        assert_eq!(s.last_cycle.unwrap().lot, r.lot);
+        assert!(s.blocked.iter().all(|b| b.reason == "MassDeletion"));
+        let held = of_kind(&events, "mass-deletion-held");
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0]["count"], 3);
+        assert!(
+            of_kind(&events, "blocked").is_empty(),
+            "summarised, not per path"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_round_writes_error() -> io::Result<()> {
+        let p = Pair::new();
+        p.write(Side::Windows, "x", b"x");
+        p.sync(SyncOptions::default().state_dir(Some(p._tmp.path().join("state"))))?;
+        fs::remove_file(p.path(Side::Wsl, ".jumelle/id"))?;
+        let (s, events, r) = reported(&p, SyncOptions::default(), 1)?;
+        assert!(r.is_err());
+        assert_eq!(s.state, State::Error);
+        let e = s.error.unwrap();
+        assert!(!e.lost_connection);
+        assert!(e.message.contains("--reset-state"), "{}", e.message);
+        assert_eq!(s.last_cycle.unwrap().outcome, Outcome::Error);
+        assert_eq!(of_kind(&events, "error").len(), 1);
+        assert_eq!(of_kind(&events, "cycle-end")[0]["outcome"], "error");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hostile_names_are_escaped_in_both_files() -> io::Result<()> {
+        let p = Pair::new();
+        p.write(Side::Wsl, "evil\x1b]0;pwned\x07\u{202e}", b"x");
+        p.write(Side::Wsl, "a:b", b"x");
+        let (s, events, _) = reported(&p, SyncOptions::default(), 1)?;
+        assert_eq!(s.state, State::Pending);
+        assert!(
+            s.blocked
+                .iter()
+                .any(|b| b.path == "evil\x1b]0;pwned\x07\u{202e}")
+        );
+        let state = p._tmp.path().join("state");
+        for entry in fs::read_dir(&state)? {
+            let path = entry?.path();
+            let name = path.to_string_lossy().into_owned();
+            if name.ends_with(".status.json") || name.ends_with(".events.jsonl") {
+                let text = fs::read_to_string(&path)?;
+                assert!(
+                    !text
+                        .chars()
+                        .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+                    "{name}: {text:?}"
+                );
+                assert!(text.contains(r"evil\u001b]0;pwned\u0007\u202e"), "{name}");
+            }
+        }
+        let blocked = of_kind(&events, "blocked");
+        assert_eq!(blocked.len(), 2);
+        assert!(blocked.iter().all(|e| e["reason"] == "InvalidName"));
+        Ok(())
+    }
+}

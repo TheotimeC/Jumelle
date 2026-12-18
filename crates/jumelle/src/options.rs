@@ -85,6 +85,12 @@ pub enum ConflictPolicy {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Progress<'a> {
+    /// A round starts (before the scans).
+    Started {
+        /// True for a round that scans only part of the tree (a `watch` round answering
+        /// change events).
+        targeted: bool,
+    },
     /// Both folders have been scanned.
     Scanned {
         /// Files found in the Windows folder (after exclusions).

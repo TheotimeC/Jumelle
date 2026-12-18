@@ -247,6 +247,10 @@ pub struct SyncReport {
     pub dry_run: bool,
     /// Wall-clock duration of the sync.
     pub elapsed: Duration,
+    /// The journal lot of this round (ADR 0016): the sequence number of its intent, when
+    /// the agreed state is saved ([`SyncOptions::state_dir`](crate::SyncOptions::state_dir))
+    /// and the round had actions to apply. `None` otherwise.
+    pub lot: Option<u64>,
     /// Folders a dry run would create or remove (they are not listed).
     pub(crate) planned_folders: usize,
 }
@@ -314,13 +318,6 @@ impl fmt::Display for SyncReport {
 /// shown) are replaced by `\u{..}`. Use it on anything that may come from the WSL side
 /// before printing it. Applying it twice gives the same result as once.
 pub fn printable(text: &str) -> Cow<'_, str> {
-    fn hostile(c: char) -> bool {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            )
-    }
     if !text.chars().any(hostile) {
         return Cow::Borrowed(text);
     }
@@ -333,6 +330,16 @@ pub fn printable(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+/// True for the characters [`printable`] replaces: control characters (C0, DEL and C1)
+/// and bidirectional formatting characters.
+pub(crate) fn hostile(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// Formats a byte count for humans (`1.5 MiB`).

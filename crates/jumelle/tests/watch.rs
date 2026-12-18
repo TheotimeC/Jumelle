@@ -201,3 +201,104 @@ fn watch_propagates_edits_deletions_and_folder_deletions() -> io::Result<()> {
     }
     result
 }
+
+/// `jumelle watch` keeps status.json fresh while nothing happens (SPEC §12.3: at least
+/// every heartbeat), with a short heartbeat injected so the test is fast.
+#[test]
+fn an_idle_watch_keeps_its_status_heartbeat_fresh() -> io::Result<()> {
+    use jumelle::status::{self, Reporter, ReporterOptions, SessionInfo, State};
+    let tmp = tempfile::tempdir()?;
+    let (local, remote) = (tmp.path().join("windows"), tmp.path().join("wsl"));
+    fs::create_dir(&local)?;
+    fs::create_dir(&remote)?;
+    fs::write(local.join("a.txt"), b"a")?;
+    let state = tmp.path().join("state");
+    let stop = StopToken::new();
+    let mut options = WatchOptions::default();
+    options.rescan = None;
+    let heartbeat = Duration::from_millis(100);
+    let reporter = Reporter::new(
+        SessionInfo::new("watch", "w", "l", ""),
+        ReporterOptions::default().heartbeat(heartbeat),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let (round_tx, rounds) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            watch(
+                || {
+                    let (from_peer, to_controller) = io::pipe()?;
+                    let (from_controller, to_peer) = io::pipe()?;
+                    let root = remote.clone();
+                    peer_tx
+                        .send(std::thread::spawn(move || {
+                            serve(&root, from_controller, to_controller)
+                        }))
+                        .unwrap();
+                    let options = SyncOptions::default()
+                        .state_dir(Some(state.clone()))
+                        .on_progress(reporter.progress_hook());
+                    let session = Session::from_streams(&local, from_peer, to_peer, options)?;
+                    reporter.attach(session.status_file().unwrap());
+                    reporter.connected();
+                    Ok(session)
+                },
+                &options,
+                &stop,
+                |event| {
+                    reporter.watch_event(&event);
+                    if let WatchEvent::Round(_) = event {
+                        let _ = round_tx.send(());
+                    }
+                },
+            )
+        });
+        let _guard = StopOnDrop(stop.clone());
+        rounds
+            .recv_timeout(Duration::from_secs(15))
+            .expect("no first round");
+        // The first round's own copy is seen by the watchers: wait for the echo rounds
+        // to settle.
+        let mut seen = 1;
+        while rounds.recv_timeout(Duration::from_millis(700)).is_ok() {
+            seen += 1;
+        }
+        let file = reporter.status_file().unwrap();
+        let read = || status::read_status(&file).ok();
+        eventually("the last round is in status.json", || {
+            read().is_some_and(|s| s.last_cycle.as_ref().is_some_and(|c| c.number == seen))
+        });
+        let first = read().unwrap();
+        assert_eq!((first.state, first.running), (State::Synced, true));
+        assert_eq!(first.command, "watch");
+        assert_eq!(first.heartbeat.interval_ms, 100);
+        assert!(first.last_cycle.as_ref().unwrap().cause.is_some());
+        // Three more heartbeats, with no round in between.
+        let mut at = first.heartbeat.at;
+        for _ in 0..3 {
+            eventually("a newer heartbeat", || {
+                read().is_some_and(|s| s.heartbeat.at > at)
+            });
+            let s = read().unwrap();
+            assert_eq!(s.last_cycle, first.last_cycle, "no round ran");
+            // Well within the 5 s of SPEC §12.3 (a loaded machine may stretch 100 ms).
+            assert!(s.heartbeat.at.millis() - at.millis() < 5000);
+            at = s.heartbeat.at;
+        }
+        assert!(rounds.try_recv().is_err(), "idle: no round");
+        stop.stop();
+        let result = handle.join().unwrap();
+        reporter.finish();
+        let last = read().unwrap();
+        assert!(!last.running);
+        assert_eq!(
+            status::observe(&last, status::Timestamp::now(), None).offline,
+            Some(status::OfflineReason::Stopped)
+        );
+        result
+    });
+    for peer in peer_rx.try_iter() {
+        peer.join().unwrap()?;
+    }
+    result
+}

@@ -85,6 +85,7 @@ mod scope;
 mod session;
 mod settle;
 mod state;
+pub mod status;
 mod store;
 mod trace;
 mod transfer;

@@ -177,6 +177,18 @@ impl FolderPair {
         Err(last.unwrap_or_else(|| io::Error::other("no TCP peer started")))
     }
 
+    /// Where `status.json` of this pair is (or would be) written when its agreed state is
+    /// saved in `state_dir` ([`SyncOptions::state_dir`]): the same path as
+    /// [`Session::status_file`] of a session connected to this pair. Reading it needs no
+    /// peer and no lock (see [`status`](crate::status)).
+    pub fn status_file(&self, state_dir: &std::path::Path) -> io::Result<PathBuf> {
+        let root = std::path::absolute(&self.windows_root)?;
+        let key = crate::session::session_key(&root, Some((&self.linux_root, &self.distribution)));
+        Ok(crate::status::status_file_of(&crate::state::state_file(
+            state_dir, &key,
+        )))
+    }
+
     fn validate(&self) -> io::Result<()> {
         if self.distribution.starts_with('-') {
             return Err(invalid(
