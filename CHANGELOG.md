@@ -85,6 +85,32 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   their own (`<key>.state.tmp-<pid>`, `<key>.decisions.tmp-<pid>`).
 - `jumelle doctor` and IPC messages no longer contain a run of spaces left by a broken
   line continuation.
+- `jumelle pull-now` (or `checkpoint`) in a session whose mode is narrower than the
+  trigger's round is followed by a full round in the mode, so changes noticed meanwhile
+  no longer wait for the next event.
+- A `status.json` whose heartbeat stopped (its writer died; its pid may belong to another
+  program now) no longer makes the daemon leave a pair alone as owned by another process.
+- A command the daemon could not start before its caller stopped waiting is dropped
+  (answered as timed out) instead of running later; timed-out requests no longer pile up.
+- After `jumelle run --take-over`, the daemon waits until the foreground run owns the
+  pair and then until it ends (at most 2 minutes if it never takes the pair), instead of
+  trying again after 10 s and taking the pair from a run whose WSL was still starting.
+  A take-over racing `session remove` no longer leaves the removed session hosted, and a
+  session name is never hosted twice.
+- Exit codes match docs/daemon-ipc.md: a final round that failed exits 2 (a peer that
+  could not be reached still exits 1); `daemon stop` and `session remove` exit with the
+  worst final flush (2 if one failed), a session that ran no final flush counting as 1;
+  `jumelle resolve` through the daemon exits 1 when no answer came in time (it exited 0).
+- `jumelle approve` is refused while the session's mode does not write a side the lot
+  deletes on (it applied none of those deletions and looked like success), and a round
+  in such a mode keeps the lot under its id while it only queues those deletions.
+- `jumelle repair` runs in the pair's mode (refused while `paused`), and the deletions it
+  holds stay held by later syncs, whatever their mass-deletion limit, until approved (a
+  normal sync applied those under the limit unasked).
+- `jumelle run NAME` reports a damaged session registry instead of taking NAME for a
+  folder.
+- Without a daemon, the `--timeout` of `pull-now`, `flush` and `checkpoint` counts from
+  the moment WSL and the peer are up (starting them is bounded at 2 minutes on its own).
 
 - Lot ids (journal sequence numbers) are never reused, even after a damaged journal record,
   a gap or an interrupted first sync; numbers above 2^62 read as damage instead of
@@ -116,6 +142,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   pid and integrity level) instead of a misleading "probably running already"; the CLI
   warns and works locally. A failure to create the next listening instance no longer
   stops the daemon. A pipe whose only integrity labels are inherit-only is refused.
+- A session's config is refused, when added and before each start, where the WSL side
+  could rewrite it: on a share (`\\wsl$`, `\\wsl.localhost`, any UNC or device path) or
+  inside another registered pair's Windows folder unless it is named `jumelle.toml`; so
+  is a pair whose Windows folder would hold another session's config.
 - `jumelle doctor` warns when WSL interop is enabled in the distribution: a process
   there can start Windows programs as the user, outside every guard. SPEC §9.1 and the
   README say to disable it where an untrusted agent runs.
