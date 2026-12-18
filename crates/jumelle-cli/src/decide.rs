@@ -4,7 +4,7 @@
 use crate::config::{self, Resolved, SyncArgs, TransportArg};
 use clap::{Args, ValueEnum};
 use jumelle::{PendingDecisions, Session, Side, SyncReport, human_bytes, printable};
-use std::{io, path::PathBuf, time::UNIX_EPOCH};
+use std::{io, path::PathBuf};
 
 /// The folder pair, as for `jumelle restore`.
 #[derive(Args, Clone, Default)]
@@ -243,7 +243,8 @@ fn pending_json(p: &PendingDecisions) -> serde_json::Value {
                 "id": h.id,
                 "side": h.side,
                 "count": h.count,
-                "created": h.created.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                // RFC 3339, like every timestamp of status.json and events.jsonl.
+                "created": jumelle::status::Timestamp::from(h.created),
             })
         })
         .collect();
@@ -415,7 +416,16 @@ mod tests {
         assert_eq!(json(&text)["held"][0]["id"], lot);
         // Sides are lowercase, as everywhere else in Jumelle's JSON.
         assert_eq!(json(&text)["held"][0]["side"], "windows");
-        assert!(json(&text)["held"][0]["created"].as_u64().unwrap() > 0);
+        // RFC 3339, as in status.json, and recent.
+        let created = json(&text)["held"][0]["created"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let at = jumelle::status::Timestamp::parse(&created).expect(&created);
+        let age = jumelle::status::Timestamp::now()
+            .millis()
+            .abs_diff(at.millis());
+        assert!(created.ends_with('Z') && age < 600_000, "{created}");
 
         // An unknown lot: refused, with the waiting one named.
         let e = p.with_session(|s| run_approve(s, lot + 100).unwrap_err());
