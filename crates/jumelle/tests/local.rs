@@ -1548,6 +1548,29 @@ fn crash_loop_child() -> io::Result<()> {
     Ok(())
 }
 
+/// Where the versions `ids` are below `root`, staging files included (for a failure
+/// message).
+fn find_version(root: &Path, ids: &[u64], out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            find_version(&path, ids, out);
+        } else if let Ok(bytes) = fs::read(&path) {
+            for id in ids {
+                if bytes.starts_with(format!("version {id}\n").as_bytes()) {
+                    out.push(format!("{} ({} bytes)", path.display(), bytes.len()));
+                }
+            }
+        }
+    }
+}
+
+/// Iterations the crash loop may add to reach a kill during the apply and a recovery.
+const CRASH_LOOP_EXTRA: u64 = 400;
+
 /// A tiny deterministic generator for the crash loop.
 struct Lcg(u64);
 
@@ -1562,7 +1585,9 @@ impl Lcg {
 }
 
 /// Every version id found in the files below `root` (first line of each file), with the
-/// kept versions of `.jumelle/trash` and `.jumelle/conflicts`.
+/// kept versions of `.jumelle/trash` and `.jumelle/conflicts`. Staging files
+/// (`.jumelle-tmp-*`, a copy a kill interrupted) are not counted: a partial copy starts
+/// with the same line and would hide a version that is lost.
 fn versions_below(root: &Path, out: &mut std::collections::BTreeSet<u64>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -1571,6 +1596,8 @@ fn versions_below(root: &Path, out: &mut std::collections::BTreeSet<u64>) {
         let path = e.path();
         if e.file_type().is_ok_and(|t| t.is_dir()) {
             versions_below(&path, out);
+        } else if e.file_name().to_string_lossy().starts_with(".jumelle-tmp-") {
+            continue;
         } else if let Ok(bytes) = fs::read(&path)
             && let Some(id) = bytes
                 .split(|b| *b == b'\n')
@@ -1592,7 +1619,14 @@ fn versions_below(root: &Path, out: &mut std::collections::BTreeSet<u64>) {
 /// removed by the test itself (kept aside). Once the kills stop, two syncs converge
 /// and a third has nothing to do.
 ///
-/// `JUMELLE_CRASH_LOOP_ITERATIONS` (default 20) and `JUMELLE_CRASH_LOOP_SEED` (default 1).
+/// A child that fails on its own (a panic, an error such as "the intent could not be
+/// saved", a lock or format refusal: exit code 101 from the test harness) fails the test;
+/// only a kill by the parent counts as one. The loop goes on past the requested
+/// iterations (up to [`CRASH_LOOP_EXTRA`] more) until at least one kill landed during
+/// the apply and one later sync recovered an interrupted round, so it never passes
+/// without exercising recovery.
+///
+/// `JUMELLE_CRASH_LOOP_ITERATIONS` (default 40) and `JUMELLE_CRASH_LOOP_SEED` (default 1).
 #[test]
 fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()> {
     use std::{
@@ -1606,7 +1640,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
     };
-    let iterations = env("JUMELLE_CRASH_LOOP_ITERATIONS", 20);
+    let iterations = env("JUMELLE_CRASH_LOOP_ITERATIONS", 40);
     let seed = env("JUMELLE_CRASH_LOOP_SEED", 1);
     let mut rng = Lcg(seed);
     let p = Pair::new();
@@ -1662,12 +1696,23 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
     // Where the kills landed, from the child's trace: before the plan was sent (scans,
     // intent), during the apply, after it (commit, compaction); and recoveries.
     let (mut before, mut during, mut after, mut recovered) = (0, 0, 0, 0);
-    for i in 0..iterations {
+    let mut i = 0;
+    let mut last_trace = Vec::new();
+    while i < iterations || ((during == 0 || recovered == 0) && i < iterations + CRASH_LOOP_EXTRA) {
         // Changes on both sides: new files, edits, deletions, renames.
         for side in [Side::Windows, Side::Wsl] {
             let root = p.path(side, "");
             for _ in 0..rng.below(8) {
-                let files = listing(&root);
+                // Staging files left by a kill are not the user's: never edited here (a
+                // version written under such a name would not count as kept).
+                let files: Vec<String> = listing(&root)
+                    .into_iter()
+                    .filter(|f| {
+                        !f.rsplit('/')
+                            .next()
+                            .is_some_and(|n| n.starts_with(".jumelle-tmp-"))
+                    })
+                    .collect();
                 let target = p.path(side, &random_path(&mut rng));
                 let existing = (!files.is_empty())
                     .then(|| p.path(side, &files[rng.below(files.len() as u64) as usize]));
@@ -1697,16 +1742,20 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
             ])
             .env(CRASH_CHILD, &spec)
             .env("JUMELLE_TRACE", "1")
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         if i % 4 == 3 {
             let out = child.wait_with_output()?;
+            let trace = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success(),
-                "iteration {i}: sync failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                "iteration {i} (seed {seed}): sync failed: {}{trace}",
+                String::from_utf8_lossy(&out.stdout)
             );
+            if trace.contains("interrupted round") {
+                recovered += 1;
+            }
             typical = started.elapsed();
             finished += 1;
         } else {
@@ -1719,9 +1768,26 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
                 t * 6 / 10 + rng.below(t / 2 + 1)
             };
             std::thread::sleep(Duration::from_micros(delay));
-            let _ = child.kill();
+            // Exited already: then it must have succeeded (below).
+            let exited = child.try_wait()?.is_some();
+            if !exited {
+                let _ = child.kill();
+            }
             let out = child.wait_with_output()?;
+            last_trace = out.stderr.clone();
             let trace = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // The child failing by itself is never a kill: the test harness exits with
+            // 101 for a panic or an error returned by the sync (a kill exits with 1 on
+            // Windows, by a signal elsewhere).
+            assert!(
+                !(out.status.code() == Some(101)
+                    || trace.contains("panicked at")
+                    || stdout.contains("FAILED")
+                    || (exited && !out.status.success())),
+                "iteration {i} (seed {seed}): the sync failed on its own ({:?}): {stdout}{trace}",
+                out.status
+            );
             if trace.contains("interrupted round") {
                 recovered += 1;
             }
@@ -1744,13 +1810,25 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
             versions_below(root, &mut found);
         }
         let lost: Vec<u64> = written.borrow().difference(&found).copied().collect();
-        assert!(
-            lost.is_empty(),
-            "iteration {i} (seed {seed}): versions lost {lost:?}"
-        );
+        if !lost.is_empty() {
+            let mut found_in = Vec::new();
+            for root in [&p.local, &p.remote, &aside] {
+                find_version(root, &lost, &mut found_in);
+            }
+            let trace = String::from_utf8_lossy(&last_trace);
+            panic!(
+                "iteration {i} (seed {seed}): versions lost {lost:?}, only in {found_in:?}\n\
+                 trace of the last sync killed:\n{trace}"
+            );
+        }
+        i += 1;
     }
     eprintln!(
-        "crash loop: {iterations} iterations (seed {seed}), {killed} killed ({before} before the plan, {during} during the apply, {after} after it), {finished} finished, {recovered} recoveries"
+        "crash loop: {i} iterations (seed {seed}), {killed} killed ({before} before the plan, {during} during the apply, {after} after it), {finished} finished, {recovered} recoveries"
+    );
+    assert!(
+        during > 0 && recovered > 0,
+        "crash loop (seed {seed}): after {i} iterations, {during} kills during the apply and {recovered} recoveries: the loop did not exercise recovery"
     );
 
     // No more kills: two syncs converge, a third does nothing.
