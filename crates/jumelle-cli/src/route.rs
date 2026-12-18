@@ -254,7 +254,7 @@ fn local_round(
     });
     match result {
         Bounded::Done(result) => {
-            let report = result?;
+            let report = result.map_err(|e| busy_here(command, e))?;
             crate::print_report(&report, out);
             Ok(if report.is_converged() { 0 } else { 1 })
         }
@@ -787,6 +787,32 @@ fn print_line(json: bool, value: &serde_json::Value, text: &str) {
 // ---------------------------------------------------------------------------------------
 // `jumelle repair`.
 
+/// The session the daemon runs for the pair of `r`, if a daemon runs and hosts it.
+pub fn hosted_session(r: &Resolved) -> io::Result<Option<String>> {
+    let Some(mut client) = daemon::client(Duration::from_secs(10), false)? else {
+        return Ok(None);
+    };
+    Ok(hosted_name(&list(&mut client)?, r))
+}
+
+/// Says why a command routed to the daemon was refused the pair lock here: it goes
+/// through the daemon only while the daemon runs the pair's session, and otherwise runs
+/// here, which needs the pair to itself. Other errors are returned as they are.
+pub fn busy_here(command: &str, e: io::Error) -> io::Error {
+    if e.kind() != io::ErrorKind::ResourceBusy {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{e}. `jumelle {command}` goes through the daemon only while the daemon runs \
+             this pair's session; otherwise it runs here and needs the pair to itself: wait \
+             for the other command, or stop the foreground `jumelle run` (the daemon then \
+             takes the pair back), and run it again"
+        ),
+    )
+}
+
 /// `jumelle repair`: one full round in both directions that hashes every file again
 /// (the saved Windows hash cache is ignored and replaced) and deletes nothing: every
 /// deletion it finds is held back as a lot to approve (`jumelle approve <lot-id>`).
@@ -794,9 +820,7 @@ fn print_line(json: bool, value: &serde_json::Value, text: &str) {
 /// daemon hosts must be stopped or taken over first.
 pub fn repair(args: &SyncArgs) -> io::Result<u8> {
     let r = config::resolve(args)?;
-    if let Some(mut client) = daemon::client(Duration::from_secs(10), false)?
-        && let Some(name) = hosted_name(&list(&mut client)?, &r)
-    {
+    if let Some(name) = hosted_session(&r)? {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
             format!(
@@ -870,6 +894,25 @@ mod tests {
         // A failure before connecting comes back as it is.
         let got = bounded(Duration::from_secs(10), wait, |_| "refused");
         assert!(matches!(got, Bounded::Done("refused")));
+    }
+
+    #[test]
+    fn a_refused_pair_lock_says_the_command_needs_the_daemon_to_own_the_session() {
+        let held = io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "another jumelle (...) is already running for this pair of folders",
+        );
+        let e = busy_here("pull-now", held);
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        let text = e.to_string();
+        assert!(
+            text.starts_with("another jumelle (...) is already running")
+                && text.contains("`jumelle pull-now` goes through the daemon only while the daemon runs this pair's session"),
+            "{text}"
+        );
+        // Other errors are left alone.
+        let other = busy_here("flush", io::Error::other("peer gone"));
+        assert_eq!(other.to_string(), "peer gone");
     }
 
     #[test]

@@ -1995,7 +1995,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy, "{err}");
         assert!(
             err.to_string()
-                .contains("another jumelle (sync or watch) is already running"),
+                .contains("is already running for this pair of folders"),
             "{err}"
         );
         // Without a state folder there is nothing to protect: no lock.

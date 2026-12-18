@@ -588,10 +588,11 @@ figures, caveats and public sources:
 - **"the ... folder's tree identity (.jumelle/id) is missing / differs"**: one root is not the folder the
   last sync saw (replaced, restored, or the distribution was reinstalled). Check both
   folders, then run `jumelle sync --reset-state` once.
-- **"another jumelle (sync or watch) is already running for this pair of folders"**: only
-  one `sync` or `watch` may own a pair of folders at a time (exit code `2`). The message
-  names the lock file and the process holding it: stop that `watch` (or wait for that
-  `sync`) and run again. The lock is released automatically when the holder exits or is
+- **"another jumelle (...) is already running for this pair of folders"**: only one
+  process (the daemon, a `run` or `watch`, or a command such as `sync`) may own a pair of
+  folders at a time (exit code `2`). The message names the lock file and the process
+  holding it: stop that `run` (or wait for that `sync`) and run again; if it is the
+  daemon, use `jumelle flush` or `jumelle run --take-over`. The lock is released automatically when the holder exits or is
   killed, so there is never a stale lock to delete. `jumelle doctor` reports the same
   error in its dry run while a `watch` runs.
 - **"deletion held back by the mass-deletion guard"**: check that the deletions are

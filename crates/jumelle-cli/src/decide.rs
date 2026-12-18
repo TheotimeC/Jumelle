@@ -120,7 +120,8 @@ pub fn resolve(args: &ResolveArgs) -> io::Result<u8> {
     let (path, keep) = (args.path.as_str(), Side::from(args.keep));
     let (report, code) = decide_here(&r, "resolve", &crate::engine::wsl, |s| {
         run_resolve(s, path, keep)
-    })?;
+    })
+    .map_err(|e| crate::route::busy_here("resolve", e))?;
     crate::print_report(&report, out);
     Ok(code)
 }
@@ -132,7 +133,8 @@ pub fn approve(args: &ApproveArgs) -> io::Result<u8> {
     }
     let r = args.pair.resolve()?;
     let lot = args.lot;
-    let (report, code) = decide_here(&r, "approve", &crate::engine::wsl, |s| run_approve(s, lot))?;
+    let (report, code) = decide_here(&r, "approve", &crate::engine::wsl, |s| run_approve(s, lot))
+        .map_err(|e| crate::route::busy_here("approve", e))?;
     crate::print_report(&report, out);
     Ok(code)
 }

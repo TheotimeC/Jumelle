@@ -596,7 +596,15 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
         return Ok(0);
     }
 
-    // End to end, without copying anything.
+    // End to end, without copying anything; not while the daemon owns the pair.
+    if let Ok(Some(name)) = crate::route::hosted_session(&r) {
+        c.ok(&format!(
+            "the daemon runs this pair as session `{name}`: dry run skipped (`jumelle status` \
+             shows how it goes)"
+        ));
+        println!("all good");
+        return Ok(0);
+    }
     let start = Instant::now();
     let options = r.options.clone().dry_run(true);
     match r.pair.connect(r.transport, SyncOptions::clone(&options)).and_then(|mut s| s.sync()) {
