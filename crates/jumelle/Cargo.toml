@@ -1,8 +1,9 @@
 [package]
 name = "jumelle"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 license = "MIT"
 description = "Fast, safe file synchronization between a Windows folder and a WSL (Linux) folder"
 repository = "https://github.com/TheotimeC/Jumelle"
@@ -15,7 +16,7 @@ categories = ["filesystem", "command-line-utilities"]
 fuzzing = []
 
 [dependencies]
-jumelle-path = { version = "0.3.0", path = "../jumelle-path" }
+jumelle-path = { path = "../jumelle-path" }
 cap-std = "4"
 cap-fs-ext = "4"
 # `pure` keeps SIMD (SSE4.1/AVX2 through Rust intrinsics) but needs no C compiler, so the

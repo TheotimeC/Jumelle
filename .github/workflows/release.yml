@@ -18,17 +18,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
-      - name: Check that the tag matches the crate version
+      # jumelle-cli names the archive; jumelle's version is jumelle::VERSION, which the
+      # daemon compatibility check, doctor's peer check and status.json report.
+      - name: Check that the tag matches the crate versions
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
-            Where-Object name -eq 'jumelle-cli' | Select-Object -ExpandProperty version
-          if ($env:TAG -ne "v$version") {
-            Write-Error "tag $env:TAG does not match jumelle-cli version $version"
-            exit 1
+          $packages = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages
+          $failed = $false
+          foreach ($name in 'jumelle-cli', 'jumelle') {
+            $version = $packages | Where-Object name -eq $name | Select-Object -ExpandProperty version
+            if (-not $version) {
+              Write-Output "::error::package $name not found"
+              $failed = $true
+            } elseif ($env:TAG -ne "v$version") {
+              Write-Output "::error::tag $env:TAG does not match $name version $version"
+              $failed = $true
+            }
           }
+          if ($failed) { exit 1 }
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release -p jumelle-cli --target x86_64-pc-windows-msvc
       - run: cargo build --locked --release -p jumelle --bin jumelle-peer --target x86_64-unknown-linux-musl

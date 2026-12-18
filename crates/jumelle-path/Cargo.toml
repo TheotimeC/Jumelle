@@ -1,8 +1,9 @@
 [package]
 name = "jumelle-path"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 license = "MIT"
 description = "Portable tree-relative path validation for Jumelle"
 repository = "https://github.com/TheotimeC/Jumelle"
