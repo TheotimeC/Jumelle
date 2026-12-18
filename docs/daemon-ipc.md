@@ -113,7 +113,8 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
 - `jumelle daemon start` starts `jumelle daemon serve` detached (no console, its own
   process group, outside the caller's job when allowed, working folder
   `%LOCALAPPDATA%\jumelle\daemon`) and waits until it answers (at most 20 s). Exit 0 also
-  when one already runs.
+  when one already runs; a warning on stderr when that one is of another version (restart
+  it: `jumelle daemon stop`, then `jumelle daemon start`).
 - One daemon per Windows user: the pipe `\\.\pipe\jumelle-<SID>` is created with
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a second `serve` exits with an error ("another
   daemon already runs for this user"). If the name is held by a process that is not a
@@ -172,7 +173,7 @@ A request with no `session` names the only session; with several, it is refused
 
 | Command | Output |
 |---|---|
-| `daemon start` | `{"running": true, "started", "pid", "log"}` |
+| `daemon start` | `{"running": true, "started": true, "pid", "log"}`, or `{"running": true, "started": false, "pid", "version", "compatible"}` when one already runs |
 | `daemon stop` | `{"exit", "kind", "message", "body"}` (the `stop` reply), or `{"running": false}` |
 | `daemon status` | `{"running", "pid", "version", "compatible", "sessions"}` (`sessions` as in `session-list`), or `{"running": false}` |
 | `session add` | `{"name", "config", "hosted"}` |

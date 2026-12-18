@@ -159,6 +159,10 @@ pub struct PendingDecisions {
     pub frozen: Vec<FrozenConflict>,
     /// At most one lot, listed once per side that holds deletions (Windows first).
     pub held: Vec<HeldLot>,
+    /// Set when read from the saved files
+    /// ([`FolderPair::pending_decisions`](crate::FolderPair::pending_decisions)) and one
+    /// of them is damaged: what it held is not listed. For a warning.
+    pub warning: Option<String>,
 }
 
 impl From<&Decisions> for PendingDecisions {
@@ -193,7 +197,11 @@ impl From<&Decisions> for PendingDecisions {
                 }
             }
         }
-        Self { frozen, held }
+        Self {
+            frozen,
+            held,
+            warning: None,
+        }
     }
 }
 

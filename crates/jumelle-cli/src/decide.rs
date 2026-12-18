@@ -102,6 +102,10 @@ impl From<KeepArg> for Side {
 pub fn conflicts(args: &ConflictsArgs) -> io::Result<u8> {
     let r = args.pair.resolve()?;
     let pending = r.pair.pending_decisions(&r.options)?;
+    // The listing (and its JSON) stays as it was; the damage is said on stderr.
+    if let Some(warning) = &pending.warning {
+        eprintln!("warning: {}", printable(warning));
+    }
     let (text, code) = show_pending(&pending, r.json);
     print!("{text}");
     Ok(code)

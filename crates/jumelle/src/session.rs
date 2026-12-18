@@ -1781,9 +1781,31 @@ pub(crate) fn saved_decisions(
     // What a session opening the pair would load: without a usable agreed state (a
     // damaged snapshot, an interrupted `--reset-state`), nothing held or frozen applies.
     // Reading only: opening the store and loading the decisions write nothing.
-    let (mut store, loaded) = StateStore::open(FileDisk::new(&state_file(dir, &key)))?;
+    let file = state_file(dir, &key);
+    let (mut store, loaded) = StateStore::open(FileDisk::new(&file))?;
     let (decisions, _) = store.load_decisions(loaded.saved.is_some())?;
-    Ok(PendingDecisions::from(&decisions))
+    let mut pending = PendingDecisions::from(&decisions);
+    // Damage is not an error here (a session would start over the same way), but the
+    // user should know the listing is empty for that reason.
+    let decisions_file = crate::state::decisions_file(&file);
+    pending.warning = if loaded.saved.is_none() && file.exists() {
+        Some(format!(
+            "the agreed state of this pair ({}) is damaged or not this pair's: no held \
+             deletion or frozen conflict applies to it",
+            file.display()
+        ))
+    } else if let Ok(bytes) = std::fs::read(&decisions_file)
+        && matches!(Decisions::decode(&bytes), Ok(None))
+    {
+        Some(format!(
+            "the decisions file of this pair ({}) is damaged: the held deletions and frozen \
+             conflicts it recorded cannot be listed",
+            decisions_file.display()
+        ))
+    } else {
+        None
+    };
+    Ok(pending)
 }
 
 /// The cache file of the Windows folder `root` inside `dir`: named after a hash of the
@@ -1958,6 +1980,7 @@ mod tests {
         peer.join().unwrap()?;
         let listed = || saved_decisions(&windows, None, &options);
         assert_eq!(listed()?.frozen.len(), 1);
+        assert_eq!(listed()?.warning, None);
         // The snapshot is damaged: a session would start with no agreed state, where
         // nothing frozen applies. The listing says the same, and writes nothing.
         let file = |ext: &str| -> io::Result<PathBuf> {
@@ -1970,10 +1993,30 @@ mod tests {
             Err(io::Error::other(format!("no .{ext} file")))
         };
         let decisions = fs::read(file("decisions")?)?;
+        // A damaged decisions file: nothing listed, and a warning says why.
+        fs::write(file("decisions")?, b"damaged")?;
+        let after = listed()?;
+        assert!(after.frozen.is_empty(), "{after:?}");
+        assert!(
+            after
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("decisions file") && w.contains("damaged")),
+            "{after:?}"
+        );
+        fs::write(file("decisions")?, &decisions)?;
+        assert_eq!(listed()?.frozen.len(), 1);
         fs::write(file("state")?, b"not a snapshot")?;
         let after = listed()?;
         assert!(
             after.frozen.is_empty() && after.held.is_empty(),
+            "{after:?}"
+        );
+        assert!(
+            after
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("agreed state")),
             "{after:?}"
         );
         assert_eq!(fs::read(file("decisions")?)?, decisions, "nothing written");

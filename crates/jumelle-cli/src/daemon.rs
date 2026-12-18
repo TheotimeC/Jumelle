@@ -160,15 +160,36 @@ pub fn request(client: &mut ipc::Client, request: &Request) -> io::Result<Reply>
     client.request(request).map_err(ipc_error)
 }
 
+/// The warning of `daemon start` when the daemon that already runs is of another version
+/// (it then serves only `ping` and `stop`).
+fn other_version_warning(server: &ipc::ServerInfo) -> Option<String> {
+    (!server.compatible()).then(|| {
+        format!(
+            "warning: the daemon that runs is jumelle {} (IPC protocol {}), this is jumelle {} \
+             (IPC protocol {}): it serves this version's commands only once restarted \
+             (`jumelle daemon stop`, then `jumelle daemon start`)",
+            printable(&server.version),
+            server.protocol,
+            jumelle::VERSION,
+            ipc::IPC_PROTOCOL
+        )
+    })
+}
+
 fn start(args: &DaemonArgs) -> io::Result<u8> {
     if let Some(mut c) = client(Duration::from_secs(5), true)? {
-        let pid = c.server().pid;
+        let server = c.server().clone();
         let reply = request(&mut c, &Request::Ping)?;
         say(
             args.json,
-            &serde_json::json!({"running": true, "started": false, "pid": pid}),
-            &format!("the daemon already runs (pid {pid}): {reply}"),
+            &serde_json::json!({"running": true, "started": false, "pid": server.pid,
+                "version": server.version, "compatible": server.compatible()}),
+            &format!("the daemon already runs (pid {}): {reply}", server.pid),
         );
+        // Still exit code 0: a daemon runs, as asked.
+        if let Some(warning) = other_version_warning(&server) {
+            eprintln!("{warning}");
+        }
         return Ok(0);
     }
     if !cfg!(windows) {
