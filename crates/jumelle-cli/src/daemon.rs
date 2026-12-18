@@ -1008,7 +1008,10 @@ fn report_reply(name: &str, mode: Mode, result: Result<SyncReport, CommandError>
         Err(CommandError::TimedOut) => Reply::new(
             ExitClass::Pending,
             ReplyKind::Timeout,
-            format!("{name}: no answer in time; the round may still run"),
+            format!(
+                "{name}: no answer in time; the request was dropped if it had not started, \
+                 and finishes if it had"
+            ),
         ),
         Err(CommandError::Offline) => Reply::error(
             ReplyKind::Failed,

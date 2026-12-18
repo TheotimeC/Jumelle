@@ -286,7 +286,7 @@ impl StopToken {
         let until = Instant::now() + duration;
         loop {
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Msg::Command(_, reply)) => {
+                Ok(Msg::Command(_, reply, _)) => {
                     let _ = reply.send(Err(CommandError::Offline));
                 }
                 Ok(Msg::Stop) | Err(_) => return,
@@ -330,7 +330,8 @@ pub enum CommandError {
     Offline,
     /// The session stopped.
     Stopped,
-    /// No answer within the time given; the command may still run.
+    /// No answer within the time given. A command that had not started by then is never
+    /// run; one that had started finishes.
     TimedOut,
     /// It ran and failed (a refused resolve, a lost connection...).
     Failed(io::Error),
@@ -341,7 +342,10 @@ impl std::fmt::Display for CommandError {
         match self {
             Self::Offline => f.write_str("the session is not connected to its peer right now"),
             Self::Stopped => f.write_str("the session stopped"),
-            Self::TimedOut => f.write_str("no answer in time; the request may still run"),
+            Self::TimedOut => f.write_str(
+                "no answer in time; the request is dropped if it had not started, and \
+                 finishes if it had",
+            ),
             Self::Failed(e) => write!(f, "{e}"),
         }
     }
@@ -416,7 +420,9 @@ impl Control {
             return Err(CommandError::Stopped);
         }
         let (tx, rx) = mpsc::channel();
-        if self.stop.send(Msg::Command(command, tx)).is_err() {
+        // Past it the caller has given up: a command still queued then is not run.
+        let deadline = Instant::now().checked_add(timeout);
+        if self.stop.send(Msg::Command(command, tx, deadline)).is_err() {
             return Err(CommandError::Offline);
         }
         match rx.recv_timeout(timeout) {
@@ -460,8 +466,8 @@ enum Msg {
     Peer,
     /// The connection died.
     Failed(io::Error),
-    /// A [`Control`] command.
-    Command(Command, Reply),
+    /// A [`Control`] command, and when its caller stops waiting.
+    Command(Command, Reply, Option<Instant>),
     /// The mode changed; this was the previous one.
     Mode(Mode),
     Stop,
@@ -471,7 +477,7 @@ enum Action {
     Full(RoundCause),
     Targeted(RoundCause),
     Degrade(String),
-    Command(Command, Reply),
+    Command(Command, Reply, Option<Instant>),
     Stop,
     Fail(io::Error),
     Wait(Option<Instant>),
@@ -731,7 +737,9 @@ impl Run<'_> {
                     self.absorb(&hints);
                 }
                 Ok(Msg::Failed(e)) => return Action::Fail(e),
-                Ok(Msg::Command(command, reply)) => return Action::Command(command, reply),
+                Ok(Msg::Command(command, reply, deadline)) => {
+                    return Action::Command(command, reply, deadline);
+                }
                 Ok(Msg::Mode(previous)) => {
                     let now = self.stop.mode().unwrap_or(previous);
                     // Queued changes may now apply: look everywhere, not only at hints.
@@ -1096,7 +1104,13 @@ fn serve(
                 run.force = Some(RoundCause::Lost);
                 continue;
             }
-            Action::Command(command, reply) => {
+            Action::Command(_, reply, Some(deadline)) if Instant::now() >= deadline => {
+                // Its caller gave up waiting (a long round ran first): running it now
+                // would surprise whoever retries, and timed-out commands would pile up.
+                let _ = reply.send(Err(CommandError::TimedOut));
+                continue;
+            }
+            Action::Command(command, reply, _) => {
                 run.command(session, standing, command, &reply, on_event)?;
                 *established = true;
                 continue;

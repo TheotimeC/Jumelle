@@ -278,3 +278,20 @@ fn resolve_and_approve_run_on_the_session_thread_and_refusals_keep_it_alive() {
     assert_eq!(approved.deleted_windows, 2);
     assert!(!e.windows.join("d1").exists());
 }
+
+#[test]
+fn a_command_whose_caller_gave_up_is_not_run() {
+    let e = Engine::start(Mode::TwoWay, SyncOptions::default());
+    write(&e.windows, "late", "x");
+    // The caller stops waiting at once: by the time the session thread takes the command,
+    // its deadline has passed, and it is dropped instead of run.
+    let r = e.control.request(Command::Flush, Duration::ZERO);
+    assert!(matches!(r, Err(CommandError::TimedOut)), "{r:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    let rounds: Vec<RoundCause> = e.rounds.try_iter().map(|(c, _)| c).collect();
+    assert!(rounds.is_empty(), "{rounds:?}");
+    assert_eq!(read(&e.wsl, "late"), None);
+    // A command given time runs.
+    let flush = e.request(Command::Flush);
+    assert_eq!(flush.to_wsl, 1);
+}
