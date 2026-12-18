@@ -273,6 +273,17 @@ fn resolve_and_approve_run_on_the_session_thread_and_refusals_keep_it_alive() {
     e.control.set_mode(Mode::Paused);
     let paused = e.control.request(Command::Approve { lot }, WAIT);
     assert!(matches!(paused, Err(CommandError::Failed(_))), "{paused:?}");
+    // Pull-only writes WSL only, and the lot deletes on Windows: refused, and a round in
+    // that mode keeps the lot waiting under its id.
+    e.control.set_mode(Mode::PullOnly);
+    let refused = e.control.request(Command::Approve { lot }, WAIT);
+    match &refused {
+        Err(CommandError::Failed(why)) => assert!(why.to_string().contains("on Windows"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let queued = e.request(Command::Flush);
+    assert_eq!(queued.deleted_windows, 0);
+    assert!(e.windows.join("d1").exists());
     e.control.set_mode(Mode::TwoWay);
     let approved = e.request(Command::Approve { lot });
     assert_eq!(approved.deleted_windows, 2);

@@ -81,7 +81,9 @@ use crate::{
     Direction, Side, SkipReason, Skipped, SyncReport,
     apply::{Applied, NOT_EMPTY},
     conflict_rules::Rules,
-    decisions::{Approved, Decided, Decisions, FrozenRecord, HeldChange, held_change},
+    decisions::{
+        Approved, Decided, Decisions, FrozenRecord, HeldChange, held_change, mode_refuses,
+    },
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
     protocol::{DisplaceReply, MoveReply},
@@ -144,6 +146,10 @@ struct Stats {
     approvals_refused: AtomicUsize,
     /// Frozen conflicts on paths a round could not read, kept by that round.
     frozen_kept_unreadable: AtomicUsize,
+    /// `approve` of a lot with deletions on a side the round's mode does not write.
+    approvals_refused_mode: AtomicUsize,
+    /// Full rounds in a restricted mode that kept a lot whose other deletions were queued.
+    lots_kept_queued: AtomicUsize,
     damaged: AtomicUsize,
 }
 
@@ -182,6 +188,8 @@ static STATS: Stats = Stats {
     resolves_refused: AtomicUsize::new(0),
     approvals_refused: AtomicUsize::new(0),
     frozen_kept_unreadable: AtomicUsize::new(0),
+    approvals_refused_mode: AtomicUsize::new(0),
+    lots_kept_queued: AtomicUsize::new(0),
     damaged: AtomicUsize::new(0),
 };
 
@@ -963,6 +971,17 @@ impl World {
             self.log.push(format!("approve {named}: refused ({why})"));
             return Ok(Actions::default());
         }
+        if round.approve
+            && let Some(held) = &self.decisions.held
+            && let Some(why) = mode_refuses(held, round.direction)
+        {
+            // Refused before any scan, as `Session::approve` does: nothing changes.
+            count(&STATS.approvals_refused_mode, 1);
+            self.refused = true;
+            self.log.push(format!("approve: refused ({why})"));
+            return Ok(Actions::default());
+        }
+        let lot_before = self.decisions.held.clone();
         let resolving = round.resolve.as_ref().map(|(path, keep)| {
             let record = self.decisions.frozen.get(path).cloned();
             (path.clone(), *keep, record)
@@ -1234,7 +1253,13 @@ impl World {
         // The journal, as the controller writes it: recovery, then the intent before any
         // action. A crash may hit any write or fall between any two actions.
         let total = action_count(&actions);
-        let held = held_change(self.decisions.held.as_ref(), &actions.held, scope.is_none());
+        let held = held_change(
+            self.decisions.held.as_ref(),
+            &actions.held,
+            scope.is_none(),
+            round.direction,
+            &actions.queued,
+        );
         if round.crash {
             // Each action, the recovery, intent and commit writes, the progress batches,
             // and the decisions file.
@@ -1405,6 +1430,32 @@ impl World {
                         ));
                     }
                     count(&STATS.frozen_kept_unreadable, 1);
+                }
+                // A restricted mode neither applies nor forgets the lot's deletions on the
+                // side it does not write: while all of them stay queued and the guard held
+                // exactly the rest again, the lot keeps its id for a later approval.
+                if let Some(before) = &lot_before {
+                    let (written, waiting): (Vec<_>, Vec<_>) =
+                        (before.paths.iter()).partition(|p| round.direction.allows(p.side));
+                    let queued = |p: &&crate::decisions::HeldPath| {
+                        actions.queued.contains(&(p.side, p.path.clone()))
+                    };
+                    if scope.is_none()
+                        && !waiting.is_empty()
+                        && waiting.iter().all(queued)
+                        && written.into_iter().eq(actions.held.iter())
+                    {
+                        if self.decisions.held.as_ref().map(|h| h.id) != Some(before.id) {
+                            return Err(format!(
+                                "held lot {} dropped while its deletions were only queued \
+                                 ({:?}): now {:?}",
+                                before.id,
+                                round.direction,
+                                self.decisions.held.as_ref().map(|h| h.id)
+                            ));
+                        }
+                        count(&STATS.lots_kept_queued, 1);
+                    }
                 }
             }
         }
@@ -2387,9 +2438,16 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
                 .damage(&mut rng)
                 .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
         }
-        let direction = match rng.below(10) {
-            0 => Direction::ToWsl,
-            1 => Direction::ToWindows,
+        let restricted = [Direction::ToWsl, Direction::ToWindows, Direction::Neither];
+        let direction = match rng.below(20) {
+            // While a lot waits, often a restricted mode: it must neither apply the lot's
+            // deletions on the side it does not write nor forget them.
+            _ if world.decisions.held.is_some() && rng.chance(35) => {
+                restricted[rng.below(restricted.len())]
+            }
+            0 | 1 => Direction::ToWsl,
+            2 | 3 => Direction::ToWindows,
+            4 => Direction::Neither,
             _ => Direction::Both,
         };
         let mut round = Round {
@@ -2411,6 +2469,7 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
         let mut changed_first = false;
         let held_id = world.decisions.held.as_ref().map(|h| h.id);
         let mut wrong_lot = false;
+        let mut mode_refused = false;
         if (held_id.is_some() && rng.chance(60)) || rng.chance(1) {
             round.approve = true;
             round.allow = false;
@@ -2423,6 +2482,14 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
                 None => 1 + rng.below(50) as u64,
             };
             wrong_lot = Some(named) != held_id;
+            // A lot with deletions on a side this round's mode does not write is refused
+            // too (the sim's own reading of the rule).
+            mode_refused = !wrong_lot
+                && world
+                    .decisions
+                    .held
+                    .as_ref()
+                    .is_some_and(|h| h.paths.iter().any(|p| !round.direction.allows(p.side)));
             round.approve_lot = Some(named);
             world
                 .log
@@ -2460,10 +2527,15 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
         world
             .round(&mut rng, round)
             .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
-        if approving && wrong_lot != world.refused {
+        if approving && (wrong_lot || mode_refused) != world.refused {
             return Err(format!(
-                "approve of a lot {} waiting was {}\n{}",
+                "approve of a lot {} waiting{} was {}\n{}",
                 if wrong_lot { "not" } else { "that is" },
+                if mode_refused {
+                    ", on a side the mode does not write,"
+                } else {
+                    ""
+                },
                 if world.refused { "refused" } else { "run" },
                 world.log.join("\n")
             ));
@@ -2510,6 +2582,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
             ("lots held", &s.lots_held),
             ("approvals", &s.approvals),
             ("approvals refused (wrong lot id)", &s.approvals_refused),
+            ("approvals refused (mode)", &s.approvals_refused_mode),
+            ("lots kept while queued", &s.lots_kept_queued),
             ("frozen conflicts", &s.frozen),
             ("resolves", &s.resolves),
             ("resolves refused", &s.resolves_refused),
@@ -2533,7 +2607,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          by {} rounds with unreadable paths, \
          {} progress records ({} by the timer), {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
-         ({} deletions approved, {} refused as naming another lot), {} frozen conflicts \
+         ({} deletions approved, {} refused as naming another lot, {} by the mode), \
+         {} lots kept while a restricted mode queued them, {} frozen conflicts \
          ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
          unexpected), {} crashes checked against the trees",
         n(&s.rounds),
@@ -2563,6 +2638,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.approvals),
         n(&s.approved_deletions),
         n(&s.approvals_refused),
+        n(&s.approvals_refused_mode),
+        n(&s.lots_kept_queued),
         n(&s.frozen),
         n(&s.frozen_kept_unreadable),
         n(&s.resolves),

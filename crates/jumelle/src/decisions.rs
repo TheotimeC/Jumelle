@@ -25,7 +25,7 @@
 //! against both scans, and resolving re-checks both versions of the frozen path.
 
 use crate::{
-    Side,
+    Direction, Side,
     journal::{Cursor, MAX_SEQ, Newer, State, agreed_state, put_path, put_state},
     reconcile::{Agreed, Entry},
     scan::Manifest,
@@ -239,17 +239,64 @@ pub(crate) enum HeldChange {
 /// The change a round makes to the held lot `current`, from the deletions it held (`now`,
 /// sorted). A targeted round (`full` false) that holds nothing leaves the lot alone: it
 /// did not look at the paths the lot names.
+///
+/// The guard only counts deletions on the sides the round's `direction` writes; the
+/// others are `queued` (sorted). The lot's deletions on a side the round does not write
+/// stay in the lot while each is still queued: a restricted mode (`push-only`, `paused`)
+/// neither applies nor forgets them, and the lot keeps its id for a later approval.
 pub(crate) fn held_change(
     current: Option<&HeldLotRecord>,
     now: &[HeldPath],
     full: bool,
+    direction: Direction,
+    queued: &[(Side, String)],
 ) -> HeldChange {
-    match (current, now.is_empty()) {
-        (Some(lot), false) if lot.paths == now => HeldChange::Same,
-        (_, false) => HeldChange::New,
-        (Some(_), true) if full => HeldChange::Clear,
-        _ => HeldChange::Keep,
+    let Some(lot) = current else {
+        return if now.is_empty() {
+            HeldChange::Keep
+        } else {
+            HeldChange::New
+        };
+    };
+    if lot.paths == now {
+        return HeldChange::Same;
     }
+    let still_queued = |p: &HeldPath| {
+        queued
+            .binary_search_by(|(side, path)| (*side, path.as_str()).cmp(&(p.side, &p.path)))
+            .is_ok()
+    };
+    let written = lot.paths.iter().filter(|p| direction.allows(p.side));
+    let waiting = lot.paths.iter().filter(|p| !direction.allows(p.side));
+    // What the guard saw of the lot is all it held, and the rest waits in the queue.
+    let unchanged = written.eq(now.iter()) && waiting.clone().all(still_queued);
+    let partial = waiting.count() > 0;
+    match now.is_empty() {
+        false if partial && unchanged => HeldChange::Same,
+        false => HeldChange::New,
+        true if !full => HeldChange::Keep,
+        true if partial && unchanged => HeldChange::Keep,
+        true => HeldChange::Clear,
+    }
+}
+
+/// Why `jumelle approve` refuses `lot` in a round that writes only `direction`: approving
+/// deletions on a side the mode does not write would apply none of them there and look
+/// like success. `None`: it may be approved.
+pub(crate) fn mode_refuses(lot: &HeldLotRecord, direction: Direction) -> Option<String> {
+    let side = [Side::Windows, Side::Wsl]
+        .into_iter()
+        .find(|&side| !direction.allows(side) && lot.count(side) > 0)?;
+    Some(format!(
+        "lot {} holds {} deletion(s) {}, which the current mode does not write: approve it \
+         in a mode that writes there (`jumelle mode two-way`); the lot waits until then",
+        lot.id,
+        lot.count(side),
+        match side {
+            Side::Windows => "on Windows",
+            Side::Wsl => "in WSL",
+        }
+    ))
 }
 
 /// Where a committed round decided, for [`Decisions::record_round`]: inside its scope (and
@@ -705,15 +752,75 @@ mod tests {
     fn held_changes() {
         let d = sample();
         let lot = d.held.as_ref().unwrap();
-        assert_eq!(held_change(Some(lot), &lot.paths, true), HeldChange::Same);
+        let both = |current, now, full| held_change(current, now, full, Direction::Both, &[]);
+        assert_eq!(both(Some(lot), &lot.paths, true), HeldChange::Same);
+        assert_eq!(both(Some(lot), &lot.paths[..1], false), HeldChange::New);
+        assert_eq!(both(None, &lot.paths, false), HeldChange::New);
+        assert_eq!(both(Some(lot), &[], false), HeldChange::Keep);
+        assert_eq!(both(Some(lot), &[], true), HeldChange::Clear);
+        assert_eq!(both(None, &[], true), HeldChange::Keep);
+    }
+
+    #[test]
+    fn a_lot_waits_while_a_restricted_mode_only_queues_its_deletions() {
+        let d = sample();
+        let lot = d.held.as_ref().unwrap();
+        // The lot: "x" on Windows, "d/y" in WSL.
+        let (windows, wsl) = (&lot.paths[..1], &lot.paths[1..]);
+        let queued_wsl = [(Side::Wsl, "d/y".to_owned())];
+        let queued_both = [
+            (Side::Windows, "x".to_owned()),
+            (Side::Wsl, "d/y".to_owned()),
+        ];
+        // Push-only writes Windows: the guard holds "x" again, "d/y" is queued.
+        let push = Direction::ToWindows;
         assert_eq!(
-            held_change(Some(lot), &lot.paths[..1], false),
+            held_change(Some(lot), windows, true, push, &queued_wsl),
+            HeldChange::Same
+        );
+        // Paused writes nothing: both queued, nothing held, the lot stays.
+        let paused = Direction::Neither;
+        assert_eq!(
+            held_change(Some(lot), &[], true, paused, &queued_both),
+            HeldChange::Keep
+        );
+        // A deletion no longer queued (its file changed, or it was done by hand): the lot
+        // is not the same any more.
+        assert_eq!(
+            held_change(Some(lot), windows, true, push, &[]),
             HeldChange::New
         );
-        assert_eq!(held_change(None, &lot.paths, false), HeldChange::New);
-        assert_eq!(held_change(Some(lot), &[], false), HeldChange::Keep);
-        assert_eq!(held_change(Some(lot), &[], true), HeldChange::Clear);
-        assert_eq!(held_change(None, &[], true), HeldChange::Keep);
+        assert_eq!(
+            held_change(Some(lot), &[], true, paused, &queued_wsl),
+            HeldChange::Clear
+        );
+        // Pull-only writes WSL: holding "d/y" only, with "x" queued, is the same lot.
+        let queued_windows = [(Side::Windows, "x".to_owned())];
+        assert_eq!(
+            held_change(Some(lot), wsl, true, Direction::ToWsl, &queued_windows),
+            HeldChange::Same
+        );
+        // Push-only, and the guard held nothing on Windows: "x" was deleted by hand or
+        // changed; the WSL part alone does not keep the lot.
+        assert_eq!(
+            held_change(Some(lot), &[], true, push, &queued_wsl),
+            HeldChange::Clear
+        );
+    }
+
+    #[test]
+    fn approve_refuses_a_lot_on_a_side_the_mode_does_not_write() {
+        let d = sample();
+        let lot = d.held.as_ref().unwrap();
+        assert_eq!(mode_refuses(lot, Direction::Both), None);
+        let why = mode_refuses(lot, Direction::ToWindows).unwrap();
+        assert!(why.contains("1 deletion(s) in WSL"), "{why}");
+        let why = mode_refuses(lot, Direction::ToWsl).unwrap();
+        assert!(why.contains("on Windows"), "{why}");
+        assert!(mode_refuses(lot, Direction::Neither).is_some());
+        let mut windows_only = lot.clone();
+        windows_only.paths.retain(|p| p.side == Side::Windows);
+        assert_eq!(mode_refuses(&windows_only, Direction::ToWindows), None);
     }
 
     #[test]

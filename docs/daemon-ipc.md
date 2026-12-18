@@ -47,8 +47,10 @@ no answer in time, 2 error (for instance the session is not connected). Through 
 daemon, a round that outlives the wait still runs; here it is abandoned and the next
 round recovers it (I8).
 
-`jumelle resolve` and `jumelle approve` work in the session's mode; `approve` is refused
-while it is `paused`. Exit code of `resolve`: 0 once the conflict is resolved (whatever
+`jumelle resolve` and `jumelle approve` work in the session's mode. `approve` is refused
+while the mode does not write a side the lot deletes on (`paused` writes neither; a lot
+of deletions on Windows in `pull-only`); the lot keeps waiting under its id while that
+mode only queues its deletions, for an approval once the mode writes there. Exit code of `resolve`: 0 once the conflict is resolved (whatever
 else the round left), 1 no answer in time, 2 refused or failed.
 
 Reference turn-based integration: run `push-only` while an agent works in WSL; call

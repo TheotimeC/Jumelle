@@ -329,6 +329,9 @@ impl Session {
         }
         let held = (self.decisions.waiting_lot(lot).cloned())
             .map_err(|why| io::Error::new(io::ErrorKind::NotFound, why))?;
+        if let Some(why) = crate::decisions::mode_refuses(&held, self.options.direction) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
         self.special_round(
             None,
             Special {
@@ -952,7 +955,13 @@ impl Session {
         let (early, now) = Early::new(&actions, &targets);
         // Held deletions other than the waiting lot's make a new lot: its id is the
         // sequence number of this round's intent, written even if nothing else changes.
-        let held = held_change(self.decisions.held.as_ref(), &actions.held, scope.is_none());
+        let held = held_change(
+            self.decisions.held.as_ref(),
+            &actions.held,
+            scope.is_none(),
+            options.direction,
+            &actions.queued,
+        );
         let lot = match &mut self.store {
             Some(store) if !actions.is_empty() || held == HeldChange::New => {
                 let intent = Intent {
