@@ -20,8 +20,9 @@
 //!
 //! Faults: a crash stops the round at a random point (before or after the intent is
 //! written, between any two actions, after the last action, inside the commit or the
-//! compaction), possibly cutting the journal write in progress at any byte; the state is
-//! then read back from the disk, as a restarted controller would, and the next full round
+//! compaction), possibly cutting the journal write in progress at any byte, and half the
+//! time as a power cut (the journal loses what the round wrote without flushing it); the
+//! state is then read back from the disk, as a restarted controller would, and the next full round
 //! recovers the interrupted lot. A concurrent change lands between the scan and the
 //! apply, and an executor may then race with it (a displacement finds nothing to preserve,
 //! or preserves another version; a move renames another version); a crash part way
@@ -46,6 +47,11 @@
 //!   except where *hidden* entries (excluded or unsyncable content, which no scan lists)
 //!   keep a folder from being removed: that folder is released from the agreed state
 //!   ([`released_folders`]), as the controller does, and reported;
+//! * **settings files**: no action writes a protected path on Windows, whatever the
+//!   conflict rule, the mode or the round;
+//! * **repair-held deletions**: a deletion `jumelle repair` held is applied only by an
+//!   approval of a lot that lists it (or the option) while both sides hold what they held
+//!   then, also after the lot that held it was replaced;
 //! * **I6**: no side loses more files than the threshold unless approved: by the option,
 //!   or as a held deletion approved by its lot whose path both sides still hold as held
 //!   (the intent records `mass_approved` only then);
@@ -72,6 +78,9 @@
 //! * **I3 idempotence**: a third round has nothing to do;
 //! * **propagation**: from a clean converged state, changes made on one side only are
 //!   mirrored exactly by one round (except paths reported).
+//!
+//! Each test counts what it exercised on its own and checks coverage floors (per 1000
+//! seeds) so that a generator change cannot make a check vacuous.
 //!
 //! A failing seed is printed; rerun it with `JUMELLE_RECONCILE_SEED=<seed>`.
 //! `JUMELLE_RECONCILE_SEEDS=<n>` runs more seeds (ignored test `reconcile_sim_long`), with
@@ -1694,7 +1703,7 @@ impl World {
         let Some(agreed) = &self.agreed else {
             return Vec::new();
         };
-        if frozen && rng.chance(60) {
+        if frozen && rng.chance(80) {
             // Only where no action can meet the hidden file either: no other path in any
             // spelling of it or below one (a creation there clashes with the file the
             // scan missed, which the controller reports as a failure).
@@ -2588,10 +2597,12 @@ fn run_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), String
             approve: false,
             approve_lot: None,
             resolve: None,
+            // Often while a conflict is frozen: its record must survive a round that cannot
+            // read it.
             unreadable: rng.chance(if world.decisions.frozen.is_empty() {
                 15
             } else {
-                40
+                80
             }),
             repair: false,
         };
@@ -2687,6 +2698,28 @@ fn run_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), String
     Ok(())
 }
 
+// Coverage floors of the general scenario, per 1000 seeds of 50 steps (see `run_seeds`).
+const FLOOR_LOTS_HELD: u64 = 100;
+const FLOOR_APPROVALS: u64 = 60;
+const FLOOR_APPROVALS_REFUSED: u64 = 190;
+const FLOOR_APPROVALS_REFUSED_MODE: u64 = 37;
+const FLOOR_LOTS_KEPT_QUEUED: u64 = 14;
+const FLOOR_REPAIRS: u64 = 680;
+const FLOOR_PINNED_KEPT: u64 = 600;
+const FLOOR_REPAIR_HELD_CHECKED: u64 = 700;
+const FLOOR_FROZEN: u64 = 160;
+const FLOOR_RESOLVES: u64 = 5;
+const FLOOR_RESOLVES_REFUSED: u64 = 11;
+const FLOOR_UNREADABLE: u64 = 1000;
+const FLOOR_FROZEN_KEPT_UNREADABLE: u64 = 7;
+const FLOOR_LOTS_KEPT_OPEN: u64 = 6;
+const FLOOR_CRASHES: u64 = 500;
+const FLOOR_POWER_CUTS: u64 = 240;
+const FLOOR_TORN: u64 = 130;
+const FLOOR_COMPACTIONS: u64 = 3800;
+const FLOOR_DISPLACED_CONFLICTS: u64 = 620;
+const FLOOR_PROTECTED_CONTESTED: u64 = 6400;
+
 /// Runs the seeds on every core; the smallest failing seed is reported.
 fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     let stats = Stats::leaked();
@@ -2712,29 +2745,78 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     }
     let s = stats;
     let n = |c: &AtomicUsize| c.load(Relaxed);
-    // Coverage floors: a generator change must not make the decision checks vacuous.
-    // (Counters are shared by the tests of this file, so only lower bounds hold.)
-    if seeds.end - seeds.start >= 100 {
-        for (what, c) in [
-            ("lots held", &s.lots_held),
-            ("approvals", &s.approvals),
-            ("approvals refused (wrong lot id)", &s.approvals_refused),
-            ("approvals refused (mode)", &s.approvals_refused_mode),
-            ("lots kept while queued", &s.lots_kept_queued),
-            ("repairs", &s.repairs),
-            ("repair-held deletions kept", &s.pinned_kept),
-            ("frozen conflicts", &s.frozen),
-            ("resolves", &s.resolves),
-            ("resolves refused", &s.resolves_refused),
-            ("rounds with unreadable paths", &s.unreadable),
+    // Coverage floors: a generator change must not make the checks vacuous or thin. Each
+    // is a count per 1000 seeds of 50 steps, about a third of what the fixed seeds reach.
+    let runs = (seeds.end - seeds.start) * steps as u64 / 50;
+    if runs >= 100 {
+        for (what, c, per_1000) in [
+            ("lots held", &s.lots_held, FLOOR_LOTS_HELD),
+            ("approvals", &s.approvals, FLOOR_APPROVALS),
+            (
+                "approvals refused (wrong lot id)",
+                &s.approvals_refused,
+                FLOOR_APPROVALS_REFUSED,
+            ),
+            (
+                "approvals refused (mode)",
+                &s.approvals_refused_mode,
+                FLOOR_APPROVALS_REFUSED_MODE,
+            ),
+            (
+                "lots kept while queued",
+                &s.lots_kept_queued,
+                FLOOR_LOTS_KEPT_QUEUED,
+            ),
+            ("repairs", &s.repairs, FLOOR_REPAIRS),
+            (
+                "repair-held deletions kept",
+                &s.pinned_kept,
+                FLOOR_PINNED_KEPT,
+            ),
+            (
+                "repair-held deletions checked in later rounds",
+                &s.repair_held_checked,
+                FLOOR_REPAIR_HELD_CHECKED,
+            ),
+            ("frozen conflicts", &s.frozen, FLOOR_FROZEN),
+            ("resolves", &s.resolves, FLOOR_RESOLVES),
+            (
+                "resolves refused",
+                &s.resolves_refused,
+                FLOOR_RESOLVES_REFUSED,
+            ),
+            (
+                "rounds with unreadable paths",
+                &s.unreadable,
+                FLOOR_UNREADABLE,
+            ),
             (
                 "frozen records kept while unreadable",
                 &s.frozen_kept_unreadable,
+                FLOOR_FROZEN_KEPT_UNREADABLE,
+            ),
+            ("lots kept open", &s.lots_kept_open, FLOOR_LOTS_KEPT_OPEN),
+            ("crashes", &s.crashes, FLOOR_CRASHES),
+            ("power cuts", &s.power_cuts, FLOOR_POWER_CUTS),
+            ("torn or damaged journals", &s.torn, FLOOR_TORN),
+            ("compactions", &s.compactions, FLOOR_COMPACTIONS),
+            (
+                "displacements to a conflicts store",
+                &s.displaced_conflicts,
+                FLOOR_DISPLACED_CONFLICTS,
+            ),
+            (
+                "rounds with a protected path contested",
+                &s.protected_contested,
+                FLOOR_PROTECTED_CONTESTED,
             ),
         ] {
+            let floor = (per_1000 * runs / 1000).max(1);
             assert!(
-                n(c) > 0,
-                "the simulation exercised no {what}: the check is vacuous"
+                n(c) as u64 >= floor,
+                "the simulation exercised {} {what}, fewer than {floor}: the check is thin or \
+                 vacuous",
+                n(c)
             );
         }
     }
@@ -2750,7 +2832,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          {} lots kept while a restricted mode queued them, {} repairs ({} held deletions \
          kept unapproved), {} frozen conflicts \
          ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
-         unexpected), {} crashes checked against the trees",
+         unexpected), {} crashes checked against the trees, {} power cuts, {} snapshots \
+         written, {} rounds with a protected path contested, {} repair-held deletions \
+         checked in later rounds",
         n(&s.rounds),
         n(&s.first_sync_compared),
         n(&s.actions),
@@ -2790,6 +2874,10 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.partial_applied),
         n(&s.raced),
         n(&s.checked_true),
+        n(&s.power_cuts),
+        n(&s.compactions),
+        n(&s.protected_contested),
+        n(&s.repair_held_checked),
     );
 }
 
@@ -3049,6 +3137,13 @@ fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
             ("triggers", &s.triggers),
             ("queue checks", &s.queue_checks),
             ("queued paths", &s.queued_paths),
+            // Counted by this test alone: rounds of the mode scenario crash too.
+            ("crashes", &s.crashes),
+            ("power cuts", &s.power_cuts),
+            (
+                "rounds with a protected path contested",
+                &s.protected_contested,
+            ),
         ] {
             assert!(
                 n(c) > 0,
