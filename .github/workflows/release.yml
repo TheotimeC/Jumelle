@@ -18,6 +18,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+      - name: Check that the tag matches the crate version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'jumelle-cli' | Select-Object -ExpandProperty version
+          if ($env:TAG -ne "v$version") {
+            Write-Error "tag $env:TAG does not match jumelle-cli version $version"
+            exit 1
+          }
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release -p jumelle-cli --target x86_64-pc-windows-msvc
       - run: cargo build --locked --release -p jumelle --bin jumelle-peer --target x86_64-unknown-linux-musl
@@ -37,7 +48,9 @@ jobs:
           Compress-Archive $pkg "dist/$pkg.zip"
           Copy-Item target/x86_64-unknown-linux-musl/release/jumelle-peer "dist/jumelle-peer-$v-x86_64-linux"
           Copy-Item target/aarch64-unknown-linux-musl/release/jumelle-peer "dist/jumelle-peer-$v-aarch64-linux"
-          Get-ChildItem dist | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name } | Set-Content dist/SHA256SUMS
+          # Hash first, then write: SHA256SUMS must not list itself.
+          $sums = Get-ChildItem dist -File | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.Name }
+          Set-Content dist/SHA256SUMS $sums
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist

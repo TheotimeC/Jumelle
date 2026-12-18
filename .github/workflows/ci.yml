@@ -32,21 +32,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Native lints: Windows-only code on windows-latest, Unix-only code (the peer's
+      # inotify watcher, flock) on ubuntu-latest.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # Unit tests plus the in-process end-to-end suite (tests/local.rs) on NTFS and ext4.
+      # The peer's release target, so Unix-only code is linted even by the Windows leg.
+      - run: cargo clippy --locked -p jumelle --all-targets --target x86_64-unknown-linux-musl -- -D warnings
+      # Unit tests (including the fixed-seed reconcile and watch simulations) plus the
+      # in-process end-to-end suite (tests/local.rs) on NTFS and ext4. The real
+      # Windows <-> WSL suite (tests/wsl.rs, --ignored) needs WSL and is run locally.
       - run: cargo test --locked --workspace
       - name: Linux peer cross-build (the release path)
-        run: |
-          rustup target add x86_64-unknown-linux-musl
-          cargo peer --locked
+        run: cargo peer --locked
 
+  # Keep in step with `rust-version` in Cargo.toml. The action is pinned by commit; the
+  # `toolchain` input picks the version.
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - uses: dtolnay/rust-toolchain@0353ba7ef14e11b94df2f8f16492da5fc76d340a # 1.87
-      - run: cargo check --locked --workspace
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.88"
+      - run: cargo check --locked --workspace --all-targets
 
   fuzz-targets:
     runs-on: ubuntu-latest
@@ -54,3 +63,5 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo check --manifest-path fuzz/Cargo.toml --bins
+      # The entry points the targets call, run over garbage and mutated samples.
+      - run: cargo test --locked -p jumelle --features fuzzing --lib fuzzing
