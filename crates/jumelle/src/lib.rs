@@ -68,6 +68,7 @@ mod events;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+pub mod ipc;
 mod journal;
 mod lock;
 mod options;

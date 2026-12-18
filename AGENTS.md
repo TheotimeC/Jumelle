@@ -100,7 +100,7 @@ change touches reconcile, planner, apply or state, it must come with simulation 
 - No `panic!`, `unwrap()` or `expect()` on data that comes from the peer, the disk or the
   network. Return typed errors.
 - `unsafe` only in platform modules (`jumelle::publish`, `jumelle::events::windows`,
-  `jumelle::scan::ntfs`, `jumelle::store`, `jumelle::status::alive`, the `jumelle-sparse-lab` experiment's `fsx`;
+  `jumelle::scan::ntfs`, `jumelle::store`, `jumelle::status::alive`, `jumelle::ipc::windows`, the `jumelle-sparse-lab` experiment's `fsx`;
   `jumelle-fs` and `jumelle-transport` in the prototypes), each block with a
   `// SAFETY:` comment explaining the invariant.
 
