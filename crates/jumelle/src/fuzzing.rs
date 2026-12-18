@@ -181,6 +181,66 @@ pub fn sample_peer_restore() -> Vec<u8> {
     out.take()
 }
 
+/// A peer's magic, then a keepalive, two hints and a pong, as an idle controller reads
+/// them.
+pub fn sample_peer_idle() -> Vec<u8> {
+    use crate::{scope::Pending, wire::SharedWriter};
+    let out = Capture::default();
+    let w = SharedWriter::new(Box::new(out.clone()));
+    let mut pending = Pending::default();
+    pending.scope.shallow.insert("a".into());
+    pending.scope.deep.insert("b/c".into());
+    let steps = || -> io::Result<()> {
+        w.magic()?;
+        w.keepalive()?;
+        w.hint(&pending)?;
+        w.hint(&Pending {
+            everything: true,
+            unreliable: true,
+            ..Pending::default()
+        })?;
+        w.pong()
+    };
+    let _ = steps();
+    out.take()
+}
+
+/// Bodies of a well-formed agreed state and hash cache, without their checksum (the
+/// `saved_files` target appends it). Hand-encoded: the encoders are private to their
+/// modules.
+pub fn sample_saved_files() -> [Vec<u8>; 2] {
+    fn path(out: &mut Vec<u8>, p: &str) {
+        out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        out.extend_from_slice(p.as_bytes());
+    }
+    let mut state = b"JUMLST\x00\x01".to_vec();
+    state.extend_from_slice(&[1; 16]);
+    state.extend_from_slice(&[2; 16]);
+    state.extend_from_slice(&2u64.to_le_bytes());
+    for (p, n) in [("a/x", 1u8), ("b", 2)] {
+        path(&mut state, p);
+        state.extend_from_slice(&u64::from(n).to_le_bytes());
+        state.extend_from_slice(&[n; 32]);
+    }
+    state.extend_from_slice(&1u64.to_le_bytes());
+    path(&mut state, "a");
+
+    let mut cache = b"JUMLHC\x00\x02".to_vec();
+    cache.extend_from_slice(&1u64.to_le_bytes());
+    path(&mut cache, "a/x");
+    cache.extend_from_slice(&3u64.to_le_bytes()); // stamp.len
+    cache.extend_from_slice(&1_700_000_000u64.to_le_bytes()); // modified, seconds
+    cache.extend_from_slice(&5u32.to_le_bytes()); // modified, nanoseconds
+    cache.extend_from_slice(&7i128.to_le_bytes()); // changed
+    cache.extend_from_slice(&0i128.to_le_bytes()); // created
+    cache.extend_from_slice(&9u128.to_le_bytes()); // file id
+    cache.extend_from_slice(&3u64.to_le_bytes()); // version.len
+    cache.extend_from_slice(&[3; 32]); // version.hash
+    cache.extend_from_slice(&1_700_000_010u64.to_le_bytes()); // recorded, seconds
+    cache.extend_from_slice(&0u32.to_le_bytes()); // recorded, nanoseconds
+    [state, cache]
+}
+
 /// A writer whose bytes can be taken back.
 #[derive(Clone, Default)]
 struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -227,6 +287,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The samples decode: they are useful seeds only if they reach past the parsers.
+    #[test]
+    fn samples_are_well_formed() {
+        let idle = sample_peer_idle();
+        let (hello, rest) = idle.split_first_chunk::<8>().expect("magic");
+        assert!(check_magic(hello).is_ok());
+        let mut r = reader(rest);
+        assert!(matches!(r.idle(), Ok(crate::wire::Idle::Hint)));
+        assert!(matches!(r.idle(), Ok(crate::wire::Idle::Hint)));
+        assert!(matches!(r.idle(), Ok(crate::wire::Idle::Pong)));
+
+        let [state, cache] = sample_saved_files();
+        let seal = |b: &[u8]| [b, blake3::hash(b).as_bytes()].concat();
+        let saved = Saved::decode(&seal(&state)).expect("state sample decodes");
+        assert_eq!(saved.agreed.files.len(), 2);
+        assert!(HashCache::decode(&seal(&cache)).is_some());
+    }
+
+    /// Writes the samples as seed files, one folder per target:
+    /// `JUMELLE_FUZZ_SEEDS=fuzz/seeds cargo test -p jumelle --features fuzzing --lib
+    /// write_seeds -- --ignored`.
+    #[test]
+    #[ignore = "writes files; run by hand to refresh fuzz/seeds"]
+    fn write_seeds() -> io::Result<()> {
+        let Some(root) = std::env::var_os("JUMELLE_FUZZ_SEEDS") else {
+            return Ok(());
+        };
+        let root = std::path::PathBuf::from(root);
+        let [state, cache] = sample_saved_files();
+        let mut targeted = sample_peer_round();
+        targeted[0] = 1; // the same stream read as a targeted round
+        for (target, name, bytes) in [
+            ("peer_round", "full", sample_peer_round()),
+            ("peer_round", "targeted", targeted),
+            ("peer_restore", "list", sample_peer_restore()),
+            ("peer_idle", "hints", sample_peer_idle()),
+            ("saved_files", "state", state),
+            ("saved_files", "cache", cache),
+        ] {
+            let dir = root.join(target);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(name), bytes)?;
+        }
+        Ok(())
     }
 
     #[test]
