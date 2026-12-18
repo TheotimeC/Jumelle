@@ -1,0 +1,505 @@
+//! The daemon's host and IPC handler against in-process peers (the "fake engine" is the
+//! connector: real sessions, real folders, a peer on a thread instead of WSL), over a
+//! real named pipe with a name of the test's own. Nothing here touches the user's
+//! daemon, registry or state: the registry and the state folder are temporary.
+
+use super::*;
+use std::sync::atomic::AtomicUsize;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// A temporary world: sessions' folders, their configs, a registry, a state folder.
+struct World {
+    tmp: tempfile::TempDir,
+    state: PathBuf,
+    registry: PathBuf,
+}
+
+impl World {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let registry = tmp.path().join("sessions.json");
+        Self {
+            tmp,
+            state,
+            registry,
+        }
+    }
+
+    fn windows(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name).join("windows")
+    }
+
+    fn wsl(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name).join("wsl")
+    }
+
+    /// Writes a session's folders and config (its "linux" folder is a local folder the
+    /// in-process peer serves); returns the config's path.
+    fn config(&self, name: &str, extra: &str) -> PathBuf {
+        fs::create_dir_all(self.windows(name)).unwrap();
+        fs::create_dir_all(self.wsl(name)).unwrap();
+        let path = self.tmp.path().join(format!("{name}.toml"));
+        fs::write(
+            &path,
+            format!(
+                "windows = '{}'\nlinux = '{}'\n{extra}\n[watch]\nevents = false\n\
+                 interval = \"200ms\"\nrescan = \"never\"\n",
+                self.windows(name).display(),
+                self.wsl(name).display()
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    /// Registers sessions in the world's registry.
+    fn register(&self, sessions: &[(&str, &Path)]) {
+        let mut registry = Registry::load(&self.registry).unwrap();
+        for (name, config) in sessions {
+            registry.add(name, config.to_path_buf()).unwrap();
+        }
+        registry.save(&self.registry).unwrap();
+    }
+
+    fn host(&self, connector: Connector) -> Arc<Host> {
+        let log = Arc::new(Log::open(Some(self.tmp.path().join("daemon.log"))));
+        Arc::new(Host::new(self.registry.clone(), connector, log).with_hold_off(Duration::ZERO))
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.tmp.path().join("daemon.log")).unwrap_or_default()
+    }
+}
+
+/// Opens the session of `r` against an in-process peer serving its "linux" folder, with
+/// the world's state folder and no hash cache.
+fn local(state: &Path, r: &Resolved, options: SyncOptions) -> io::Result<Session> {
+    let options = options
+        .state_dir(Some(state.to_owned()))
+        .hash_cache_dir(None);
+    let (from_peer, to_controller) = io::pipe()?;
+    let (from_controller, to_peer) = io::pipe()?;
+    let root = PathBuf::from(&r.pair.linux_root);
+    std::thread::spawn(move || jumelle::serve(&root, from_controller, to_controller));
+    Session::from_streams(&r.pair.windows_root, from_peer, to_peer, options)
+}
+
+fn connector(state: &Path) -> Connector {
+    let state = state.to_owned();
+    Arc::new(move |r: &Resolved, options: SyncOptions| local(&state, r, options))
+}
+
+fn client_info() -> ClientInfo {
+    ClientInfo {
+        pid: std::process::id(),
+        user_sid: "S-1-5-21-0".into(),
+        version: jumelle::VERSION.into(),
+        protocol: ipc::IPC_PROTOCOL,
+    }
+}
+
+/// Waits until `f` holds.
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn note(host: &Host, name: &str) -> String {
+    host.list()
+        .into_iter()
+        .find(|e| e.name == name)
+        .map(|e| e.host)
+        .unwrap_or_default()
+}
+
+fn running(host: &Host, name: &str) {
+    until(&format!("{name} running"), || note(host, name) == "running");
+}
+
+fn flush(session: &str) -> Request {
+    Request::Flush {
+        session: Some(session.into()),
+        timeout_ms: WAIT.as_millis() as u64,
+    }
+}
+
+/// A daemon serving `host` on a pipe of its own.
+struct Served {
+    endpoint: ipc::Endpoint,
+    thread: Option<JoinHandle<Result<(), ipc::Error>>>,
+    shutdown: ipc::ShutdownHandle,
+}
+
+impl Served {
+    fn start(host: &Arc<Host>) -> Self {
+        let suffix = format!(
+            "test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        );
+        let endpoint = ipc::Endpoint::with_suffix(&suffix).unwrap();
+        let server = ipc::Server::bind(&endpoint, ipc::ServerOptions::default()).unwrap();
+        let shutdown = server.shutdown_handle();
+        let daemon = Daemon { host: host.clone() };
+        let thread = std::thread::spawn(move || server.serve(daemon));
+        Self {
+            endpoint,
+            thread: Some(thread),
+            shutdown,
+        }
+    }
+
+    fn client(&self) -> ipc::Client {
+        ipc::Client::connect(&self.endpoint, ipc::ClientOptions::default()).unwrap()
+    }
+
+    /// Waits for `serve` to return (after a `Stop`).
+    fn join(mut self) {
+        let thread = self.thread.take().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !thread.is_finished() {
+            assert!(Instant::now() < deadline, "the server did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        thread.join().unwrap().unwrap();
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.shutdown.shutdown();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn report_of(reply: &Reply) -> SyncReport {
+    let body: ReportBody = reply.body_as().unwrap();
+    config::report_from_value(&body.report).unwrap()
+}
+
+#[test]
+fn hosts_two_sessions_and_serves_status_flush_and_mode() {
+    let world = World::new();
+    let (a, b) = (world.config("a", ""), world.config("b", ""));
+    world.register(&[("a", &a), ("b", &b)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    running(&host, "b");
+    let served = Served::start(&host);
+    let mut client = served.client();
+
+    // Each session is its own pair.
+    fs::write(world.windows("a").join("one.txt"), "1").unwrap();
+    fs::write(world.wsl("b").join("two.txt"), "2").unwrap();
+    for name in ["a", "b"] {
+        let reply = client.request(&flush(name)).unwrap();
+        assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+        let body: ReportBody = reply.body_as().unwrap();
+        assert_eq!((body.session.as_str(), body.mode), (name, Mode::TwoWay));
+    }
+    assert_eq!(fs::read(world.wsl("a").join("one.txt")).unwrap(), b"1");
+    assert_eq!(fs::read(world.windows("b").join("two.txt")).unwrap(), b"2");
+    assert!(!world.wsl("b").join("one.txt").exists());
+
+    // With two sessions a request must name one.
+    let reply = client
+        .request(&Request::Flush {
+            session: None,
+            timeout_ms: 1000,
+        })
+        .unwrap();
+    assert_eq!(reply.kind, ReplyKind::InvalidRequest, "{reply}");
+    let reply = client.request(&flush("nope")).unwrap();
+    assert_eq!(reply.kind, ReplyKind::UnknownSession, "{reply}");
+
+    // Status: every session, then one, as status.json would say.
+    let reply = client.request(&Request::Status { session: None }).unwrap();
+    let body: StatusBody = reply.body_as().unwrap();
+    assert_eq!(body.sessions.len(), 2);
+    let status = body.sessions[0].status.as_ref().unwrap();
+    assert_eq!(status.state.as_str(), "synced");
+    assert_eq!(status.mode.as_deref(), Some("two-way"));
+    assert_eq!(status.command, "daemon");
+
+    // Push-only: Windows' change waits, queued, until pull-now brings it over.
+    let reply = client
+        .request(&Request::SetMode {
+            session: Some("a".into()),
+            mode: ipc::Mode::PushOnly,
+        })
+        .unwrap();
+    let body: ModeBody = reply.body_as().unwrap();
+    assert_eq!((body.mode, body.previous), (Mode::PushOnly, Mode::TwoWay));
+    fs::write(world.windows("a").join("held.txt"), "h").unwrap();
+    let reply = client.request(&flush("a")).unwrap();
+    let report = report_of(&reply);
+    assert_eq!(report.queued.len(), 1, "{report}");
+    assert!(!world.wsl("a").join("held.txt").exists());
+    let reply = client
+        .request(&Request::Status {
+            session: Some("a".into()),
+        })
+        .unwrap();
+    let body: StatusBody = reply.body_as().unwrap();
+    let status = body.sessions[0].status.as_ref().unwrap();
+    assert_eq!(status.mode.as_deref(), Some("push-only"));
+    assert_eq!(status.counts.queued_to_wsl, 1);
+    assert_eq!(status.state.as_str(), "pending");
+    let list = host.list();
+    assert_eq!(list[0].mode, Mode::PushOnly);
+    assert_eq!(list[1].mode, Mode::TwoWay);
+
+    let reply = client
+        .request(&Request::PullNow {
+            session: Some("a".into()),
+            timeout_ms: WAIT.as_millis() as u64,
+        })
+        .unwrap();
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert_eq!(fs::read(world.wsl("a").join("held.txt")).unwrap(), b"h");
+    // Still push-only afterwards.
+    assert_eq!(host.list()[0].mode, Mode::PushOnly);
+
+    let reply = client.request(&Request::Stop).unwrap();
+    assert_ne!(reply.exit, ExitClass::Failure, "{reply}");
+    served.join();
+    assert!(world.log().contains("mode two-way -> push-only"));
+}
+
+#[test]
+fn stop_flushes_every_session_and_reports_what_stays_unpublished() {
+    let world = World::new();
+    // In b, files over 8 bytes are skipped: what is left unpublished.
+    let (a, b) = (
+        world.config("a", ""),
+        world.config("b", "max-file-size = \"8\""),
+    );
+    world.register(&[("a", &a), ("b", &b)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    running(&host, "b");
+    let served = Served::start(&host);
+
+    // Changes no round has seen yet: only the final flush can carry them.
+    fs::write(world.windows("a").join("late.txt"), "late").unwrap();
+    fs::write(world.wsl("b").join("big.txt"), "far too big").unwrap();
+    let reply = served.client().request(&Request::Stop).unwrap();
+    assert_eq!(reply.exit, ExitClass::Pending, "{reply}");
+    let body: StopBody = reply.body_as().unwrap();
+    let exits: Vec<(&str, u8)> = body
+        .sessions
+        .iter()
+        .map(|s| (s.name.as_str(), s.exit))
+        .collect();
+    assert_eq!(exits, [("a", 0), ("b", 1)]);
+    assert!(body.sessions.iter().all(|s| s.report.is_some()));
+    assert_eq!(fs::read(world.wsl("a").join("late.txt")).unwrap(), b"late");
+    served.join();
+    // Afterwards nothing is hosted, and nothing more is accepted.
+    assert!(host.list().is_empty());
+    let reply = Daemon { host }.handle(Request::Ping, client_info());
+    assert_eq!(reply.kind, ReplyKind::ShuttingDown);
+}
+
+#[test]
+fn a_second_daemon_is_refused() {
+    let endpoint = ipc::Endpoint::with_suffix(&format!("test-{}-dup", std::process::id())).unwrap();
+    let _first = ipc::Server::bind(&endpoint, ipc::ServerOptions::default()).unwrap();
+    match ipc::Server::bind(&endpoint, ipc::ServerOptions::default()) {
+        Err(ipc::Error::AddrInUse { .. }) => {}
+        other => panic!("expected AddrInUse, got {other:?}"),
+    }
+}
+
+#[test]
+fn take_over_releases_the_pair_and_takes_it_back_afterwards() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    fs::write(world.windows("a").join("before.txt"), "b").unwrap();
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    // Released after a final flush that carried the pending change.
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert_eq!(fs::read(world.wsl("a").join("before.txt")).unwrap(), b"b");
+
+    // A foreground run holds the pair now: the daemon waits for it.
+    let r = config::resolve(&SyncArgs {
+        config: Some(a.clone()),
+        ..SyncArgs::default()
+    })
+    .unwrap();
+    let mut foreground = local(&world.state, &r, r.options.clone()).unwrap();
+    until("the daemon waiting", || {
+        note(&host, "a").starts_with(crate::route::WAITING)
+    });
+    fs::write(world.windows("a").join("during.txt"), "d").unwrap();
+    assert!(foreground.sync().unwrap().is_converged());
+    drop(foreground);
+
+    // Once it ends, the daemon syncs the pair again.
+    running(&host, "a");
+    fs::write(world.windows("a").join("after.txt"), "a").unwrap();
+    let reply = daemon.handle(flush("a"), client_info());
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert_eq!(fs::read(world.wsl("a").join("after.txt")).unwrap(), b"a");
+    host.stop_all();
+}
+
+#[test]
+fn a_crashed_session_is_restarted_and_reported() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inner = connector(&world.state);
+    let counted = calls.clone();
+    let host = world.host(Arc::new(move |r: &Resolved, o: SyncOptions| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("simulated crash");
+        }
+        inner(r, o)
+    }));
+    host.load().unwrap();
+    running(&host, "a");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    assert!(
+        world
+            .log()
+            .contains("stopped unexpectedly (simulated crash)")
+    );
+    fs::write(world.windows("a").join("x.txt"), "x").unwrap();
+    let reply = Daemon { host: host.clone() }.handle(flush("a"), client_info());
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    host.stop_all();
+}
+
+#[test]
+fn a_lost_peer_is_reconnected_and_reported() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inner = connector(&world.state);
+    let counted = calls.clone();
+    let host = world.host(Arc::new(move |r: &Resolved, o: SyncOptions| {
+        if counted.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "the peer went away",
+            ));
+        }
+        inner(r, o)
+    }));
+    host.load().unwrap();
+    running(&host, "a");
+    let log = world.log();
+    assert!(
+        log.contains("disconnected: the peer went away; retrying in"),
+        "{log}"
+    );
+    host.stop_all();
+}
+
+#[test]
+fn handler_dispatch() {
+    let world = World::new();
+    let a = world.config("a", "");
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    let daemon = Daemon { host: host.clone() };
+    let ask = |r: Request| daemon.handle(r, client_info());
+
+    assert_eq!(ask(Request::Ping).kind, ReplyKind::Ok);
+    // Nothing hosted yet.
+    assert_eq!(
+        ask(Request::Flush {
+            session: None,
+            timeout_ms: 10
+        })
+        .kind,
+        ReplyKind::UnknownSession
+    );
+    let reply = ask(Request::SessionAdd {
+        name: "a".into(),
+        config_path: "relative.toml".into(),
+    });
+    assert_eq!(reply.kind, ReplyKind::Refused, "{reply}");
+    let reply = ask(Request::SessionAdd {
+        name: "a".into(),
+        config_path: world.tmp.path().join("missing.toml").display().to_string(),
+    });
+    assert_eq!(reply.kind, ReplyKind::Refused, "{reply}");
+    let reply = ask(Request::SessionAdd {
+        name: "a".into(),
+        config_path: a.display().to_string(),
+    });
+    assert_eq!(reply.kind, ReplyKind::Ok, "{reply}");
+    assert_eq!(Registry::load(&world.registry).unwrap().sessions.len(), 1);
+    let reply = ask(Request::SessionAdd {
+        name: "A".into(),
+        config_path: a.display().to_string(),
+    });
+    assert_eq!(reply.kind, ReplyKind::Refused, "{reply}");
+    running(&host, "a");
+
+    // The only session is the default one.
+    fs::write(world.windows("a").join("f.txt"), "f").unwrap();
+    let reply = ask(Request::Checkpoint {
+        session: None,
+        timeout_ms: WAIT.as_millis() as u64,
+    });
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert_eq!(fs::read(world.wsl("a").join("f.txt")).unwrap(), b"f");
+
+    // Paused: approving is refused, flushing moves nothing.
+    let reply = ask(Request::SetMode {
+        session: None,
+        mode: ipc::Mode::Paused,
+    });
+    assert_eq!(reply.kind, ReplyKind::Ok, "{reply}");
+    fs::write(world.wsl("a").join("g.txt"), "g").unwrap();
+    let reply = ask(flush("a"));
+    assert_eq!(report_of(&reply).queued.len(), 1, "{reply}");
+    assert!(!world.windows("a").join("g.txt").exists());
+    let reply = ask(Request::Approve {
+        session: None,
+        lot: 1,
+    });
+    assert_eq!(reply.exit, ExitClass::Failure, "{reply}");
+
+    let list: ListBody = ask(Request::SessionList).body_as().unwrap();
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].mode, Mode::Paused);
+
+    // Removing stops it with a final flush, in its mode (paused: nothing moves).
+    let reply = ask(Request::SessionRemove { name: "a".into() });
+    assert_ne!(reply.exit, ExitClass::Failure, "{reply}");
+    let body: StopBody = reply.body_as().unwrap();
+    assert_eq!(body.sessions.len(), 1);
+    assert!(Registry::load(&world.registry).unwrap().sessions.is_empty());
+    assert!(host.list().is_empty());
+    assert_eq!(
+        ask(Request::SessionRemove { name: "a".into() }).kind,
+        ReplyKind::UnknownSession
+    );
+}

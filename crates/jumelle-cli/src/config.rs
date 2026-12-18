@@ -2,7 +2,7 @@
 
 use clap::{Args, ValueEnum};
 use jumelle::{
-    ConflictPolicy, Direction, Durability, FolderPair, SyncOptions, SyncReport, Transport,
+    ConflictPolicy, Direction, Durability, FolderPair, Mode, SyncOptions, SyncReport, Transport,
     WatchOptions,
     status::{EventLogOptions, ReporterOptions},
 };
@@ -31,6 +31,9 @@ pub struct SyncArgs {
     /// Config file (default: ./jumelle.toml if it exists).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
+    /// A session registered with `jumelle session add`: its config file.
+    #[arg(long, value_name = "NAME", conflicts_with = "config")]
+    pub session: Option<String>,
     /// WSL distribution (default: the WSL default distribution).
     #[arg(short, long)]
     pub distro: Option<String>,
@@ -41,8 +44,13 @@ pub struct SyncArgs {
     #[arg(long, value_enum)]
     pub transport: Option<TransportArg>,
     /// Apply changes in one direction only; the other side's changes wait.
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with = "mode")]
     pub direction: Option<DirectionArg>,
+    /// What rounds apply: two-way, push-only (WSL -> Windows only), pull-only
+    /// (Windows -> WSL only) or paused; the rest is detected and queued [default:
+    /// two-way, or `mode` in jumelle.toml].
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
     /// How a file changed differently on both sides is decided. The losing version is
     /// kept in `.jumelle/conflicts/` of its side [default: alpha-wins].
     #[arg(long, value_enum, value_name = "POLICY")]
@@ -105,6 +113,42 @@ pub enum DirectionArg {
     Both,
     ToWsl,
     ToWindows,
+}
+
+/// `--mode` and `mode` in `jumelle.toml` (SPEC §4.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModeArg {
+    /// Both directions.
+    TwoWay,
+    /// Only WSL -> Windows; Windows changes wait.
+    PushOnly,
+    /// Only Windows -> WSL; WSL changes wait.
+    PullOnly,
+    /// Nothing is applied; changes are detected and wait.
+    Paused,
+}
+
+impl From<ModeArg> for Mode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::TwoWay => Mode::TwoWay,
+            ModeArg::PushOnly => Mode::PushOnly,
+            ModeArg::PullOnly => Mode::PullOnly,
+            ModeArg::Paused => Mode::Paused,
+        }
+    }
+}
+
+impl From<Mode> for ModeArg {
+    fn from(m: Mode) -> Self {
+        match m {
+            Mode::TwoWay => ModeArg::TwoWay,
+            Mode::PushOnly => ModeArg::PushOnly,
+            Mode::PullOnly => ModeArg::PullOnly,
+            Mode::Paused => ModeArg::Paused,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum, Deserialize)]
@@ -213,6 +257,8 @@ struct Config {
     peer: Option<String>,
     transport: Option<TransportArg>,
     direction: Option<DirectionArg>,
+    /// `two-way` (default), `push-only`, `pull-only`, `paused`; replaces `direction`.
+    mode: Option<ModeArg>,
     #[serde(default)]
     conflicts: ConflictsConfig,
     mass_delete: Option<MassDeleteConfig>,
@@ -261,6 +307,10 @@ struct WatchConfig {
 
 pub struct Resolved {
     pub pair: FolderPair,
+    /// The mode of the rounds (also in `options` as their direction).
+    pub mode: Mode,
+    /// The config file used, absolute, if any.
+    pub config_path: Option<PathBuf>,
     pub transport: Transport,
     pub options: SyncOptions,
     /// Watch settings from the config file; flags of `jumelle watch` come on top.
@@ -288,11 +338,30 @@ fn load(path: &Path) -> io::Result<Config> {
 }
 
 pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
-    let (config, base) = match &args.config {
-        Some(path) => (load(path)?, path.parent().map(Path::to_path_buf)),
-        None if Path::new(CONFIG_FILE).is_file() => (load(Path::new(CONFIG_FILE))?, None),
-        None => (Config::default(), None),
+    let registered = match &args.session {
+        Some(name) => Some(crate::registry::Registry::load_default()?.config_of(name)?),
+        None => None,
     };
+    let given = args.config.clone().or(registered);
+    let (config, base, config_path) = match &given {
+        Some(path) => (
+            load(path)?,
+            path.parent().map(Path::to_path_buf),
+            Some(std::path::absolute(path)?),
+        ),
+        None if Path::new(CONFIG_FILE).is_file() => (
+            load(Path::new(CONFIG_FILE))?,
+            None,
+            Some(std::path::absolute(CONFIG_FILE)?),
+        ),
+        None => (Config::default(), None, None),
+    };
+    if config.mode.is_some() && config.direction.is_some() {
+        return Err(invalid(
+            "set either mode or direction in jumelle.toml, not both (mode replaces direction)"
+                .into(),
+        ));
+    }
     let linux = args
         .wsl
         .clone()
@@ -339,7 +408,7 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
         .ignore(args.ignore.iter().cloned())
         .protect([CONFIG_FILE])
         .dry_run(args.dry_run);
-    if let Some(path) = &args.config
+    if let Some(path) = &given
         && let Some(inside) = relative_to(&std::path::absolute(path)?, &pair.windows_root)
     {
         options = options.protect_path(&inside);
@@ -347,13 +416,22 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
     if let Some(file) = config.ignore_file {
         options = options.ignore_file((!file.is_empty()).then_some(file.as_str()));
     }
-    if let Some(d) = args.direction.or(config.direction) {
-        options = options.direction(match d {
-            DirectionArg::Both => Direction::Both,
-            DirectionArg::ToWsl => Direction::ToWsl,
-            DirectionArg::ToWindows => Direction::ToWindows,
-        });
-    }
+    // A flag wins over the file; `mode` and `direction` name the same thing.
+    let direction = |d: DirectionArg| match d {
+        DirectionArg::Both => Direction::Both,
+        DirectionArg::ToWsl => Direction::ToWsl,
+        DirectionArg::ToWindows => Direction::ToWindows,
+    };
+    let mode = match (args.mode, args.direction) {
+        (Some(m), _) => Mode::from(m),
+        (None, Some(d)) => Mode::of(direction(d)),
+        (None, None) => match (config.mode, config.direction) {
+            (Some(m), _) => Mode::from(m),
+            (None, Some(d)) => Mode::of(direction(d)),
+            (None, None) => Mode::TwoWay,
+        },
+    };
+    options = options.direction(mode.direction());
     // `--conflicts` replaces the default only: the per-path rules still come first.
     let default = args.conflicts.or(config.conflicts.default);
     options = options.conflicts(default.map_or(ConflictPolicy::AlphaWins, ConflictPolicy::from));
@@ -428,6 +506,8 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
     let status = status_options(&config.status, args.events)?;
     Ok(Resolved {
         pair,
+        mode,
+        config_path,
         transport,
         options,
         watch,
@@ -470,7 +550,7 @@ fn status_options(c: &StatusConfig, events_flag: bool) -> io::Result<ReporterOpt
 
 /// A folder of Jumelle's own: `%LOCALAPPDATA%\jumelle\<name>` on Windows (`hash-cache`,
 /// `state`), the XDG cache folder elsewhere. Never inside a synced folder.
-fn local_dir(name: &str) -> Option<PathBuf> {
+pub fn local_dir(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
@@ -570,7 +650,12 @@ fn toml_string(text: &str) -> String {
 }
 
 pub fn report_json(r: &SyncReport) -> String {
-    let value = serde_json::json!({
+    report_value(r).to_string()
+}
+
+/// The report as `--json` prints it (and as the daemon's replies carry it).
+pub fn report_value(r: &SyncReport) -> serde_json::Value {
+    serde_json::json!({
         "converged": r.is_converged(),
         "dry_run": r.dry_run,
         "to_windows": r.to_windows,
@@ -592,8 +677,49 @@ pub fn report_json(r: &SyncReport) -> String {
         "conflicts": r.conflicts,
         "skipped": r.skipped,
         "held_lot": r.held_lot,
-    });
-    value.to_string()
+        "lot": r.lot,
+        "queued": r.queued,
+    })
+}
+
+/// A report back from [`report_value`]'s form (a daemon reply). Unknown fields are
+/// ignored; a missing list is empty.
+pub fn report_from_value(v: &serde_json::Value) -> io::Result<SyncReport> {
+    fn get<T: serde::de::DeserializeOwned + Default>(v: &serde_json::Value, key: &str) -> T {
+        v.get(key)
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default()
+    }
+    if !v.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the daemon's reply has no report",
+        ));
+    }
+    let mut r = SyncReport::default();
+    r.dry_run = get(v, "dry_run");
+    r.to_windows = get(v, "to_windows");
+    r.to_wsl = get(v, "to_wsl");
+    r.bytes_to_windows = get(v, "bytes_to_windows");
+    r.bytes_to_wsl = get(v, "bytes_to_wsl");
+    r.windows_files = get(v, "windows_files");
+    r.wsl_files = get(v, "wsl_files");
+    r.targeted = get(v, "targeted");
+    r.elapsed = Duration::from_millis(get(v, "elapsed_ms"));
+    r.copied = get(v, "copied");
+    r.deleted_windows = get(v, "deleted_windows");
+    r.deleted_wsl = get(v, "deleted_wsl");
+    r.deleted = get(v, "deleted");
+    r.resolved = get(v, "resolved");
+    r.moved_windows = get(v, "moved_windows");
+    r.moved_wsl = get(v, "moved_wsl");
+    r.moved = get(v, "moved");
+    r.conflicts = get(v, "conflicts");
+    r.skipped = get(v, "skipped");
+    r.held_lot = get(v, "held_lot");
+    r.lot = get(v, "lot");
+    r.queued = get(v, "queued");
+    Ok(r)
 }
 
 const TEMPLATE: &str = r#"# Jumelle configuration. Every key is optional; command-line flags win.
@@ -604,7 +730,7 @@ linux = {linux}
 # distro = "Ubuntu"                      # default: the WSL default distribution
 # peer = "~/.local/bin/jumelle-peer"     # where `jumelle install-peer` puts it
 # transport = "stdio"                    # or "tcp"
-# direction = "both"                     # or "to-wsl", "to-windows"
+# mode = "two-way"                       # or "push-only", "pull-only", "paused" (SPEC 4.1)
 # conflicts = "alpha-wins"               # or "beta-wins", "freeze" (loser kept in .jumelle/conflicts)
 # mass-delete = { count = 1000, fraction = 0.2 }  # deletions held back above max(count, fraction)
 # durability = "durable"                 # or "fast" (skips power-loss flushes)
@@ -988,5 +1114,74 @@ event = true"
     #[test]
     fn unknown_keys_are_rejected() {
         assert!(toml::from_str::<Config>("windos = 'x'").is_err());
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use jumelle::Side;
+
+    fn resolved(file: &str, flags: &[&str]) -> io::Result<Resolved> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("jumelle.toml");
+        std::fs::write(&path, format!("windows = 'w'\nlinux = '~/app'\n{file}\n")).unwrap();
+        let mut argv = vec!["test", "--config", path.to_str().unwrap()];
+        argv.extend_from_slice(flags);
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            sync: SyncArgs,
+        }
+        let cli = <Cli as clap::Parser>::try_parse_from(argv)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        resolve(&cli.sync)
+    }
+
+    #[test]
+    fn mode_comes_from_the_flag_then_the_file_then_two_way() {
+        let mode = |file: &str, flags: &[&str]| resolved(file, flags).map(|r| r.mode);
+        assert_eq!(mode("", &[]).unwrap(), Mode::TwoWay);
+        assert_eq!(mode("mode = \"pull-only\"", &[]).unwrap(), Mode::PullOnly);
+        assert_eq!(mode("mode = \"paused\"", &[]).unwrap(), Mode::Paused);
+        // `direction` is the older name of the same setting.
+        assert_eq!(
+            mode("direction = \"to-windows\"", &[]).unwrap(),
+            Mode::PushOnly
+        );
+        assert_eq!(
+            mode("mode = \"paused\"", &["--mode", "push-only"]).unwrap(),
+            Mode::PushOnly
+        );
+        assert_eq!(
+            mode("mode = \"paused\"", &["--direction", "to-wsl"]).unwrap(),
+            Mode::PullOnly
+        );
+        // Both in one file, an unknown mode, both flags: refused.
+        assert!(mode("mode = \"paused\"\ndirection = \"both\"", &[]).is_err());
+        assert!(mode("mode = \"one-way\"", &[]).is_err());
+        assert!(mode("", &["--mode", "paused", "--direction", "both"]).is_err());
+    }
+
+    #[test]
+    fn a_report_survives_the_daemon_reply() {
+        let mut report = SyncReport::default();
+        report.to_windows = 3;
+        report.bytes_to_windows = 1234;
+        report.copied.push(jumelle::Copied {
+            path: "a.txt".into(),
+            to: Side::Windows,
+            bytes: 1234,
+        });
+        report.queued.push(jumelle::Queued {
+            path: "b.txt".into(),
+            to: Side::Wsl,
+        });
+        report.held_lot = Some(7);
+        let value = report_value(&report);
+        let back = report_from_value(&value).unwrap();
+        assert_eq!(report_value(&back), value);
+        assert_eq!(back.to_string(), report.to_string());
+        assert_eq!(back.is_converged(), report.is_converged());
     }
 }

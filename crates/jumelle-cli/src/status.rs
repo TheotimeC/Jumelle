@@ -28,6 +28,9 @@ pub struct StatusArgs {
     /// WSL distribution (default: the WSL default distribution).
     #[arg(short, long)]
     distro: Option<String>,
+    /// A session registered with `jumelle session add` (instead of the folders).
+    #[arg(long, value_name = "NAME", conflicts_with = "config")]
+    session: Option<String>,
     /// Print the status as JSON (the status.json schema, see docs/status-and-events.md).
     #[arg(long)]
     json: bool,
@@ -51,8 +54,17 @@ pub fn run(args: &StatusArgs) -> io::Result<u8> {
         wsl: args.wsl.clone(),
         config: args.config.clone(),
         distro: args.distro.clone(),
+        session: args.session.clone(),
         ..SyncArgs::default()
     };
+    // The daemon's live status when it hosts the pair; the same rendering either way.
+    if let Some(code) = crate::route::status_via_daemon(
+        args.session.as_deref(),
+        || config::resolve(&sync),
+        args.json,
+    )? {
+        return Ok(code);
+    }
     let r = config::resolve(&sync)?;
     let dir = r.state_dir.ok_or_else(|| {
         io::Error::new(
@@ -98,7 +110,7 @@ fn no_status(path: &Path, e: &ReadError, json: bool) -> u8 {
     } else {
         eprintln!("{e}: {}", path.display());
         if matches!(e, ReadError::Missing) {
-            eprintln!("run `jumelle sync` or `jumelle watch` for this pair first");
+            eprintln!("run `jumelle sync` or `jumelle run` for this pair first");
         }
     }
     2
@@ -195,6 +207,20 @@ pub fn human(s: &Status, seen: &Observed, path: &Path) -> String {
             ch.moved_wsl,
             ch.resolved,
         );
+    }
+    if let Some(mode) = &s.mode {
+        let queued = s.counts.queued_to_windows + s.counts.queued_to_wsl;
+        if queued > 0 {
+            let _ = writeln!(
+                out,
+                "mode: {} ({} change(s) queued for Windows, {} for WSL)",
+                p(mode),
+                s.counts.queued_to_windows,
+                s.counts.queued_to_wsl
+            );
+        } else {
+            let _ = writeln!(out, "mode: {}", p(mode));
+        }
     }
     if let (Some(w), Some(l)) = (s.counts.windows_files, s.counts.wsl_files) {
         let _ = writeln!(out, "files: {w} on Windows, {l} in WSL");

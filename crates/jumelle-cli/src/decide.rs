@@ -18,6 +18,9 @@ pub struct PairArgs {
     /// Config file (default: ./jumelle.toml if it exists).
     #[arg(short, long)]
     config: Option<PathBuf>,
+    /// A session registered with `jumelle session add` (instead of the folders).
+    #[arg(long, value_name = "NAME", conflicts_with = "config")]
+    pub session: Option<String>,
     /// WSL distribution (default: the WSL default distribution).
     #[arg(short, long)]
     distro: Option<String>,
@@ -29,15 +32,16 @@ pub struct PairArgs {
     transport: Option<TransportArg>,
     /// Print the result as JSON.
     #[arg(long)]
-    json: bool,
+    pub json: bool,
 }
 
 impl PairArgs {
-    fn resolve(&self) -> io::Result<Resolved> {
+    pub fn resolve(&self) -> io::Result<Resolved> {
         config::resolve(&SyncArgs {
             windows: self.windows.clone(),
             wsl: self.linux.clone(),
             config: self.config.clone(),
+            session: self.session.clone(),
             distro: self.distro.clone(),
             peer: self.peer.clone(),
             transport: self.transport,
@@ -103,19 +107,31 @@ pub fn conflicts(args: &ConflictsArgs) -> io::Result<u8> {
     Ok(code)
 }
 
+/// Through the daemon when it hosts the pair (the same output and exit codes), here
+/// otherwise.
 pub fn resolve(args: &ResolveArgs) -> io::Result<u8> {
+    let out = crate::Output::of_json(args.pair.json);
+    if let Some(code) =
+        crate::route::resolve_via_daemon(&args.pair, &args.path, args.keep.into(), out)?
+    {
+        return Ok(code);
+    }
     let r = args.pair.resolve()?;
     let mut session = r.pair.connect(r.transport, r.options.clone())?;
     let (report, code) = run_resolve(&mut session, &args.path, args.keep.into())?;
-    crate::print_report(&report, &r);
+    crate::print_report(&report, out);
     Ok(code)
 }
 
 pub fn approve(args: &ApproveArgs) -> io::Result<u8> {
+    let out = crate::Output::of_json(args.pair.json);
+    if let Some(code) = crate::route::approve_via_daemon(&args.pair, args.lot, out)? {
+        return Ok(code);
+    }
     let r = args.pair.resolve()?;
     let mut session = r.pair.connect(r.transport, r.options.clone())?;
     let (report, code) = run_approve(&mut session, args.lot)?;
-    crate::print_report(&report, &r);
+    crate::print_report(&report, out);
     Ok(code)
 }
 

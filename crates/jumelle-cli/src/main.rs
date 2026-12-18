@@ -1,24 +1,26 @@
 //! `jumelle`: sync a Windows folder with a WSL folder from the command line.
 
 mod config;
+mod daemon;
 mod decide;
+mod engine;
+mod registry;
 mod restore;
+mod route;
 mod setup;
 mod status;
 
 use clap::{Args, Parser, Subcommand};
 use config::{Resolved, SyncArgs};
 use jumelle::{
-    Progress, Session, Side, StopToken, SyncReport, WatchEvent, WatchMode, WatchOptions,
-    human_bytes, printable,
-    status::{Reporter, SessionInfo},
-    watch,
+    Control, Progress, Side, SyncReport, WatchEvent, WatchMode, WatchOptions, human_bytes,
+    ipc::Request, printable,
 };
 use std::{
     io::{self, IsTerminal, Write},
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -45,27 +47,46 @@ enum Command {
     /// conflicts included), 1 unresolved conflicts or skipped paths (including deletions
     /// held by the mass-deletion guard), 2 error (including a tree identity mismatch).
     Sync(SyncArgs),
-    /// Keep syncing as files change on either side, reusing the same peer and caches.
+    /// Keep syncing in the foreground as files change on either side, until Ctrl+C or
+    /// the end of standard input with --stop-on-eof; then a final flush. A daemon's
+    /// session is refused unless --take-over. Exit code: 0 converged at the end, 1 paths
+    /// remain unpublished, 2 error.
+    ///
+    /// SESSION is a name from `jumelle session add`; without one, the folders come from
+    /// the flags or ./jumelle.toml, as for `watch` (a first positional that is not a
+    /// session name is the Windows folder).
+    Run(RunArgs),
+    /// `jumelle run` under its 0.3 name, with the folders as positional arguments.
     Watch {
         #[command(flatten)]
         sync: SyncArgs,
-        /// Time between full rounds when change events are off or unavailable, e.g. 500ms,
-        /// 2s, 1m.
-        #[arg(long, value_parser = config::parse_duration)]
-        interval: Option<Duration>,
-        /// Quiet time after the last change before syncing (default 100ms).
-        #[arg(long, value_parser = config::parse_duration)]
-        debounce: Option<Duration>,
-        /// Never wait longer than this after the first change of a burst (default 1s).
-        #[arg(long, value_parser = config::parse_duration)]
-        max_delay: Option<Duration>,
-        /// Full scan at least this often, as a safety net (default 5m; "never" disables).
-        #[arg(long, value_name = "TIME")]
-        rescan: Option<String>,
-        /// Do not use change events: one full round every --interval.
-        #[arg(long)]
-        poll: bool,
+        #[command(flatten)]
+        tune: TuneArgs,
     },
+    /// Run a full round now in the session's mode and wait; through the daemon when it
+    /// runs the session. Exit code: 0 in sync, 1 paths left or no answer in time, 2 error.
+    Flush(route::TriggerArgs),
+    /// A full round in both directions now, whatever the mode, and wait.
+    Checkpoint(route::TriggerArgs),
+    /// Bring Windows' changes to WSL now (WSL's wait), and wait at most --timeout
+    /// (default 15s): call it before an agent's turn.
+    PullNow(route::TriggerArgs),
+    /// Show the mode of a session, or change it in a session the daemon runs: two-way,
+    /// push-only (WSL -> Windows only), pull-only (Windows -> WSL only), paused.
+    Mode(route::ModeArgs),
+    /// Manage the background daemon (one per Windows user).
+    Daemon {
+        #[command(subcommand)]
+        command: daemon::DaemonCommand,
+    },
+    /// Name the sessions the daemon runs (each one a jumelle.toml).
+    Session {
+        #[command(subcommand)]
+        command: route::SessionCommand,
+    },
+    /// Re-check everything by content, both directions, deleting nothing: every file is
+    /// hashed again, deletions found are held as a lot to approve. Exit codes of sync.
+    Repair(SyncArgs),
     /// Write a commented jumelle.toml in the current directory.
     Init(InitArgs),
     /// Copy the Linux peer binary into WSL (no Rust toolchain needed there).
@@ -106,6 +127,66 @@ enum Command {
 }
 
 #[derive(Args)]
+struct RunArgs {
+    /// A session registered with `jumelle session add`.
+    #[arg(value_name = "SESSION", id = "run_session")]
+    name: Option<String>,
+    #[command(flatten)]
+    sync: SyncArgs,
+    #[command(flatten)]
+    tune: TuneArgs,
+    /// If the daemon runs this session, ask it to release it (after its final flush) and
+    /// run it here; the daemon takes it back after this run ends.
+    #[arg(long)]
+    take_over: bool,
+}
+
+/// How a continuous session detects and batches changes.
+#[derive(Args, Clone, Default)]
+struct TuneArgs {
+    /// Time between full rounds when change events are off or unavailable, e.g. 500ms,
+    /// 2s, 1m.
+    #[arg(long, value_parser = config::parse_duration)]
+    interval: Option<Duration>,
+    /// Quiet time after the last change before syncing (default 100ms).
+    #[arg(long, value_parser = config::parse_duration)]
+    debounce: Option<Duration>,
+    /// Never wait longer than this after the first change of a burst (default 1s).
+    #[arg(long, value_parser = config::parse_duration)]
+    max_delay: Option<Duration>,
+    /// Full scan at least this often, as a safety net (default 5m; "never" disables).
+    #[arg(long, value_name = "TIME")]
+    rescan: Option<String>,
+    /// Do not use change events: one full round every --interval.
+    #[arg(long)]
+    poll: bool,
+    /// Stop (with the final flush) when standard input ends: for a launcher that owns
+    /// this process through a pipe, so the run ends when the launcher does.
+    #[arg(long)]
+    stop_on_eof: bool,
+}
+
+impl TuneArgs {
+    fn apply(&self, o: &mut WatchOptions) -> io::Result<()> {
+        if let Some(d) = self.interval {
+            o.poll_interval = d;
+        }
+        if let Some(d) = self.debounce {
+            o.debounce = d;
+        }
+        if let Some(d) = self.max_delay {
+            o.max_delay = d;
+        }
+        if let Some(text) = &self.rescan {
+            o.rescan = config::parse_rescan(text)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+        o.events &= !self.poll;
+        Ok(())
+    }
+}
+
+#[derive(Args)]
 struct InitArgs {
     /// Windows folder to sync (default: current directory).
     windows: Option<std::path::PathBuf>,
@@ -120,36 +201,31 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Sync(args) => run_sync(&args),
-        Command::Watch {
-            sync,
-            interval,
-            debounce,
-            max_delay,
-            rescan,
-            poll,
-        } => {
-            let rescan = rescan
-                .map(|text| config::parse_rescan(&text))
-                .transpose()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
-            rescan.and_then(|rescan| {
-                run_watch(&sync, |o: &mut WatchOptions| {
-                    if let Some(d) = interval {
-                        o.poll_interval = d;
-                    }
-                    if let Some(d) = debounce {
-                        o.debounce = d;
-                    }
-                    if let Some(d) = max_delay {
-                        o.max_delay = d;
-                    }
-                    if let Some(r) = rescan {
-                        o.rescan = r;
-                    }
-                    o.events &= !poll;
-                })
-            })
+        Command::Run(args) => {
+            let mut sync = args.sync.clone();
+            // A first positional that names no session is the Windows folder.
+            let name = match args.name {
+                Some(name) if is_session(&name) => Some(name),
+                Some(folder) => {
+                    sync.linux = sync.windows.take().map(|w| w.display().to_string());
+                    sync.windows = Some(folder.into());
+                    None
+                }
+                None => None,
+            };
+            if name.is_some() {
+                sync.session = name;
+            }
+            run_continuous(&sync, &args.tune, "run", args.take_over)
         }
+        Command::Watch { sync, tune } => run_continuous(&sync, &tune, "watch", false),
+        Command::Flush(args) => route::trigger(route::Trigger::Flush, &args),
+        Command::Checkpoint(args) => route::trigger(route::Trigger::Checkpoint, &args),
+        Command::PullNow(args) => route::trigger(route::Trigger::PullNow, &args),
+        Command::Mode(args) => route::mode(&args),
+        Command::Daemon { command } => daemon::run(&command),
+        Command::Session { command } => route::session(&command),
+        Command::Repair(args) => route::repair(&args),
         Command::Init(args) => config::init(args.windows, args.linux, args.force).map(|()| 0),
         Command::InstallPeer(args) => setup::install_peer(&args).map(|()| 0),
         Command::Doctor(args) => setup::doctor(&args),
@@ -169,8 +245,46 @@ fn main() -> ExitCode {
     }
 }
 
+/// True if `name` is a registered session.
+fn is_session(name: &str) -> bool {
+    registry::check_name(name).is_ok()
+        && registry::Registry::load_default().is_ok_and(|r| r.get(name).is_some())
+}
+
+/// How a report is printed.
+#[derive(Clone, Copy, Default)]
+pub struct Output {
+    pub json: bool,
+    pub verbose: bool,
+    pub quiet: bool,
+}
+
+impl Output {
+    pub fn of(r: &Resolved) -> Self {
+        Self {
+            json: r.json,
+            verbose: r.verbose,
+            quiet: r.quiet,
+        }
+    }
+
+    pub fn of_json(json: bool) -> Self {
+        Self {
+            json,
+            ..Self::default()
+        }
+    }
+}
+
+/// Erases the progress line.
+pub fn clear_progress(out: Output) {
+    if io::stderr().is_terminal() && !out.quiet && !out.verbose {
+        eprint!("\r                    \r");
+    }
+}
+
 /// Live progress on stderr, only when it is a terminal.
-fn progress(quiet: bool, verbose: bool) -> impl Fn(&Progress<'_>) + Send + Sync + 'static {
+pub fn progress(quiet: bool, verbose: bool) -> impl Fn(&Progress<'_>) + Send + Sync + 'static {
     let tty = io::stderr().is_terminal() && !quiet;
     let done = Arc::new(AtomicU64::new(0));
     let total = Arc::new(AtomicU64::new(0));
@@ -209,54 +323,22 @@ fn progress(quiet: bool, verbose: bool) -> impl Fn(&Progress<'_>) + Send + Sync 
     }
 }
 
-/// The progress shown on the terminal and, if any, the reporter's progress hook.
-fn hooks(
-    r: &Resolved,
-    reporter: Option<&Reporter>,
-) -> impl Fn(&Progress<'_>) + Send + Sync + 'static {
-    let show = progress(r.quiet, r.verbose);
-    let report = reporter.map(Reporter::progress_hook);
-    move |event| {
-        show(event);
-        if let Some(report) = &report {
-            report(event);
-        }
-    }
-}
-
-/// The reporter that keeps the pair's status.json (ADR 0018), unless nothing is saved
-/// for the pair (no state folder) or nothing will change (a dry run).
-fn reporter(r: &Resolved, command: &str) -> Option<Reporter> {
-    (r.state_dir.is_some() && !r.dry_run).then(|| {
-        Reporter::new(
-            SessionInfo::new(
-                command,
-                &r.pair.windows_root.display().to_string(),
-                &r.pair.linux_root,
-                &r.pair.distribution,
-            ),
-            r.status,
-        )
-    })
-}
-
-/// Connects; the reporter starts writing once the session holds the pair lock.
-fn connect(r: &Resolved, reporter: Option<&Reporter>) -> io::Result<Session> {
-    let options = r.options.clone().on_progress(hooks(r, reporter));
-    let session = r.pair.connect(r.transport, options)?;
-    if let Some(reporter) = reporter {
-        if let Some(file) = session.status_file() {
-            reporter.attach(file);
-        }
-        reporter.connected();
-    }
-    Ok(session)
-}
-
 fn run_sync(args: &SyncArgs) -> io::Result<u8> {
     let r = config::resolve(args)?;
-    let reporter = reporter(&r, "sync");
-    let mut session = connect(&r, reporter.as_ref())?;
+    let out = Output::of(&r);
+    let reporter = engine::reporter(&r, "sync");
+    if let Some(reporter) = &reporter
+        && r.mode != jumelle::Mode::TwoWay
+    {
+        reporter.set_mode(r.mode);
+    }
+    let show: engine::Show = Arc::new(progress(r.quiet, r.verbose));
+    let mut session = engine::connect(
+        &r,
+        engine::options(&r.options, Some(&show), reporter.as_ref()),
+        reporter.as_ref(),
+        &engine::wsl,
+    )?;
     let result = session.sync();
     if let Some(reporter) = &reporter {
         reporter.sync_result(&result);
@@ -265,74 +347,132 @@ fn run_sync(args: &SyncArgs) -> io::Result<u8> {
     }
     drop(session);
     let report = result?;
-    if io::stderr().is_terminal() && !r.quiet && !r.verbose {
-        eprint!("\r                    \r");
-    }
-    print_report(&report, &r);
+    clear_progress(out);
+    print_report(&report, out);
     Ok(if report.is_converged() { 0 } else { 1 })
 }
 
-fn run_watch(args: &SyncArgs, tune: impl FnOnce(&mut WatchOptions)) -> io::Result<u8> {
+/// The daemon session that runs the pair of `r`, if a daemon runs one.
+fn daemon_session(r: &Resolved) -> io::Result<Option<(jumelle::ipc::Client, String)>> {
+    let Some(mut client) = daemon::client(daemon::FINAL_FLUSH_WAIT, false)? else {
+        return Ok(None);
+    };
+    let reply = daemon::request(&mut client, &Request::SessionList)?;
+    let list: daemon::ListBody = reply
+        .body_as()
+        .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
+    Ok(route::hosted_name(&list.sessions, r).map(|name| (client, name)))
+}
+
+/// `jumelle run` and `jumelle watch`: the engine in the foreground until Ctrl+C (or the
+/// end of standard input), then a final flush (SPEC §5.4).
+fn run_continuous(
+    args: &SyncArgs,
+    tune: &TuneArgs,
+    command: &str,
+    take_over: bool,
+) -> io::Result<u8> {
     let r = config::resolve(args)?;
+    let out = Output::of(&r);
     let mut options = r.watch.clone();
-    tune(&mut options);
+    tune.apply(&mut options)?;
+    if let Some((mut client, name)) = daemon_session(&r)? {
+        if !take_over {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!(
+                    "the daemon runs this pair as session `{}`: `jumelle {command} --take-over` \
+                     runs it here instead (`jumelle run --take-over`); `jumelle status`, \
+                     `flush` and `mode` go through the daemon",
+                    printable(&name)
+                ),
+            ));
+        }
+        let reply = daemon::request(
+            &mut client,
+            &Request::TakeOver {
+                session: name.clone(),
+            },
+        )?;
+        if !reply.is_success() {
+            return Err(io::Error::other(reply.message));
+        }
+        if !r.quiet {
+            eprintln!("{reply}");
+        }
+    }
+    let control = Control::new(r.mode);
+    install_stop(&control, tune.stop_on_eof);
     if !r.quiet {
         eprintln!(
-            "watching {} <-> {} (Ctrl+C to stop)",
+            "syncing {} <-> {} in mode {} (Ctrl+C to stop)",
             r.pair.windows_root.display(),
-            r.pair.linux_root
+            r.pair.linux_root,
+            r.mode
         );
     }
-    // `--reset-state` applies to the first session only: a reconnection must not forget
-    // what the rounds since then agreed on.
-    // Both share one lock slot: a reconnection keeps the pair locked (ADR 0011).
-    let base = r.options.clone().keep_pair_lock();
-    let reset = base.clone();
-    let later = base.reset_state(false);
-    let first = std::cell::Cell::new(true);
-    let stop = StopToken::new();
-    let refused = std::cell::RefCell::new(None);
-    let reporter = reporter(&r, "watch");
-    let watched = watch(
-        || {
-            let options = if first.replace(false) { &reset } else { &later };
-            let options = options.clone().on_progress(hooks(&r, reporter.as_ref()));
-            let session = r.pair.connect(r.transport, options)?;
-            if let Some(reporter) = &reporter {
-                if let Some(file) = session.status_file() {
-                    reporter.attach(file);
-                }
-                reporter.connected();
-            }
-            Ok(session)
-        },
+    let refused = Mutex::new(None);
+    let reporter = engine::reporter(&r, command);
+    let show: engine::Show = Arc::new(progress(r.quiet, r.verbose));
+    let result = engine::run(
+        &r,
         &options,
-        &stop,
+        &control,
+        Some(&show),
+        reporter.as_ref(),
         |event| {
-            if let Some(reporter) = &reporter {
-                reporter.watch_event(&event);
-            }
-            on_watch_event(event, &r, &options, &stop, &refused);
+            on_watch_event(event, out, &options, &control, &refused);
         },
     );
-    // While the pair is still locked (the lock slot of `reset` and `later`).
-    if let Some(reporter) = &reporter {
-        reporter.finish();
+    if let Some(e) = refused.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
     }
-    watched?;
-    match refused.into_inner() {
-        Some(e) => Err(e),
-        None => Ok(0),
+    match result {
+        Ok(Some(report)) => {
+            clear_progress(out);
+            if !report.is_converged() && !out.json {
+                eprintln!("stopped: paths remain unpublished");
+            }
+            Ok(if report.is_converged() { 0 } else { 1 })
+        }
+        Ok(None) => Ok(0),
+        Err(e) => {
+            let code = daemon::final_exit(&Err(io::Error::new(e.kind(), e.to_string())));
+            eprintln!("stopped: {}", printable(&e.to_string()));
+            Ok(code)
+        }
     }
 }
 
-/// What `jumelle watch` prints for each watch event.
+/// Ctrl+C, Ctrl+Break and the end of the console stop with a final flush; a second
+/// Ctrl+C stops at once. With `stop_on_eof`, so does the end of standard input.
+fn install_stop(control: &Control, stop_on_eof: bool) {
+    let first = control.clone();
+    let pressed = std::sync::atomic::AtomicBool::new(false);
+    let _ = ctrlc::set_handler(move || {
+        if pressed.swap(true, Ordering::SeqCst) {
+            eprintln!("\nstopping now (the next sync recovers an interrupted round)");
+            std::process::exit(130);
+        }
+        eprintln!("\nstopping after a final flush (Ctrl+C again to stop now)");
+        first.shutdown();
+    });
+    if stop_on_eof {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            control.shutdown();
+        });
+    }
+}
+
+/// What `jumelle run` prints for each event.
 fn on_watch_event(
-    event: WatchEvent<'_>,
-    r: &Resolved,
+    event: &WatchEvent<'_>,
+    r: Output,
     options: &WatchOptions,
-    stop: &StopToken,
-    refused: &std::cell::RefCell<Option<io::Error>>,
+    control: &Control,
+    refused: &Mutex<Option<io::Error>>,
 ) {
     match event {
         WatchEvent::Mode(mode) if !r.quiet => match mode {
@@ -363,18 +503,21 @@ fn on_watch_event(
                 || !report.resolved.is_empty()
                 || !report.moved.is_empty()
                 || round.issues_changed
+                || round.cause == jumelle::RoundCause::FinalFlush
             {
                 let mut shown = report.clone();
                 // Problems found by earlier rounds still stand: list them all.
                 shown.conflicts = round.conflicts.clone();
                 shown.skipped = round.skipped.clone();
+                shown.queued = round.queued.clone();
                 print_report(&shown, r);
             }
         }
         // Another sync or watch owns the pair: retrying would only wait for it.
         WatchEvent::Disconnected { error, .. } if error.kind() == io::ErrorKind::ResourceBusy => {
-            *refused.borrow_mut() = Some(io::Error::new(error.kind(), error.to_string()));
-            stop.stop();
+            *refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(io::Error::new(error.kind(), error.to_string()));
+            control.stop();
         }
         WatchEvent::Disconnected { error, retry_in } => {
             // WSL restarted, laptop resumed...: reconnected with a growing delay.
@@ -387,7 +530,7 @@ fn on_watch_event(
     }
 }
 
-fn print_report(report: &SyncReport, r: &Resolved) {
+pub fn print_report(report: &SyncReport, r: Output) {
     if r.json {
         println!("{}", config::report_json(report));
         return;
