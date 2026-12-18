@@ -108,7 +108,8 @@ fn no_status(path: &Path, e: &ReadError, json: bool) -> u8 {
         });
         println!("{}", to_safe_json(&value));
     } else {
-        eprintln!("{e}: {}", path.display());
+        // `ReadError`'s Display escapes what it quotes from the file.
+        eprintln!("{e}: {}", printable(&path.display().to_string()));
         if matches!(e, ReadError::Missing) {
             eprintln!("run `jumelle sync` or `jumelle run` for this pair first");
         }

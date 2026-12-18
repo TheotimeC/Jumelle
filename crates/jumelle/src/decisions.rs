@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! "JUMLDC\0" | version u8 (1) | u64 last lot id ever issued for the pair
-//! | u8 held lot present (0 or 1)
+//! | u8 held lot: 0 none, 1 a lot, 2 a lot `jumelle repair` held
 //!   [ u64 lot id | u64 created (seconds since 1970, controller clock)
 //!   | u64 paths | per path: u8 side (0 Windows, 1 WSL), u32 length, path,
 //!                           state on Windows, state in WSL ]
@@ -25,7 +25,7 @@
 //! against both scans, and resolving re-checks both versions of the frozen path.
 
 use crate::{
-    Side,
+    Direction, Side,
     journal::{Cursor, MAX_SEQ, Newer, State, agreed_state, put_path, put_state},
     reconcile::{Agreed, Entry},
     scan::Manifest,
@@ -60,6 +60,9 @@ pub(crate) struct HeldLotRecord {
     pub created: u64,
     /// Sorted by side, then path.
     pub paths: Vec<HeldPath>,
+    /// Held by `jumelle repair`: its deletions wait for approval whatever the threshold of
+    /// later rounds (a normal round would apply those below it, unasked).
+    pub pinned: bool,
 }
 
 /// A conflict left in place by its policy (`freeze`): both versions as reported.
@@ -221,6 +224,19 @@ impl HeldLotRecord {
     pub(crate) fn count(&self, side: Side) -> usize {
         self.paths.iter().filter(|p| p.side == side).count()
     }
+
+    /// The deletions a round must hold whatever its threshold: those of a lot `jumelle
+    /// repair` held ([`Inputs::pinned`](crate::reconcile::Inputs::pinned)).
+    pub(crate) fn pinned(&self) -> Option<Approved> {
+        self.pinned.then(|| self.approved())
+    }
+}
+
+/// Whether the new lot a round holds (`now`) is one only an approval applies: held by
+/// `jumelle repair` (`repair`), or holding a deletion of such a lot (`current`), which
+/// must not lose that protection when the lot changes.
+pub(crate) fn lot_pinned(current: Option<&HeldLotRecord>, now: &[HeldPath], repair: bool) -> bool {
+    repair || current.is_some_and(|lot| lot.pinned && now.iter().any(|p| lot.paths.contains(p)))
 }
 
 /// What a round does to the held lot.
@@ -239,30 +255,182 @@ pub(crate) enum HeldChange {
 /// The change a round makes to the held lot `current`, from the deletions it held (`now`,
 /// sorted). A targeted round (`full` false) that holds nothing leaves the lot alone: it
 /// did not look at the paths the lot names.
+///
+/// The guard only counts deletions on the sides the round's `direction` writes; the
+/// others are `queued` (sorted). The lot's deletions on a side the round does not write
+/// stay in the lot while each is still queued: a restricted mode (`push-only`, `paused`)
+/// neither applies nor forgets them, and the lot keeps its id for a later approval.
 pub(crate) fn held_change(
     current: Option<&HeldLotRecord>,
     now: &[HeldPath],
     full: bool,
+    direction: Direction,
+    queued: &[(Side, String)],
 ) -> HeldChange {
-    match (current, now.is_empty()) {
-        (Some(lot), false) if lot.paths == now => HeldChange::Same,
-        (_, false) => HeldChange::New,
-        (Some(_), true) if full => HeldChange::Clear,
-        _ => HeldChange::Keep,
+    let Some(lot) = current else {
+        return if now.is_empty() {
+            HeldChange::Keep
+        } else {
+            HeldChange::New
+        };
+    };
+    if lot.paths == now {
+        return HeldChange::Same;
+    }
+    let still_queued = |p: &HeldPath| {
+        queued
+            .binary_search_by(|(side, path)| (*side, path.as_str()).cmp(&(p.side, &p.path)))
+            .is_ok()
+    };
+    let written = lot.paths.iter().filter(|p| direction.allows(p.side));
+    let waiting = lot.paths.iter().filter(|p| !direction.allows(p.side));
+    // What the guard saw of the lot is all it held, and the rest waits in the queue.
+    let unchanged = written.eq(now.iter()) && waiting.clone().all(still_queued);
+    let partial = waiting.count() > 0;
+    match now.is_empty() {
+        false if partial && unchanged => HeldChange::Same,
+        false => HeldChange::New,
+        true if !full => HeldChange::Keep,
+        true if partial && unchanged => HeldChange::Keep,
+        true => HeldChange::Clear,
+    }
+}
+
+/// Why `jumelle approve` refuses `lot` in a round that writes only `direction`: approving
+/// deletions on a side the mode does not write would apply none of them there and look
+/// like success. `None`: it may be approved.
+pub(crate) fn mode_refuses(lot: &HeldLotRecord, direction: Direction) -> Option<String> {
+    let side = [Side::Windows, Side::Wsl]
+        .into_iter()
+        .find(|&side| !direction.allows(side) && lot.count(side) > 0)?;
+    Some(format!(
+        "lot {} holds {} deletion(s) {}, which the current mode does not write: approve it \
+         in a mode that writes there (`jumelle mode two-way`); the lot waits until then",
+        lot.id,
+        lot.count(side),
+        match side {
+            Side::Windows => "on Windows",
+            Side::Wsl => "in WSL",
+        }
+    ))
+}
+
+/// Where a committed round decided, for [`Decisions::record_round`]: inside its scope (and
+/// on the one path of a `jumelle resolve`), and not on a path its scans could not read.
+pub(crate) struct Decided<'a> {
+    /// The round's scope (`None`: a full round).
+    pub scope: Option<&'a crate::scope::Scope>,
+    /// The one path a `jumelle resolve` decides.
+    pub only: Option<&'a str>,
+    /// Paths the scans skipped (held at their agreed state by `hold_unreadable`, with
+    /// everything below them; `""` holds the whole tree).
+    unreadable: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> Decided<'a> {
+    pub(crate) fn new(
+        scope: Option<&'a crate::scope::Scope>,
+        only: Option<&'a str>,
+        unreadable: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            scope,
+            only,
+            unreadable: (unreadable.into_iter())
+                .map(|p| p.trim_end_matches('/'))
+                .collect(),
+        }
+    }
+
+    /// True if the round decided `path`: a frozen record there is replaced by what the
+    /// round found (or dropped). A path held unreadable was not looked at: its record
+    /// stays, as a hostile peer could otherwise erase it by reporting a skip.
+    pub(crate) fn covers(&self, path: &str) -> bool {
+        self.scope.is_none_or(|s| s.covers(path))
+            && self.only.is_none_or(|o| o == path)
+            && !self.held_unreadable(path)
+    }
+
+    fn held_unreadable(&self, path: &str) -> bool {
+        if self.unreadable.is_empty() {
+            return false;
+        }
+        self.unreadable.contains("")
+            || self.unreadable.contains(path)
+            || (path.match_indices('/')).any(|(i, _)| self.unreadable.contains(&path[..i]))
     }
 }
 
 impl Decisions {
+    /// The held lot `lot` names, if it is the one waiting for approval; otherwise why not
+    /// (unknown, applied, or superseded by a newer lot), naming the lot that waits. The
+    /// rule of `jumelle approve <lot>`, shared by the session and the simulation.
+    pub(crate) fn waiting_lot(&self, lot: u64) -> Result<&HeldLotRecord, String> {
+        match &self.held {
+            Some(h) if h.id == lot => Ok(h),
+            waiting => Err(format!(
+                "lot {lot} is not waiting for approval (unknown, already applied or \
+                 superseded by a newer sync); {}",
+                match waiting {
+                    Some(h) => format!(
+                        "the lot waiting for approval is {} ({} deletion(s) on Windows, {} \
+                         in WSL)",
+                        h.id,
+                        h.count(Side::Windows),
+                        h.count(Side::Wsl)
+                    ),
+                    None => "no deletions are waiting for approval".to_owned(),
+                }
+            )),
+        }
+    }
+
+    /// Records what a committed round decided, after its commit: the change to the held
+    /// lot and the frozen conflicts of `actions` where the round decided (`decided`). True
+    /// if anything changed. The one place both the session and the simulation do it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_round(
+        &mut self,
+        rules: &crate::conflict_rules::Rules,
+        actions: &crate::reconcile::Actions,
+        held: HeldChange,
+        new_id: impl FnOnce() -> u64,
+        created: u64,
+        pinned: bool,
+        decided: &Decided<'_>,
+    ) -> bool {
+        let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
+            .map(|f| FrozenRecord {
+                path: f.path.clone(),
+                versions: f.versions,
+                agreed: f.agreed,
+                rule: rules.label(f.rule),
+            })
+            .collect();
+        self.record(
+            held,
+            &actions.held,
+            new_id,
+            created,
+            pinned,
+            frozen,
+            |path| decided.covers(path),
+        )
+    }
+
     /// Records what a committed round decided: the change to the held lot (`held`, with
-    /// the deletions it held and the id a new lot takes) and the frozen conflicts it found
-    /// where it decided (see [`update_frozen`](Self::update_frozen)). True if anything
-    /// changed. The session and the simulation share it.
+    /// the deletions it held, the id a new lot takes and whether only an approval applies
+    /// it, see [`lot_pinned`]) and the frozen conflicts it found where it decided (see
+    /// [`update_frozen`](Self::update_frozen)). True if anything changed. The session and
+    /// the simulation share it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
         held: HeldChange,
         held_now: &[HeldPath],
         new_id: impl FnOnce() -> u64,
         created: u64,
+        pinned: bool,
         frozen: Vec<FrozenRecord>,
         decided: impl Fn(&str) -> bool,
     ) -> bool {
@@ -274,6 +442,7 @@ impl Decisions {
                     id,
                     created,
                     paths: held_now.to_vec(),
+                    pinned,
                 });
                 self.last_lot = self.last_lot.max(id);
                 changed = true;
@@ -282,7 +451,17 @@ impl Decisions {
                 self.held = None;
                 changed = true;
             }
-            HeldChange::Same | HeldChange::Keep => {}
+            // Repair held the deletions of the lot waiting: only an approval applies them now.
+            HeldChange::Same => {
+                if pinned
+                    && let Some(lot) = &mut self.held
+                    && !lot.pinned
+                {
+                    lot.pinned = true;
+                    changed = true;
+                }
+            }
+            HeldChange::Keep => {}
         }
         self.update_frozen(frozen, decided) || changed
     }
@@ -311,7 +490,7 @@ impl Decisions {
         match &self.held {
             None => out.push(0),
             Some(lot) => {
-                out.push(1);
+                out.push(if lot.pinned { 2 } else { 1 });
                 out.extend_from_slice(&lot.id.to_le_bytes());
                 out.extend_from_slice(&lot.created.to_le_bytes());
                 out.extend_from_slice(&(lot.paths.len() as u64).to_le_bytes());
@@ -386,7 +565,7 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
     }
     let held = match r.u8()? {
         0 => None,
-        1 => {
+        flag @ (1 | 2) => {
             let id = r.u64()?;
             let created = r.u64()?;
             let n = r.count()?;
@@ -413,7 +592,12 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
             if id == 0 || id > last_lot || paths.windows(2).any(|w| w[0].key() >= w[1].key()) {
                 return None;
             }
-            Some(HeldLotRecord { id, created, paths })
+            Some(HeldLotRecord {
+                id,
+                created,
+                paths,
+                pinned: flag == 2,
+            })
         }
         _ => return None,
     };
@@ -483,6 +667,7 @@ pub(crate) fn sample() -> Decisions {
                     states: [Some(Entry::Dir), file(5)],
                 },
             ],
+            pinned: false,
         }),
         frozen: [(frozen.path.clone(), frozen)].into_iter().collect(),
     }
@@ -611,15 +796,100 @@ mod tests {
     fn held_changes() {
         let d = sample();
         let lot = d.held.as_ref().unwrap();
-        assert_eq!(held_change(Some(lot), &lot.paths, true), HeldChange::Same);
+        let both = |current, now, full| held_change(current, now, full, Direction::Both, &[]);
+        assert_eq!(both(Some(lot), &lot.paths, true), HeldChange::Same);
+        assert_eq!(both(Some(lot), &lot.paths[..1], false), HeldChange::New);
+        assert_eq!(both(None, &lot.paths, false), HeldChange::New);
+        assert_eq!(both(Some(lot), &[], false), HeldChange::Keep);
+        assert_eq!(both(Some(lot), &[], true), HeldChange::Clear);
+        assert_eq!(both(None, &[], true), HeldChange::Keep);
+    }
+
+    #[test]
+    fn a_lot_waits_while_a_restricted_mode_only_queues_its_deletions() {
+        let d = sample();
+        let lot = d.held.as_ref().unwrap();
+        // The lot: "x" on Windows, "d/y" in WSL.
+        let (windows, wsl) = (&lot.paths[..1], &lot.paths[1..]);
+        let queued_wsl = [(Side::Wsl, "d/y".to_owned())];
+        let queued_both = [
+            (Side::Windows, "x".to_owned()),
+            (Side::Wsl, "d/y".to_owned()),
+        ];
+        // Push-only writes Windows: the guard holds "x" again, "d/y" is queued.
+        let push = Direction::ToWindows;
         assert_eq!(
-            held_change(Some(lot), &lot.paths[..1], false),
+            held_change(Some(lot), windows, true, push, &queued_wsl),
+            HeldChange::Same
+        );
+        // Paused writes nothing: both queued, nothing held, the lot stays.
+        let paused = Direction::Neither;
+        assert_eq!(
+            held_change(Some(lot), &[], true, paused, &queued_both),
+            HeldChange::Keep
+        );
+        // A deletion no longer queued (its file changed, or it was done by hand): the lot
+        // is not the same any more.
+        assert_eq!(
+            held_change(Some(lot), windows, true, push, &[]),
             HeldChange::New
         );
-        assert_eq!(held_change(None, &lot.paths, false), HeldChange::New);
-        assert_eq!(held_change(Some(lot), &[], false), HeldChange::Keep);
-        assert_eq!(held_change(Some(lot), &[], true), HeldChange::Clear);
-        assert_eq!(held_change(None, &[], true), HeldChange::Keep);
+        assert_eq!(
+            held_change(Some(lot), &[], true, paused, &queued_wsl),
+            HeldChange::Clear
+        );
+        // Pull-only writes WSL: holding "d/y" only, with "x" queued, is the same lot.
+        let queued_windows = [(Side::Windows, "x".to_owned())];
+        assert_eq!(
+            held_change(Some(lot), wsl, true, Direction::ToWsl, &queued_windows),
+            HeldChange::Same
+        );
+        // Push-only, and the guard held nothing on Windows: "x" was deleted by hand or
+        // changed; the WSL part alone does not keep the lot.
+        assert_eq!(
+            held_change(Some(lot), &[], true, push, &queued_wsl),
+            HeldChange::Clear
+        );
+    }
+
+    #[test]
+    fn a_lot_repair_held_stays_pinned_and_round_trips() {
+        let mut d = sample();
+        let lot = d.held.as_mut().unwrap();
+        assert_eq!(lot.pinned(), None);
+        lot.pinned = true;
+        assert_eq!(lot.pinned(), Some(lot.approved()));
+        let bytes = d.encode();
+        assert_eq!(Decisions::decode(&bytes), Ok(Some(d.clone())));
+        let lot = d.held.as_ref().unwrap();
+        // A new lot that keeps one of its deletions keeps the protection; one that holds
+        // none of them does not, unless repair held it.
+        assert!(lot_pinned(Some(lot), &lot.paths[..1], false));
+        let other = HeldPath {
+            side: Side::Windows,
+            path: "z".into(),
+            states: [file(7), None],
+        };
+        assert!(!lot_pinned(Some(lot), std::slice::from_ref(&other), false));
+        assert!(lot_pinned(None, &[other], true));
+        let mut plain = lot.clone();
+        plain.pinned = false;
+        assert!(!lot_pinned(Some(&plain), &plain.paths, false));
+    }
+
+    #[test]
+    fn approve_refuses_a_lot_on_a_side_the_mode_does_not_write() {
+        let d = sample();
+        let lot = d.held.as_ref().unwrap();
+        assert_eq!(mode_refuses(lot, Direction::Both), None);
+        let why = mode_refuses(lot, Direction::ToWindows).unwrap();
+        assert!(why.contains("1 deletion(s) in WSL"), "{why}");
+        let why = mode_refuses(lot, Direction::ToWsl).unwrap();
+        assert!(why.contains("on Windows"), "{why}");
+        assert!(mode_refuses(lot, Direction::Neither).is_some());
+        let mut windows_only = lot.clone();
+        windows_only.paths.retain(|p| p.side == Side::Windows);
+        assert_eq!(mode_refuses(&windows_only, Direction::ToWindows), None);
     }
 
     #[test]
@@ -631,5 +901,41 @@ mod tests {
         let f = sample().frozen.into_values().next().unwrap();
         assert!(d.update_frozen(vec![f.clone()], |_| true));
         assert!(!d.update_frozen(vec![f], |_| true));
+    }
+
+    #[test]
+    fn paths_held_unreadable_are_not_decided() {
+        let full = Decided::new(None, None, ["a/b/", "c"]);
+        for (path, decided) in [
+            ("a/b", false),
+            ("a/b/c", false),
+            ("a/bc", true),
+            ("a", true),
+            ("c", false),
+            ("c/d/e", false),
+            ("cd", true),
+            ("x", true),
+        ] {
+            assert_eq!(full.covers(path), decided, "{path}");
+        }
+        assert!(!Decided::new(None, None, [""]).covers("anything/at/all"));
+        let resolve = Decided::new(None, Some("x"), std::iter::empty());
+        assert!(resolve.covers("x") && !resolve.covers("y"));
+        let mut scope = crate::scope::Scope::default();
+        scope.add_shallow("s");
+        let scoped = Decided::new(Some(&scope), None, ["s/held"]);
+        assert!(scoped.covers("s/f") && !scoped.covers("s/held") && !scoped.covers("t/f"));
+    }
+
+    #[test]
+    fn approve_must_name_the_waiting_lot() {
+        let mut d = sample();
+        let id = d.held.as_ref().unwrap().id;
+        assert_eq!(d.waiting_lot(id).map(|h| h.id), Ok(id));
+        let why = d.waiting_lot(id + 1).unwrap_err();
+        assert!(why.contains(&format!("is {id} (")), "{why}");
+        d.held = None;
+        let why = d.waiting_lot(id).unwrap_err();
+        assert!(why.contains("no deletions are waiting"), "{why}");
     }
 }

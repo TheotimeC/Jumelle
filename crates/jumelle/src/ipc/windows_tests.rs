@@ -242,9 +242,11 @@ fn a_client_refuses_pipes_it_cannot_trust() {
     });
     let e = Client::connect(&ep, ClientOptions::default()).unwrap_err();
     assert!(
-        matches!(&e, Error::Refused(why) if why.contains("sandboxed")),
+        matches!(&e, Error::Squatted { reason, integrity: INTEGRITY_LOW, pid, .. }
+            if reason.contains("sandboxed") && *pid == std::process::id()),
         "{e:?}"
     );
+    assert!(e.is_squatted() && !e.is_no_daemon());
     assert!(
         squatter.join().unwrap().is_empty(),
         "nothing was sent to it"
@@ -257,8 +259,9 @@ fn a_client_refuses_pipes_it_cannot_trust() {
         let mut p = raw::accept_raw(instance).unwrap();
         p.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
         let _ = p.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
-        let mut sink = [0; 64];
-        let _ = p.read(&mut sink);
+        // Hold the pipe until the client gives up: closing it at once could discard the
+        // answer before the client reads it.
+        let _ = p.read_to_end(&mut Vec::new());
     });
     let e = Client::connect(&ep, ClientOptions::default()).unwrap_err();
     assert!(matches!(e, Error::Protocol(_)), "{e:?}");
@@ -532,4 +535,140 @@ fn clients_that_leave_at_once_do_not_disturb_the_server() {
     drop(c);
     assert!(!r.thread.is_finished());
     r.finish();
+}
+
+#[test]
+fn bind_names_a_squatter_that_fails_the_client_checks() {
+    // A pipe of this user with a low label, as a sandboxed process would create it.
+    let ep = endpoint();
+    let me = sys::own_identity().unwrap();
+    let low = format!("O:{0}D:P(A;;GA;;;{0})S:(ML;;NW;;;LW)", me.user_sid);
+    let instance = raw::raw_instance(ep.path(), &low, true).unwrap();
+    let squatter = thread::spawn(move || {
+        let mut p = raw::accept_raw(instance).unwrap();
+        p.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
+        let mut got = Vec::new();
+        let _ = p.read_to_end(&mut got);
+        got
+    });
+    let e = Server::bind(&ep, ServerOptions::default()).unwrap_err();
+    match &e {
+        Error::Squatted {
+            pid,
+            integrity,
+            reason,
+            ..
+        } => {
+            assert_eq!(*pid, std::process::id());
+            assert_eq!(*integrity, INTEGRITY_LOW);
+            assert!(reason.contains("sandboxed"), "{reason}");
+        }
+        other => panic!("expected Squatted, got {other:?}"),
+    }
+    let shown = e.to_string();
+    assert!(
+        shown.contains(&format!("pid {}", std::process::id())) && shown.contains("0x1000"),
+        "{shown}"
+    );
+    assert!(
+        join_soon(squatter).is_empty(),
+        "nothing was sent to the squatter"
+    );
+}
+
+#[test]
+fn a_full_instance_limit_turns_clients_away_without_stopping_the_listener() {
+    let me = sys::own_identity().unwrap();
+    let ep = endpoint();
+    // Room for one connection and the listening instance.
+    let mut listener = Listener::bind(ep.path(), &me, 2).unwrap();
+    let shutdown = Arc::new(sys::Signal::new().unwrap());
+    let failures = Arc::new(Mutex::new(Vec::<String>::new()));
+    let accepting = {
+        let (shutdown, failures) = (shutdown.clone(), failures.clone());
+        thread::spawn(move || {
+            let mut first = Some(
+                listener
+                    .accept(&shutdown, &mut |e| panic!("{e}"))
+                    .unwrap()
+                    .unwrap(),
+            );
+            // The next client fills the limit: its replacement cannot be created. After
+            // the first failure the first connection ends, freeing an instance.
+            let mut report = |e: &std::io::Error| {
+                failures.lock().unwrap().push(e.to_string());
+                first.take();
+            };
+            listener.accept(&shutdown, &mut report).map(|p| p.is_some())
+        })
+    };
+    let deadline = || Some(Instant::now() + Duration::from_secs(5));
+    let (_held, _, _) = sys::connect(ep.path(), deadline()).unwrap();
+    // Connect until a client is accepted: the first attempt(s) are turned away, then the
+    // same listener serves.
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut clients = Vec::new();
+    while !accepting.is_finished() {
+        assert!(Instant::now() < end, "accept never returned");
+        if let Ok((p, _, _)) = sys::connect(ep.path(), deadline()) {
+            clients.push(p);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let second = join_soon(accepting);
+    assert!(matches!(second, Ok(true)), "{second:?}");
+    let failures = failures.lock().unwrap();
+    assert!(!failures.is_empty() && failures.len() < 64, "{failures:?}");
+}
+
+/// A handler whose `event` panics: logging must not stop the server.
+struct PanickyEvents;
+
+impl Handler for PanickyEvents {
+    fn handle(&self, request: Request, _client: ClientInfo) -> Reply {
+        Reply::ok(request.name())
+    }
+    fn event(&self, _event: ServerEvent) {
+        panic!("the log is broken");
+    }
+}
+
+#[test]
+fn a_panicking_event_handler_does_not_stop_the_server() {
+    let ep = endpoint();
+    let server = Server::bind(
+        &ep,
+        ServerOptions {
+            max_connections: 1,
+            ..ServerOptions::default()
+        },
+    )
+    .unwrap();
+    let stop = server.shutdown_handle();
+    let serving = thread::spawn(move || server.serve(PanickyEvents));
+    let mut first = Client::connect(&ep, ClientOptions::default()).unwrap();
+    // Busy is reported from the accept loop: its `event` panics there.
+    for _ in 0..3 {
+        let e = Client::connect(&ep, ClientOptions::default()).unwrap_err();
+        assert!(matches!(e, Error::Busy), "{e:?}");
+    }
+    assert_eq!(first.request(&Request::Ping).unwrap().kind, ReplyKind::Ok);
+    drop(first);
+    // The slot is given back and the server still accepts.
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut c = loop {
+        match Client::connect(&ep, ClientOptions::default()) {
+            Ok(c) => break c,
+            Err(Error::Busy) if Instant::now() < end => thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    assert_eq!(
+        c.request(&Request::SessionList).unwrap().message,
+        "session-list"
+    );
+    drop(c);
+    assert!(!serving.is_finished());
+    stop.shutdown();
+    join_soon(serving).unwrap();
 }

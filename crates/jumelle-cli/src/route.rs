@@ -161,7 +161,9 @@ impl TargetArgs {
 pub struct TriggerArgs {
     #[command(flatten)]
     pub target: TargetArgs,
-    /// Longest wait, e.g. 15s, 2m [default: 15s for pull-now, 10m otherwise].
+    /// Longest wait for the round, e.g. 15s, 2m [default: 15s for pull-now, 10m
+    /// otherwise]. Without a daemon, starting WSL and the peer comes first and is not part
+    /// of it (at most 2 min).
     #[arg(long, value_parser = config::parse_duration)]
     pub timeout: Option<Duration>,
 }
@@ -233,8 +235,13 @@ pub fn trigger(which: Trigger, args: &TriggerArgs) -> io::Result<u8> {
     }
 }
 
-/// One full round here, in `direction`, bounded by `timeout`: an unfinished round is
-/// abandoned when the process exits (the journal recovers it, I8).
+/// Longest wait for WSL and the peer to start before a local trigger's round: a cold WSL
+/// start alone can take tens of seconds, which `--timeout` (15 s for `pull-now`) does not
+/// count.
+const CONNECT_WAIT: Duration = Duration::from_secs(120);
+
+/// One full round here, in `direction`, bounded by `timeout` once connected: an
+/// unfinished round is abandoned when the process exits (the journal recovers it, I8).
 fn local_round(
     r: Resolved,
     command: &'static str,
@@ -242,17 +249,22 @@ fn local_round(
     timeout: Duration,
     out: Output,
 ) -> io::Result<u8> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(one_round(&r, command, direction, out));
+    let result = bounded(CONNECT_WAIT, timeout, move |connected| {
+        one_round(&r, command, direction, out, connected)
     });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => {
+    match result {
+        Bounded::Done(result) => {
             let report = result?;
             crate::print_report(&report, out);
             Ok(if report.is_converged() { 0 } else { 1 })
         }
-        Err(_) => {
+        Bounded::NotConnected => {
+            eprintln!(
+                "{command}: WSL and the peer did not start within {CONNECT_WAIT:?}; nothing ran"
+            );
+            Ok(1)
+        }
+        Bounded::TimedOut => {
             eprintln!(
                 "{command}: no answer within {timeout:?}; the round is abandoned (the next \
                  sync recovers it)"
@@ -262,11 +274,51 @@ fn local_round(
     }
 }
 
+/// What [`bounded`] got.
+enum Bounded<T> {
+    Done(T),
+    /// `work` did not say it connected in time.
+    NotConnected,
+    /// It connected, then did not finish in time.
+    TimedOut,
+}
+
+/// Runs `work` on a thread of its own: it calls the function it is given once connected.
+/// Waits at most `connect` for that, then at most `timeout` for the result.
+fn bounded<T: Send + 'static>(
+    connect: Duration,
+    timeout: Duration,
+    work: impl FnOnce(&dyn Fn()) -> T + Send + 'static,
+) -> Bounded<T> {
+    enum Step<T> {
+        Connected,
+        Done(T),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let connected = tx.clone();
+        let result = work(&move || {
+            let _ = connected.send(Step::Connected);
+        });
+        let _ = tx.send(Step::Done(result));
+    });
+    match rx.recv_timeout(connect) {
+        Ok(Step::Done(result)) => return Bounded::Done(result),
+        Ok(Step::Connected) => {}
+        Err(_) => return Bounded::NotConnected,
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Step::Done(result)) => Bounded::Done(result),
+        Ok(Step::Connected) | Err(_) => Bounded::TimedOut,
+    }
+}
+
 fn one_round(
     r: &Resolved,
     command: &str,
     direction: Direction,
     out: Output,
+    connected: &dyn Fn(),
 ) -> io::Result<SyncReport> {
     let reporter = engine::reporter(r, command);
     if let Some(reporter) = &reporter {
@@ -280,6 +332,7 @@ fn one_round(
         reporter.as_ref(),
         &engine::wsl,
     )?;
+    connected();
     let result = session.sync();
     if let Some(reporter) = &reporter {
         reporter.sync_result(&result);
@@ -476,8 +529,18 @@ pub fn resolve_via_daemon(
             keep,
         },
     )?;
-    // As here: 0 once resolved, whatever else the round left.
-    report_reply(&reply, out).map(|_| Some(0))
+    // As here: 0 once resolved, whatever else the round left; 1 no answer in time.
+    let code = report_reply(&reply, out)?;
+    Ok(Some(resolve_exit(&reply, code)))
+}
+
+/// The exit code of `jumelle resolve` through the daemon.
+fn resolve_exit(reply: &Reply, code: u8) -> u8 {
+    if reply.kind == ReplyKind::Timeout {
+        code.max(1)
+    } else {
+        0
+    }
 }
 
 /// `jumelle approve` through the daemon; `None`: run it here.
@@ -565,6 +628,14 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
             format!("{e} (a session's jumelle.toml must set windows and linux)"),
         )
     })?;
+    // Nowhere the WSL side can rewrite it (the daemon checks again).
+    let registry = Registry::load_default()?;
+    registry::check_placement(
+        name,
+        &path,
+        Some(&r.pair.windows_root),
+        &registry::placed(&registry, name),
+    )?;
     let text = format!(
         "session {name}: {} <-> {} ({})",
         r.pair.windows_root.display(),
@@ -590,7 +661,7 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
         );
         return Ok(0);
     }
-    let mut registry = Registry::load_default()?;
+    let mut registry = registry;
     registry.add(name, path.clone())?;
     registry.save_default()?;
     print_line(
@@ -621,7 +692,7 @@ fn session_remove(name: &str, json: bool) -> io::Result<u8> {
             &serde_json::json!({"name": removed, "removed": true, "final_flush": stopped}),
             &reply.to_string(),
         );
-        return Ok(reply.exit.code());
+        return Ok(daemon::stop_exit(&reply));
     }
     let mut registry = Registry::load_default()?;
     let entry = registry.remove(name)?;
@@ -736,6 +807,19 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
             ),
         ));
     }
+    // In the pair's mode, like any round: a one-way mode repairs that way and queues the
+    // rest; paused applies nothing, so there is nothing to repair.
+    let direction = r.mode.direction();
+    if direction == Direction::Neither {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the pair is in mode {}: a repair would apply nothing (run it with \
+                 --mode two-way, or set another mode in jumelle.toml)",
+                r.mode
+            ),
+        ));
+    }
     let out = Output {
         json: r.json,
         verbose: r.verbose,
@@ -746,15 +830,54 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
         .options
         .clone()
         .rehash(true)
-        .mass_delete(0, 0.0)
+        .hold_for_approval(true)
         .allow_mass_delete(false);
-    let report = one_round(&r, "repair", Direction::Both, out)?;
+    let report = one_round(&r, "repair", direction, out, &|| {})?;
     crate::print_report(&report, out);
     if let (Some(lot), false) = (report.held_lot, out.json) {
         println!(
-            "repair deleted nothing: the deletions it found are held as lot {lot}; apply them \
-             with `jumelle approve {lot}`"
+            "repair deleted nothing: the deletions it found are held as lot {lot}, which no \
+             later sync applies unasked; apply them with `jumelle approve {lot}`"
         );
     }
     Ok(if report.is_converged() { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_trigger_waits_for_the_round_not_for_wsl_to_start() {
+        let slow_start = Duration::from_millis(300);
+        let wait = Duration::from_millis(150);
+        // Starting takes longer than the wait: the round still gets its time.
+        let got = bounded(Duration::from_secs(10), wait, move |connected| {
+            std::thread::sleep(slow_start);
+            connected();
+            7
+        });
+        assert!(matches!(got, Bounded::Done(7)));
+        // A round longer than the wait is abandoned.
+        let got = bounded(Duration::from_secs(10), wait, move |connected| {
+            connected();
+            std::thread::sleep(slow_start);
+        });
+        assert!(matches!(got, Bounded::TimedOut));
+        // A start that never ends.
+        let got = bounded(wait, wait, move |_| std::thread::sleep(slow_start));
+        assert!(matches!(got, Bounded::NotConnected));
+        // A failure before connecting comes back as it is.
+        let got = bounded(Duration::from_secs(10), wait, |_| "refused");
+        assert!(matches!(got, Bounded::Done("refused")));
+    }
+
+    #[test]
+    fn a_resolve_without_an_answer_in_time_is_not_a_success() {
+        let timeout = Reply::new(ExitClass::Pending, ReplyKind::Timeout, "no answer in time");
+        assert_eq!(resolve_exit(&timeout, timeout.exit.code()), 1);
+        // Resolved: 0, whatever else the round left.
+        let pending = Reply::new(ExitClass::Pending, ReplyKind::Pending, "a: 1 conflict");
+        assert_eq!(resolve_exit(&pending, 1), 0);
+    }
 }

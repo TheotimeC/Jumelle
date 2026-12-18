@@ -206,6 +206,9 @@ pub(crate) struct Inputs<'a> {
     /// Deletions approved by the user: each one is exempt from the mass-deletion guard
     /// if both sides still hold exactly what they held when it was held back.
     pub approved: Option<&'a Approved>,
+    /// Deletions of a lot `jumelle repair` held: each one is held again, whatever the
+    /// threshold, while both sides hold exactly what they held then, until approved.
+    pub pinned: Option<&'a Approved>,
 }
 
 /// A conflict left in place by a `freeze` policy.
@@ -406,7 +409,7 @@ pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
             hold_mass_deletion(
                 side,
                 threshold,
-                inputs.approved,
+                [inputs.approved, inputs.pinned],
                 &mut rows,
                 &mut out,
                 &mut dir_skips,
@@ -661,20 +664,26 @@ fn check_destination(
 ///
 /// An approved deletion (`approved`, from a held lot) is neither counted nor kept when
 /// both sides hold exactly what they held when it was held back; any other deletion goes
-/// through the guard as usual. Every kept deletion is listed in [`Actions::held`].
+/// through the guard as usual. A pinned deletion (`pinned`: of a lot `jumelle repair`
+/// held, under the same condition) that is not approved is kept whatever the threshold,
+/// with what it holds in the way. Every kept deletion is listed in [`Actions::held`].
 fn hold_mass_deletion(
     side: Side,
     threshold: usize,
-    approved: Option<&Approved>,
+    [approved, pinned]: [Option<&Approved>; 2],
     rows: &mut [Row],
     out: &mut Actions,
     dir_skips: &mut Vec<Skipped>,
 ) {
     let s = ix(side);
     let mut detail: Option<String> = None;
-    let exempt = |row: &Row| {
-        approved.is_some_and(|a| a.get(&(side, row.path.to_owned())) == Some(&row.current))
+    let listed = |set: Option<&Approved>, row: &Row| {
+        set.is_some_and(|a| a.get(&(side, row.path.to_owned())) == Some(&row.current))
     };
+    let exempt = |row: &Row| listed(approved, row);
+    // Under the threshold, only the pinned deletions are kept, and the deletions keeping
+    // them turns into (a move broken by a kept file): `spared` are the others.
+    let mut spared: Option<HashSet<usize>> = None;
     let mut counted = false;
     loop {
         let deleting = deletions(rows, side);
@@ -685,13 +694,26 @@ fn hold_mass_deletion(
             // Without the approval, this side would have been held back.
             out.mass_approved |= approved > 0 && deleting.len() > threshold;
         }
-        let doomed: Vec<usize> = deleting
+        let mut doomed: Vec<usize> = deleting
             .into_iter()
             .filter(|&i| !exempt(&rows[i]))
             .collect();
         let text = match &detail {
             Some(text) => text.clone(),
-            None if doomed.len() <= threshold => return,
+            None if doomed.len() <= threshold => {
+                let (kept, others): (Vec<usize>, Vec<usize>) =
+                    doomed.iter().partition(|&&i| listed(pinned, &rows[i]));
+                if kept.is_empty() {
+                    return;
+                }
+                spared = Some(others.into_iter().collect());
+                doomed = kept;
+                detail
+                    .insert(
+                        "held by `jumelle repair` until approved, whatever the limit".to_owned(),
+                    )
+                    .clone()
+            }
             None => detail
                 .insert(format!(
                     "{} deletions in one sync, more than the limit of {threshold}",
@@ -699,6 +721,9 @@ fn hold_mass_deletion(
                 ))
                 .clone(),
         };
+        if let Some(spared) = &spared {
+            doomed.retain(|i| !spared.contains(i));
+        }
         if doomed.is_empty() {
             return;
         }
@@ -1109,6 +1134,7 @@ mod tests {
         mass: MassDelete,
         allow: bool,
         approved: Option<Approved>,
+        pinned: Option<Approved>,
     }
 
     impl Case {
@@ -1126,6 +1152,7 @@ mod tests {
                 mass: MassDelete::default(),
                 allow: false,
                 approved: None,
+                pinned: None,
             }
         }
 
@@ -1152,6 +1179,7 @@ mod tests {
                 mass: self.mass,
                 allow_mass_delete: self.allow,
                 approved: self.approved.as_ref(),
+                pinned: self.pinned.as_ref(),
             }
         }
 
@@ -1808,6 +1836,48 @@ mod tests {
         let a = reconcile(&inputs);
         assert_eq!(paths(&a.push), ["b"]);
         assert_eq!(displaced(&a.displace_wsl), [("b", Store::Conflicts)]);
+    }
+
+    #[test]
+    fn deletions_repair_held_wait_for_approval_whatever_the_threshold() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)], &[]);
+        // WSL deleted a, b and c: under the default threshold, a normal round applies them.
+        let wsl = tree(&[("d", 1)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        assert_eq!(case.run().deleted_windows, 3);
+        // `jumelle repair` held a and b (as they were): only c is applied now.
+        let pinned: Approved = ["a", "b"]
+            .into_iter()
+            .map(|p| {
+                (
+                    (Side::Windows, p.to_owned()),
+                    [Some(Entry::File(v(1))), None],
+                )
+            })
+            .collect();
+        case.pinned = Some(pinned.clone());
+        let a = case.run();
+        assert_eq!(displaced(&a.displace_windows), [("c", Store::Trash)]);
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["a", "b"]);
+        assert!(
+            a.skipped
+                .iter()
+                .all(|s| s.reason == SkipReason::MassDeletion && s.detail.contains("repair")),
+            "{:?}",
+            a.skipped
+        );
+        // Changed since (Windows edited a): no longer the deletion repair held.
+        case.windows.files.insert("a".into(), v(7));
+        let a = case.run();
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["b"]);
+        // Approved: applied.
+        case.windows.files.insert("a".into(), v(1));
+        case.approved = Some(pinned);
+        let a = case.run();
+        assert!(a.held.is_empty(), "{:?}", a.held);
+        assert_eq!(a.deleted_windows, 3);
     }
 
     #[test]

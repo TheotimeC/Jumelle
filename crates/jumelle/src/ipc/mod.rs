@@ -137,6 +137,10 @@ pub enum ServerEvent {
     Failed { pid: u32, error: String },
     /// The handler panicked on a request; the client got an `Internal` reply.
     HandlerPanicked { pid: u32, request: &'static str },
+    /// A client connected but the listening instance that should replace its own could
+    /// not be created (instance limit, resources): the client was turned away and the
+    /// server goes on listening, after a pause. Many in a row stop the server.
+    AcceptFailed { error: String },
 }
 
 /// What a client learnt about the daemon it connected to.
@@ -176,10 +180,26 @@ pub enum Error {
         server_version: String,
         server_protocol: u32,
     },
-    /// [`Server::bind`]: the pipe name already exists (a daemon runs, or a process squats
-    /// it).
+    /// [`Server::bind`]: the pipe name already exists and its server passes the checks a
+    /// client makes ([`check_peer`]): a daemon runs already (or the server could not be
+    /// examined).
     AddrInUse {
         endpoint: String,
+    },
+    /// The pipe name is held by a process the checks of [`check_peer`] reject: another
+    /// user, or a process of this user at a lower integrity level (a sandboxed program),
+    /// created it first. Nothing was sent to it. [`Client::connect`] returns it instead of
+    /// trusting the pipe; [`Server::bind`] instead of [`Error::AddrInUse`]. A CLI warns and
+    /// works locally ([`Error::is_squatted`]).
+    Squatted {
+        endpoint: String,
+        /// The process serving the pipe, from the operating system.
+        pid: u32,
+        /// The integrity level that failed the check: the serving process's or the pipe
+        /// label's.
+        integrity: u32,
+        /// What the check found.
+        reason: String,
     },
     /// The other side broke the protocol (bad magic, malformed or oversized frame).
     Protocol(String),
@@ -197,6 +217,13 @@ impl Error {
     /// platform): the CLI should do the work itself.
     pub fn is_no_daemon(&self) -> bool {
         matches!(self, Error::NoDaemon { .. } | Error::Unsupported)
+    }
+
+    /// True when an untrusted process holds the daemon's pipe name ([`Error::Squatted`]):
+    /// no daemon can be used, but none is needed to work. The CLI should warn and do the
+    /// work itself (the pair lock still keeps one owner per pair).
+    pub fn is_squatted(&self) -> bool {
+        matches!(self, Error::Squatted { .. })
     }
 
     /// The CLI exit class: always a failure.
@@ -234,6 +261,17 @@ impl fmt::Display for Error {
                 "{endpoint} already exists: a jumelle daemon is probably running already \
                  (`jumelle daemon status`); if not, another program holds the name and the \
                  daemon will not share it"
+            ),
+            Error::Squatted {
+                endpoint,
+                pid,
+                integrity,
+                reason,
+            } => write!(
+                f,
+                "{endpoint} is held by a process jumelle does not trust (pid {pid}, integrity \
+                 level {integrity:#x}): {}; end that process, then start the daemon again",
+                printable(reason)
             ),
             Error::Protocol(why) => write!(f, "IPC protocol error: {}", printable(why)),
             Error::TimedOut(what) => write!(f, "timed out {what}"),
@@ -385,7 +423,10 @@ pub fn check_peer(own: &Identity, peer: &Identity, role: Role) -> Result<(), Str
 /// Reads the owner and mandatory label of an object from its SDDL text (as
 /// `ConvertSecurityDescriptorToStringSecurityDescriptorW` writes it). The owner must be a
 /// SID string; the label, if any, one top-level `ML` ACE of the SACL whose trustee is an
-/// integrity alias or `S-1-16-<level>`; no label means the implicit medium level.
+/// integrity alias or `S-1-16-<level>`; no label means the implicit medium level. An
+/// inherit-only `ML` ACE does not label the object: it is skipped next to the object's own
+/// label, and a SACL with only such labels is refused (fail closed rather than read it as
+/// the implicit medium level).
 /// Components and ACEs are only recognised at the top level, outside quotes, so text
 /// inside a conditional or resource-attribute ACE cannot pose as either. `None` if the
 /// text is not read so.
@@ -425,16 +466,26 @@ pub(crate) fn sddl_identity(sddl: &str) -> Option<Identity> {
         return None;
     }
     let mut integrity = INTEGRITY_MEDIUM;
-    let mut labels = 0;
+    let (mut labels, mut inherit_only) = (0, 0);
     for ace in top_level_groups(body(b'S').unwrap_or(""))? {
         let fields: Vec<&str> = ace.split(';').collect();
         if fields.first() != Some(&"ML") {
             continue;
         }
-        labels += 1;
         if fields.len() != 6 {
             return None;
         }
+        // Flags are two-letter codes; an inherit-only (`IO`) label is for objects created
+        // inside this one, not for the object itself.
+        let flags = fields[1].as_bytes();
+        if !flags.len().is_multiple_of(2) {
+            return None;
+        }
+        if flags.chunks(2).any(|f| f == b"IO") {
+            inherit_only += 1;
+            continue;
+        }
+        labels += 1;
         integrity = match fields[5] {
             "LW" => INTEGRITY_LOW,
             "ME" => INTEGRITY_MEDIUM,
@@ -444,7 +495,7 @@ pub(crate) fn sddl_identity(sddl: &str) -> Option<Identity> {
             sid => sid.strip_prefix("S-1-16-")?.parse().ok()?,
         };
     }
-    (labels <= 1).then(|| Identity {
+    (labels <= 1 && (labels == 1 || inherit_only == 0)).then(|| Identity {
         user_sid: owner.to_owned(),
         integrity,
     })
@@ -573,7 +624,12 @@ impl Server {
         // Served connections, those being turned away, the one just accepted (not yet
         // handed to a thread) and the listening one that replaces it.
         let instances = (max + MAX_REFUSING + 2) as u32;
-        let listener = sys::Listener::bind(endpoint.path(), &own, instances)?;
+        let listener = match sys::Listener::bind(endpoint.path(), &own, instances) {
+            Ok(l) => l,
+            // Tell a running daemon from a squatter, with the checks a client makes.
+            Err(e @ Error::AddrInUse { .. }) => return Err(probe(endpoint, &own).unwrap_or(e)),
+            Err(e) => return Err(e),
+        };
         Ok(Server {
             listener,
             own,
@@ -611,7 +667,15 @@ impl Server {
         let refusing = Arc::new(AtomicUsize::new(0));
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
         let result = loop {
-            let pipe = match listener.accept(&shutdown.0) {
+            let accepted = listener.accept(&shutdown.0, &mut |e| {
+                notify(
+                    &*handler,
+                    ServerEvent::AcceptFailed {
+                        error: e.to_string(),
+                    },
+                );
+            });
+            let pipe = match accepted {
                 Ok(Some(p)) => p,
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
@@ -620,24 +684,28 @@ impl Server {
             let (pid, identity) = match sys::client_identity(&pipe) {
                 Ok(found) => found,
                 Err((pid, e)) => {
-                    handler.event(ServerEvent::Refused {
-                        pid,
-                        reason: format!("cannot read the client's identity: {e}"),
-                    });
+                    notify(
+                        &*handler,
+                        ServerEvent::Refused {
+                            pid,
+                            reason: format!("cannot read the client's identity: {e}"),
+                        },
+                    );
                     continue;
                 }
             };
             if let Err(reason) = check_peer(&own, &identity, Role::Client) {
-                handler.event(ServerEvent::Refused { pid, reason });
+                notify(&*handler, ServerEvent::Refused { pid, reason });
                 continue;
             }
             if active.load(Ordering::SeqCst) >= options.max_connections {
-                handler.event(ServerEvent::Busy { pid });
+                notify(&*handler, ServerEvent::Busy { pid });
                 // Told so on a thread of its own (the refusal waits briefly for the client
                 // to read it); past MAX_REFUSING at once, just closed.
                 if refusing.load(Ordering::SeqCst) < MAX_REFUSING {
-                    refusing.fetch_add(1, Ordering::SeqCst);
-                    let (options, count) = (options.clone(), refusing.clone());
+                    // Given back when the thread ends, or at once if it cannot start.
+                    let slot = Slot::take(&refusing);
+                    let options = options.clone();
                     let refusal = std::thread::Builder::new()
                         .name(format!("jumelle-ipc-busy-{pid}"))
                         .spawn(move || {
@@ -645,25 +713,20 @@ impl Server {
                                 let mut pipe = pipe;
                                 conn::refuse_busy(&mut pipe, &options);
                             }
-                            count.fetch_sub(1, Ordering::SeqCst);
+                            drop(slot);
                         });
-                    match refusal {
-                        Ok(t) => workers.push(t),
-                        Err(_) => {
-                            refusing.fetch_sub(1, Ordering::SeqCst);
-                        }
+                    if let Ok(t) = refusal {
+                        workers.push(t);
                     }
                 }
                 continue;
             }
-            active.fetch_add(1, Ordering::SeqCst);
+            // Given back when the worker ends, even by a panic, or at once if it cannot
+            // start.
+            let slot = Slot::take(&active);
             let worker = {
-                let (handler, options, active, shutdown) = (
-                    handler.clone(),
-                    options.clone(),
-                    active.clone(),
-                    shutdown.clone(),
-                );
+                let (handler, options, shutdown) =
+                    (handler.clone(), options.clone(), shutdown.clone());
                 std::thread::Builder::new()
                     .name(format!("jumelle-ipc-{pid}"))
                     .spawn(move || {
@@ -673,26 +736,29 @@ impl Server {
                             let mut pipe = pipe;
                             conn::serve(&mut pipe, &*handler, pid, &identity.user_sid, &options)
                         };
-                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(slot);
                         match ended {
                             Ok(conn::Ended::Stop) => shutdown.shutdown(),
                             Ok(conn::Ended::Closed) => {}
-                            Err(e) => handler.event(ServerEvent::Failed {
-                                pid,
-                                error: e.to_string(),
-                            }),
+                            Err(e) => notify(
+                                &*handler,
+                                ServerEvent::Failed {
+                                    pid,
+                                    error: e.to_string(),
+                                },
+                            ),
                         }
                     })
             };
             match worker {
                 Ok(w) => workers.push(w),
-                Err(e) => {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    handler.event(ServerEvent::Failed {
+                Err(e) => notify(
+                    &*handler,
+                    ServerEvent::Failed {
                         pid,
                         error: format!("cannot start a thread: {e}"),
-                    });
-                }
+                    },
+                ),
             }
         };
         shutdown.shutdown();
@@ -705,6 +771,74 @@ impl Server {
 
 /// Busy clients told so at once; more are disconnected without a word.
 const MAX_REFUSING: usize = 4;
+
+/// One unit of a connection counter, given back when dropped (a thread that ends, by a
+/// panic too, or a closure that never ran).
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(counter: &Arc<AtomicUsize>) -> Slot {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Slot(counter.clone())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Passes an event to the handler. A panicking `event` is ignored: logging must not stop
+/// the accept loop.
+fn notify<H: Handler + ?Sized>(handler: &H, event: ServerEvent) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.event(event)));
+}
+
+/// Checks the process serving a pipe and the pipe object as a client must before sending
+/// anything ([`check_peer`]). A failed check is [`Error::Squatted`]; a pipe whose owner
+/// and label cannot be read is refused.
+fn verify_server(
+    own: &Identity,
+    pipe: &sys::Pipe,
+    pid: u32,
+    server: &Identity,
+    endpoint: &Endpoint,
+) -> Result<(), Error> {
+    let squatted = |integrity: u32, reason: String| Error::Squatted {
+        endpoint: endpoint.to_string(),
+        pid,
+        integrity,
+        reason,
+    };
+    check_peer(own, server, Role::Server).map_err(|r| squatted(server.integrity, r))?;
+    // The process id could have been reused since the pipe was created; the pipe's owner
+    // and label cannot be forged by another user or a lower level.
+    let object = sys::pipe_identity(pipe)
+        .ok()
+        .and_then(|sddl| sddl_identity(&sddl))
+        .ok_or_else(|| {
+            Error::Refused(format!(
+                "cannot read the owner and integrity label of {endpoint}"
+            ))
+        })?;
+    check_peer(own, &object, Role::Pipe).map_err(|r| squatted(object.integrity, r))
+}
+
+/// For [`Server::bind`] when the name exists: [`Error::Squatted`] if the process holding
+/// it fails the client checks, `None` if it passes them or cannot be examined. Opens the
+/// pipe and closes it without sending a byte.
+fn probe(endpoint: &Endpoint, own: &Identity) -> Option<Error> {
+    let deadline = Instant::now().checked_add(PROBE_TIMEOUT);
+    let (pipe, pid, server) = sys::connect(endpoint.path(), deadline).ok()?;
+    match verify_server(own, &pipe, pid, &server, endpoint) {
+        Err(e @ Error::Squatted { .. }) => Some(e),
+        _ => None,
+    }
+}
+
+/// How long [`probe`] waits for a free instance of an existing pipe.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Joins the workers that finished.
 fn reap(workers: &mut Vec<JoinHandle<()>>) {
@@ -751,7 +885,8 @@ impl Client {
     /// Opens the pipe, verifies the process serving it and the pipe object
     /// ([`check_peer`]) before sending anything, and exchanges handshakes, all within `connect_timeout`.
     ///
-    /// [`Error::NoDaemon`] means nothing listens (operate locally); [`Error::Busy`],
+    /// [`Error::NoDaemon`] means nothing listens (operate locally); [`Error::Squatted`]
+    /// that an untrusted process holds the name (warn, operate locally); [`Error::Busy`],
     /// [`Error::Refused`], [`Error::Incompatible`] and [`Error::Protocol`] mean something
     /// does but cannot be used.
     pub fn connect(endpoint: &Endpoint, options: ClientOptions) -> Result<Client, Error> {
@@ -759,18 +894,7 @@ impl Client {
         let own = sys::own_identity()?;
         loop {
             let (mut pipe, pid, identity) = sys::connect(endpoint.path(), deadline)?;
-            check_peer(&own, &identity, Role::Server).map_err(Error::Refused)?;
-            // The process id could have been reused since the pipe was created; the
-            // pipe's owner and label cannot be forged by another user or a lower level.
-            let object = sys::pipe_identity(&pipe)
-                .ok()
-                .and_then(|sddl| sddl_identity(&sddl))
-                .ok_or_else(|| {
-                    Error::Refused(format!(
-                        "cannot read the owner and integrity label of {endpoint}"
-                    ))
-                })?;
-            check_peer(&own, &object, Role::Pipe).map_err(Error::Refused)?;
+            verify_server(&own, &pipe, pid, &identity, endpoint)?;
             let hello = match conn::client_handshake(&mut pipe, deadline) {
                 Ok(hello) => hello,
                 // Closed before its hello: an overloaded daemon past its busy replies
@@ -782,7 +906,8 @@ impl Client {
                 }
                 Err(Error::Closed) => {
                     return Err(Error::Refused(
-                        "the daemon kept closing the connection before the handshake: it is                          overloaded, or does not accept this process as its user's"
+                        "the daemon kept closing the connection before the handshake: it is \
+                         overloaded, or does not accept this process as its user's"
                             .into(),
                     ));
                 }

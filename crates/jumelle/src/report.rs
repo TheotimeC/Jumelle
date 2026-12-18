@@ -344,31 +344,62 @@ impl fmt::Display for SyncReport {
 }
 
 /// `text` made safe to print on a terminal. Control characters (C0, DEL and C1, which
-/// start escape sequences) and bidirectional formatting characters (which reorder what is
-/// shown) are replaced by `\u{..}`. Use it on anything that may come from the WSL side
-/// before printing it. Applying it twice gives the same result as once.
+/// start escape sequences), format characters (bidirectional controls, which reorder what
+/// is shown; zero-width and invisible characters, which hide text; tag characters) and
+/// the line and paragraph separators are replaced by `\u{..}`. A backslash that starts
+/// `\u{` is written `\u{5c}`, so that text which merely looks like an escape cannot pass
+/// for one: a `\u{1b}` on the screen always stands for a character that was replaced.
+///
+/// Use it on anything that may come from the WSL side, once, before printing it.
+/// Escaping text twice escapes the backslashes of the first pass (`\u{1b}` becomes
+/// `\u{5c}u{1b}`): still safe, but it no longer shows the original text.
 pub fn printable(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(hostile) {
+    if !text.chars().any(hostile) && !text.contains("\\u{") {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if hostile(c) {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if hostile(c) || (c == '\\' && rest[1..].starts_with("u{")) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
         }
+        rest = &rest[c.len_utf8()..];
     }
     Cow::Owned(out)
 }
 
-/// True for the characters [`printable`] replaces: control characters (C0, DEL and C1)
-/// and bidirectional formatting characters.
+/// True for the characters [`printable`] replaces and the safe JSON of `status.json`
+/// escapes: control characters (C0, DEL and C1), the line and paragraph separators
+/// (U+2028, U+2029), and the format characters (Unicode category Cf: bidirectional
+/// controls, zero-width and word-joiner characters, the byte-order mark, invisible
+/// operators, tag characters...).
 pub(crate) fn hostile(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
         )
 }
 
@@ -399,8 +430,42 @@ mod tests {
         assert_eq!(printable("a\x1b]0;pwned\x07b"), r"a\u{1b}]0;pwned\u{7}b");
         assert_eq!(printable("x\u{9b}2Jy\r\n"), r"x\u{9b}2Jy\u{d}\u{a}");
         assert_eq!(printable("evil\u{202e}txt.exe"), r"evil\u{202e}txt.exe");
-        let once = printable("\x1b[31m").into_owned();
-        assert_eq!(printable(&once), once);
+        // Text that is already terminal-safe is left alone, Windows paths included.
+        assert!(matches!(
+            printable(r"C:\Users\me\src\a.rs"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn printable_escapes_invisible_and_separator_characters() {
+        for (raw, shown) in [
+            ("a\u{200b}b", r"a\u{200b}b"),
+            ("a\u{200d}b", r"a\u{200d}b"),
+            ("a\u{2060}b\u{2064}", r"a\u{2060}b\u{2064}"),
+            ("\u{feff}bom", r"\u{feff}bom"),
+            ("mongolian\u{180e}", r"mongolian\u{180e}"),
+            ("soft\u{ad}hyphen", r"soft\u{ad}hyphen"),
+            ("tag\u{e0041}\u{e007f}", r"tag\u{e0041}\u{e007f}"),
+            ("line\u{2028}para\u{2029}", r"line\u{2028}para\u{2029}"),
+            ("iso\u{2066}late\u{2069}", r"iso\u{2066}late\u{2069}"),
+        ] {
+            assert_eq!(printable(raw), shown, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn printable_cannot_be_imitated_by_literal_escapes() {
+        // A name that spells an escape is shown differently from a replaced character.
+        let literal = printable(r"a\u{1b}b").into_owned();
+        let real = printable("a\x1bb").into_owned();
+        assert_eq!(real, r"a\u{1b}b");
+        assert_eq!(literal, r"a\u{5c}u{1b}b");
+        assert_ne!(literal, real);
+        // Escaping twice stays safe; it shows the first escape's text.
+        assert_eq!(printable(&real), r"a\u{5c}u{1b}b");
+        // A backslash that does not start `\u{` is kept.
+        assert_eq!(printable("a\\b\x07"), r"a\b\u{7}");
     }
 
     #[test]

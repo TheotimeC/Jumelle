@@ -81,7 +81,10 @@ use crate::{
     Direction, Side, SkipReason, Skipped, SyncReport,
     apply::{Applied, NOT_EMPTY},
     conflict_rules::Rules,
-    decisions::{Approved, Decisions, FrozenRecord, HeldChange, held_change},
+    decisions::{
+        Approved, Decided, Decisions, FrozenRecord, HeldChange, held_change, lot_pinned,
+        mode_refuses,
+    },
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
     protocol::{DisplaceReply, MoveReply},
@@ -140,6 +143,18 @@ struct Stats {
     frozen: AtomicUsize,
     resolves: AtomicUsize,
     resolves_refused: AtomicUsize,
+    /// `approve <id>` naming a lot that is not the one waiting: refused.
+    approvals_refused: AtomicUsize,
+    /// Frozen conflicts on paths a round could not read, kept by that round.
+    frozen_kept_unreadable: AtomicUsize,
+    /// `approve` of a lot with deletions on a side the round's mode does not write.
+    approvals_refused_mode: AtomicUsize,
+    /// Full rounds in a restricted mode that kept a lot whose other deletions were queued.
+    lots_kept_queued: AtomicUsize,
+    /// `jumelle repair` rounds (every deletion held, the lot pinned).
+    repairs: AtomicUsize,
+    /// Deletions of a pinned lot that a later round held again instead of applying.
+    pinned_kept: AtomicUsize,
     damaged: AtomicUsize,
 }
 
@@ -176,6 +191,12 @@ static STATS: Stats = Stats {
     frozen: AtomicUsize::new(0),
     resolves: AtomicUsize::new(0),
     resolves_refused: AtomicUsize::new(0),
+    approvals_refused: AtomicUsize::new(0),
+    frozen_kept_unreadable: AtomicUsize::new(0),
+    approvals_refused_mode: AtomicUsize::new(0),
+    lots_kept_queued: AtomicUsize::new(0),
+    repairs: AtomicUsize::new(0),
+    pinned_kept: AtomicUsize::new(0),
     damaged: AtomicUsize::new(0),
 };
 
@@ -639,10 +660,15 @@ struct Round {
     scoped: bool,
     /// `jumelle approve` of the held lot.
     approve: bool,
+    /// The lot id `jumelle approve` names (`None`: the held lot's). Another id is refused
+    /// before anything runs, as `Session::approve` does.
+    approve_lot: Option<u64>,
     /// `jumelle resolve <path> --keep <side>`.
     resolve: Option<(String, Side)>,
     /// Some paths may be unreadable to the scans.
     unreadable: bool,
+    /// `jumelle repair`: every deletion found is held, as a lot only an approval applies.
+    repair: bool,
 }
 
 impl Round {
@@ -654,8 +680,10 @@ impl Round {
             concurrent: false,
             scoped: false,
             approve: false,
+            approve_lot: None,
             resolve: None,
             unreadable: false,
+            repair: false,
         }
     }
 }
@@ -943,6 +971,27 @@ impl World {
 
     fn round(&mut self, rng: &mut Rng, round: Round) -> Result<Actions, String> {
         self.refused = false;
+        if round.approve
+            && let Some(named) = round.approve_lot
+            && let Err(why) = self.decisions.waiting_lot(named)
+        {
+            // Refused before any scan, with the session's own rule: nothing changes.
+            count(&STATS.approvals_refused, 1);
+            self.refused = true;
+            self.log.push(format!("approve {named}: refused ({why})"));
+            return Ok(Actions::default());
+        }
+        if round.approve
+            && let Some(held) = &self.decisions.held
+            && let Some(why) = mode_refuses(held, round.direction)
+        {
+            // Refused before any scan, as `Session::approve` does: nothing changes.
+            count(&STATS.approvals_refused_mode, 1);
+            self.refused = true;
+            self.log.push(format!("approve: refused ({why})"));
+            return Ok(Actions::default());
+        }
+        let lot_before = self.decisions.held.clone();
         let resolving = round.resolve.as_ref().map(|(path, keep)| {
             let record = self.decisions.frozen.get(path).cloned();
             (path.clone(), *keep, record)
@@ -966,10 +1015,14 @@ impl World {
         // Paths a scan could not read, held at their agreed entry on both sides as the
         // controller does (`hold_unreadable`).
         let unreadable = if round.unreadable {
-            self.unreadable(rng, [(&wf, &wd), (&lf, &ld)])
+            self.unreadable(rng, [(&wf, &wd), (&lf, &ld)], resolving.is_none())
         } else {
             Vec::new()
         };
+        // The frozen records of paths the scans cannot read: the round must keep them.
+        let frozen_unread: Vec<FrozenRecord> = (unreadable.iter())
+            .filter_map(|p| self.decisions.frozen.get(p).cloned())
+            .collect();
         if !unreadable.is_empty() {
             count(&STATS.unreadable, 1);
             self.log.push(format!("  unreadable {unreadable:?}"));
@@ -1057,6 +1110,10 @@ impl World {
         if approved.is_some() {
             count(&STATS.approvals, 1);
         }
+        let pinned: Option<Approved> = self.decisions.held.as_ref().and_then(|h| h.pinned());
+        if round.repair {
+            count(&STATS.repairs, 1);
+        }
         let inputs = Inputs {
             agreed: agreed.as_ref(),
             windows: SideView {
@@ -1071,12 +1128,50 @@ impl World {
             rules: &rules,
             only,
             approved: approved.as_ref(),
+            pinned: pinned.as_ref(),
             protection: &protection,
             scope: scope.as_ref(),
-            mass: self.mass,
+            mass: if round.repair {
+                MassDelete {
+                    count: 0,
+                    fraction: 0.0,
+                }
+            } else {
+                self.mass
+            },
             allow_mass_delete: round.allow,
         };
         let mut actions = reconcile(&inputs);
+        // A deletion `jumelle repair` held is applied by an approval (or the option) only:
+        // while both sides hold what they held then, a round keeps it, whatever the
+        // threshold (a normal round would apply those below it).
+        if let Some(pinned) = &pinned
+            && approved.is_none()
+            && !round.allow
+        {
+            for ((side, path), states) in pinned {
+                let now = [scanned(&wf, &wd, path), scanned(&lf, &ld, path)];
+                if now != *states {
+                    continue;
+                }
+                let (displaced, held_side) = match side {
+                    Side::Windows => (&actions.displace_windows, Side::Windows),
+                    Side::Wsl => (&actions.displace_wsl, Side::Wsl),
+                };
+                if displaced.iter().any(|d| &d.path == path) {
+                    return Err(format!(
+                        "a deletion repair held was applied unapproved: {path} on {side:?}"
+                    ));
+                }
+                if actions
+                    .held
+                    .iter()
+                    .any(|h| h.side == held_side && &h.path == path)
+                {
+                    count(&STATS.pinned_kept, 1);
+                }
+            }
+        }
         count(&STATS.rounds, 1);
         count(&STATS.actions, action_count(&actions));
         count(&STATS.conflicts, actions.conflicts.len());
@@ -1210,7 +1305,13 @@ impl World {
         // The journal, as the controller writes it: recovery, then the intent before any
         // action. A crash may hit any write or fall between any two actions.
         let total = action_count(&actions);
-        let held = held_change(self.decisions.held.as_ref(), &actions.held, scope.is_none());
+        let held = held_change(
+            self.decisions.held.as_ref(),
+            &actions.held,
+            scope.is_none(),
+            round.direction,
+            &actions.queued,
+        );
         if round.crash {
             // Each action, the recovery, intent and commit writes, the progress batches,
             // and the decisions file.
@@ -1350,24 +1451,17 @@ impl World {
             next = Some(n);
         }
         if crash.is_none() {
-            // As the controller does after the commit.
-            let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
-                .map(|f| FrozenRecord {
-                    path: f.path.clone(),
-                    versions: f.versions,
-                    agreed: f.agreed,
-                    rule: rules.label(f.rule),
-                })
-                .collect();
+            // As the controller does after the commit, with the same function.
             let mut d = self.decisions.clone();
             let mut no_lot = false;
             let new_id = || {
                 no_lot = lot.is_none();
                 lot.unwrap_or(0)
             };
-            let changed = d.record(held, &actions.held, new_id, 0, frozen, |path| {
-                scope.as_ref().is_none_or(|s| s.covers(path)) && only.is_none_or(|o| o == path)
-            }) || self.decisions_dirty;
+            let decided = Decided::new(scope.as_ref(), only, unreadable.iter().map(String::as_str));
+            let pinned_now = lot_pinned(self.decisions.held.as_ref(), &actions.held, round.repair);
+            let changed = d.record_round(&rules, &actions, held, new_id, 0, pinned_now, &decided)
+                || self.decisions_dirty;
             if no_lot {
                 return Err("a new held lot without an intent".into());
             }
@@ -1380,6 +1474,42 @@ impl World {
                 }
                 self.decisions = d;
                 self.decisions_dirty = false;
+                for f in &frozen_unread {
+                    if self.decisions.frozen.get(&f.path) != Some(f) {
+                        return Err(format!(
+                            "frozen conflict {} dropped by a round that could not read it: {:?}",
+                            f.path,
+                            self.decisions.frozen.get(&f.path)
+                        ));
+                    }
+                    count(&STATS.frozen_kept_unreadable, 1);
+                }
+                // A restricted mode neither applies nor forgets the lot's deletions on the
+                // side it does not write: while all of them stay queued and the guard held
+                // exactly the rest again, the lot keeps its id for a later approval.
+                if let Some(before) = &lot_before {
+                    let (written, waiting): (Vec<_>, Vec<_>) =
+                        (before.paths.iter()).partition(|p| round.direction.allows(p.side));
+                    let queued = |p: &&crate::decisions::HeldPath| {
+                        actions.queued.contains(&(p.side, p.path.clone()))
+                    };
+                    if scope.is_none()
+                        && !waiting.is_empty()
+                        && waiting.iter().all(queued)
+                        && written.into_iter().eq(actions.held.iter())
+                    {
+                        if self.decisions.held.as_ref().map(|h| h.id) != Some(before.id) {
+                            return Err(format!(
+                                "held lot {} dropped while its deletions were only queued \
+                                 ({:?}): now {:?}",
+                                before.id,
+                                round.direction,
+                                self.decisions.held.as_ref().map(|h| h.id)
+                            ));
+                        }
+                        count(&STATS.lots_kept_queued, 1);
+                    }
+                }
             }
         }
         self.store.disk_mut().crash_in = None;
@@ -1494,10 +1624,36 @@ impl World {
     /// (and what is below them), where both trees hold exactly the agreed state, so that no
     /// action the round plans meets content the scans missed (the controller reports
     /// that case as a failure the model does not reproduce).
-    fn unreadable(&self, rng: &mut Rng, views: [(&Manifest, &BTreeSet<String>); 2]) -> Vec<String> {
+    ///
+    /// With `frozen`, sometimes also the path of a frozen conflict (a hostile peer can
+    /// report any path as unreadable): no action meets it either way, its two versions
+    /// stay where they are, and the round must keep its record.
+    fn unreadable(
+        &self,
+        rng: &mut Rng,
+        views: [(&Manifest, &BTreeSet<String>); 2],
+        frozen: bool,
+    ) -> Vec<String> {
         let Some(agreed) = &self.agreed else {
             return Vec::new();
         };
+        if frozen && rng.chance(60) {
+            // Only where no action can meet the hidden file either: no other path in any
+            // spelling of it or below one (a creation there clashes with the file the
+            // scan missed, which the controller reports as a failure).
+            let clash = |p: &str| {
+                let (k, below) = (fold(p), format!("{}/", fold(p)));
+                (agreed.files.keys().chain(&agreed.dirs))
+                    .chain(views.iter().flat_map(|(f, d)| f.keys().chain(d.iter())))
+                    .any(|q| q != p && (fold(q) == k || fold(q).starts_with(&below)))
+            };
+            let files: Vec<&String> = (self.decisions.frozen.keys())
+                .filter(|p| views.iter().all(|(f, _)| f.contains_key(*p)) && !clash(p))
+                .collect();
+            if let Some(p) = rng.pick(&files) {
+                return vec![p.clone()];
+            }
+        }
         let quiet = |p: &str| {
             let below = |q: &str| p.is_empty() || q == p || under(q, p);
             let all = (agreed.files.keys().chain(&agreed.dirs))
@@ -2344,9 +2500,16 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
                 .damage(&mut rng)
                 .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
         }
-        let direction = match rng.below(10) {
-            0 => Direction::ToWsl,
-            1 => Direction::ToWindows,
+        let restricted = [Direction::ToWsl, Direction::ToWindows, Direction::Neither];
+        let direction = match rng.below(20) {
+            // While a lot waits, often a restricted mode: it must neither apply the lot's
+            // deletions on the side it does not write nor forget them.
+            _ if world.decisions.held.is_some() && rng.chance(35) => {
+                restricted[rng.below(restricted.len())]
+            }
+            0 | 1 => Direction::ToWsl,
+            2 | 3 => Direction::ToWindows,
+            4 => Direction::Neither,
             _ => Direction::Both,
         };
         let mut round = Round {
@@ -2356,18 +2519,50 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             concurrent: rng.chance(10),
             scoped: rng.chance(30),
             approve: false,
+            approve_lot: None,
             resolve: None,
-            unreadable: rng.chance(15),
+            unreadable: rng.chance(if world.decisions.frozen.is_empty() {
+                15
+            } else {
+                40
+            }),
+            repair: false,
         };
         let frozen: Vec<FrozenRecord> = world.decisions.frozen.values().cloned().collect();
         let mut changed_first = false;
-        if world.decisions.held.is_some() && rng.chance(60) {
+        let held_id = world.decisions.held.as_ref().map(|h| h.id);
+        let mut wrong_lot = false;
+        let mut mode_refused = false;
+        if (held_id.is_some() && rng.chance(60)) || rng.chance(1) {
             round.approve = true;
             round.allow = false;
-            world.log.push(format!(
-                "-- approve {:?}",
-                world.decisions.held.as_ref().map(|h| h.id)
-            ));
+            // `jumelle approve <id>`: usually the lot waiting, sometimes an old, a future
+            // or a made-up id, which must be refused.
+            let named = match held_id {
+                Some(id) if rng.chance(80) => id,
+                Some(id) if rng.chance(50) => id.saturating_sub(1 + rng.below(3) as u64),
+                Some(id) => id + 1 + rng.below(3) as u64,
+                None => 1 + rng.below(50) as u64,
+            };
+            wrong_lot = Some(named) != held_id;
+            // A lot with deletions on a side this round's mode does not write is refused
+            // too (the sim's own reading of the rule).
+            mode_refused = !wrong_lot
+                && world
+                    .decisions
+                    .held
+                    .as_ref()
+                    .is_some_and(|h| h.paths.iter().any(|p| !round.direction.allows(p.side)));
+            round.approve_lot = Some(named);
+            world
+                .log
+                .push(format!("-- approve {named} (held {held_id:?})"));
+        } else if rng.chance(4) {
+            // `jumelle repair`: a full round in the mode that holds every deletion.
+            round.repair = true;
+            round.allow = false;
+            round.scoped = false;
+            world.log.push("-- repair".into());
         } else if let Some(record) = rng.pick(&frozen).filter(|_| rng.chance(50)) {
             let path = record.path;
             let mut keep = if rng.chance(50) {
@@ -2397,9 +2592,23 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
                 ..round
             };
         }
+        let approving = round.approve;
         world
             .round(&mut rng, round)
             .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
+        if approving && (wrong_lot || mode_refused) != world.refused {
+            return Err(format!(
+                "approve of a lot {} waiting{} was {}\n{}",
+                if wrong_lot { "not" } else { "that is" },
+                if mode_refused {
+                    ", on a side the mode does not write,"
+                } else {
+                    ""
+                },
+                if world.refused { "refused" } else { "run" },
+                world.log.join("\n")
+            ));
+        }
         if changed_first && !world.refused {
             return Err(format!(
                 "a resolve applied although the conflict changed\n{}",
@@ -2435,6 +2644,32 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     }
     let s = &STATS;
     let n = |c: &AtomicUsize| c.load(Relaxed);
+    // Coverage floors: a generator change must not make the decision checks vacuous.
+    // (Counters are shared by the tests of this file, so only lower bounds hold.)
+    if seeds.end - seeds.start >= 100 {
+        for (what, c) in [
+            ("lots held", &s.lots_held),
+            ("approvals", &s.approvals),
+            ("approvals refused (wrong lot id)", &s.approvals_refused),
+            ("approvals refused (mode)", &s.approvals_refused_mode),
+            ("lots kept while queued", &s.lots_kept_queued),
+            ("repairs", &s.repairs),
+            ("repair-held deletions kept", &s.pinned_kept),
+            ("frozen conflicts", &s.frozen),
+            ("resolves", &s.resolves),
+            ("resolves refused", &s.resolves_refused),
+            ("rounds with unreadable paths", &s.unreadable),
+            (
+                "frozen records kept while unreadable",
+                &s.frozen_kept_unreadable,
+            ),
+        ] {
+            assert!(
+                n(c) > 0,
+                "the simulation exercised no {what}: the check is vacuous"
+            );
+        }
+    }
     eprintln!(
         "reconcile sim: {} rounds ({} compared with plan), {} actions, {} trashed, \
          {} to conflicts, {} moves, {} folder removals, {} conflicts, {} held by the mass guard, \
@@ -2443,8 +2678,10 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          by {} rounds with unreadable paths, \
          {} progress records ({} by the timer), {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
-         ({} deletions approved), {} frozen conflicts, {} resolves ({} refused as changed), \
-         {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
+         ({} deletions approved, {} refused as naming another lot, {} by the mode), \
+         {} lots kept while a restricted mode queued them, {} repairs ({} held deletions \
+         kept unapproved), {} frozen conflicts \
+         ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
          unexpected), {} crashes checked against the trees",
         n(&s.rounds),
         n(&s.first_sync_compared),
@@ -2472,7 +2709,13 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.lots_held),
         n(&s.approvals),
         n(&s.approved_deletions),
+        n(&s.approvals_refused),
+        n(&s.approvals_refused_mode),
+        n(&s.lots_kept_queued),
+        n(&s.repairs),
+        n(&s.pinned_kept),
         n(&s.frozen),
+        n(&s.frozen_kept_unreadable),
         n(&s.resolves),
         n(&s.resolves_refused),
         n(&s.damaged),
@@ -2710,6 +2953,11 @@ fn run_mode_seed(seed: u64, steps: usize) -> Result<(), String> {
         // A crashed round is recovered by the next full one; open lots survive the scoped
         // rounds in between (ADR 0016, review fixes).
         mode_round(&mut world, &mut rng, direction, round).map_err(|e| fail(&world, e))?;
+        // A trigger narrower than the mode (pull-now in two-way) is followed at once by a
+        // full round in the mode, as the engine does (`Run::execute`).
+        if full && !mode.within(direction) {
+            widened = true;
+        }
         check_quiescent(&world, &mut rng)?;
         if rng.chance(30) {
             let restricted = MODES[1 + rng.below(3)];
@@ -2742,6 +2990,20 @@ fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     }
     let s = &MODE_STATS;
     let n = |c: &AtomicUsize| c.load(Relaxed);
+    if seeds.end - seeds.start >= 100 {
+        for (what, c) in [
+            ("rounds in a mode", &s.rounds),
+            ("mode switches", &s.switches),
+            ("triggers", &s.triggers),
+            ("queue checks", &s.queue_checks),
+            ("queued paths", &s.queued_paths),
+        ] {
+            assert!(
+                n(c) > 0,
+                "the mode simulation exercised no {what}: the check is vacuous"
+            );
+        }
+    }
     eprintln!(
         "mode sim: {} rounds in a mode ({} total with the convergence checks), {} mode \
          switches, {} triggers, {} queue checks, {} paths queued",

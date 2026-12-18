@@ -17,7 +17,10 @@ use jumelle::{
     Command, CommandError, Control, Mode, Session, Side, SyncOptions, SyncReport, WatchEvent,
     ipc::{self, ClientInfo, ExitClass, Handler, Keep, Reply, ReplyKind, Request, ServerEvent},
     printable,
-    status::{Reporter, Status, Timestamp, is_lost_connection, process_alive, read_status},
+    status::{
+        OfflineReason, Reporter, Status, Timestamp, is_lost_connection, observe, process_alive,
+        read_status,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,8 +45,13 @@ pub const ENDPOINT_ENV: &str = "JUMELLE_DAEMON_ENDPOINT";
 /// The daemon log is rotated above this size; this many old files are kept.
 const LOG_MAX: u64 = 1 << 20;
 const LOG_KEEP: usize = 3;
-/// After a take-over, the daemon waits this long before trying the pair again.
-const HOLD_OFF: Duration = Duration::from_secs(10);
+/// After a take-over, the daemon waits for the foreground run to own the pair (its
+/// status.json names a live process) and then to end. A run that does not show up in
+/// this long (it failed, or keeps no status) gives the pair back to the daemon. Long
+/// enough for a cold WSL start and a first full scan before the pair is locked.
+const HOLD_OFF: Duration = Duration::from_secs(120);
+/// How often the daemon looks for the foreground run while it waits.
+const OWNER_POLL: Duration = Duration::from_millis(250);
 /// First and longest delay before restarting a session that stopped unexpectedly.
 const RESTART_BASE: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
@@ -98,7 +106,7 @@ fn ipc_error(e: ipc::Error) -> io::Error {
     let kind = match &e {
         ipc::Error::NoDaemon { .. } => io::ErrorKind::NotFound,
         ipc::Error::TimedOut(_) => io::ErrorKind::TimedOut,
-        ipc::Error::Refused(_) => io::ErrorKind::PermissionDenied,
+        ipc::Error::Refused(_) | ipc::Error::Squatted { .. } => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::Other,
     };
     let text = match &e {
@@ -127,9 +135,24 @@ pub fn client(reply_timeout: Duration, skew: bool) -> io::Result<Option<ipc::Cli
     };
     match ipc::Client::connect(&endpoint, options) {
         Ok(c) => Ok(Some(c)),
-        Err(e) if e.is_no_daemon() => Ok(None),
-        Err(e) => Err(ipc_error(e)),
+        Err(e) => without_daemon(e, &mut io::stderr()),
     }
+}
+
+/// What a failed connection means for a command: `Ok(None)` to work locally (no daemon,
+/// or an untrusted process holding its name, after a warning on `warn`), an error
+/// otherwise.
+fn without_daemon<T>(e: ipc::Error, warn: &mut dyn io::Write) -> io::Result<Option<T>> {
+    if e.is_no_daemon() {
+        return Ok(None);
+    }
+    // Nothing was sent to the squatter, and the work does not need a daemon: the pair
+    // lock keeps one owner per pair.
+    if e.is_squatted() {
+        let _ = writeln!(warn, "warning: {e}; working without the daemon");
+        return Ok(None);
+    }
+    Err(ipc_error(e))
 }
 
 /// Sends one request; a transport error is an error, a reply is a reply.
@@ -262,7 +285,18 @@ fn stop(args: &DaemonArgs) -> io::Result<u8> {
             }
         }
     }
-    Ok(reply.exit.code())
+    Ok(stop_exit(&reply))
+}
+
+/// The exit code of a reply that stopped sessions: the worst of their final flushes (0
+/// converged, 1 paths may remain unpublished, 2 a flush failed), or the reply's own.
+pub fn stop_exit(reply: &Reply) -> u8 {
+    let own = reply.exit.code();
+    reply
+        .body_as::<StopBody>()
+        .ok()
+        .and_then(|b| b.sessions.iter().map(|s| s.exit.min(2)).max())
+        .map_or(own, |worst| worst.max(own))
 }
 
 fn status(args: &DaemonArgs) -> io::Result<u8> {
@@ -437,12 +471,66 @@ pub fn wsl_connector() -> Connector {
     })
 }
 
+/// What the pair's `status.json` says of a foreground run since a take-over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Foreground {
+    /// No run has reported since.
+    NotSeen,
+    /// A live process runs the pair (its pid).
+    Running(u32),
+    /// A run that started reporting since has stopped (or died: its heartbeat is stale).
+    Ended,
+}
+
+/// How the daemon sees a foreground run after a take-over at the given time:
+/// [`foreground`] (tests use their own).
+pub type OwnerProbe = Arc<dyn Fn(&Resolved, Timestamp) -> Foreground + Send + Sync>;
+
+/// [`Foreground`] from the pair's `status.json`.
+fn foreground(r: &Resolved, since: Timestamp) -> Foreground {
+    let Some(status) = r
+        .state_dir
+        .as_ref()
+        .and_then(|dir| r.pair.status_file(dir).ok())
+        .and_then(|file| read_status(&file).ok())
+    else {
+        return Foreground::NotSeen;
+    };
+    foreground_of(&status, Timestamp::now(), process_alive(status.pid), since)
+}
+
+/// [`Foreground`] from a status read at `now`. A run that came and went between two looks
+/// is told by its `started`, later than the take-over (both are this machine's clock).
+fn foreground_of(
+    status: &Status,
+    now: Timestamp,
+    alive: Option<bool>,
+    since: Timestamp,
+) -> Foreground {
+    match live_owner(status, now, alive) {
+        Some(pid) => Foreground::Running(pid),
+        None if status.pid != std::process::id() && status.started >= since => Foreground::Ended,
+        None => Foreground::NotSeen,
+    }
+}
+
 /// The pid of another live process whose status.json says it runs this pair.
 fn foreign_owner(r: &Resolved) -> Option<u32> {
     let dir = r.state_dir.as_ref()?;
     let status = read_status(&r.pair.status_file(dir).ok()?).ok()?;
-    (status.running && status.pid != std::process::id() && process_alive(status.pid) == Some(true))
-        .then_some(status.pid)
+    live_owner(&status, Timestamp::now(), process_alive(status.pid))
+}
+
+/// The owner a status.json names, if it is another process that is alive (`alive`) and
+/// still keeps the file's heartbeat fresh. A stale heartbeat means its writer died without
+/// saying so (a logoff, a crash) and its pid may have been reused by another program: not
+/// an owner. This only spares starting a peer; the pair lock decides when connecting.
+fn live_owner(status: &Status, now: Timestamp, alive: Option<bool>) -> Option<u32> {
+    if !status.running || status.pid == std::process::id() || alive != Some(true) {
+        return None;
+    }
+    let seen = observe(status, now, alive);
+    (seen.offline != Some(OfflineReason::StaleHeartbeat)).then_some(status.pid)
 }
 
 /// The daemon log, rotated by size.
@@ -526,8 +614,13 @@ pub struct Host {
     connector: Connector,
     log: Arc<Log>,
     stopping: AtomicBool,
-    /// How long a session released by `take-over` waits before trying to sync again.
+    /// Longest wait of a session released by `take-over` for the foreground run to own
+    /// the pair.
     hold_off: Duration,
+    owner: OwnerProbe,
+    /// Held across a change to what is hosted that spans several steps (add, remove,
+    /// take-over), so two of them never interleave. Taken before `registry`.
+    changes: Mutex<()>,
 }
 
 impl Host {
@@ -540,6 +633,8 @@ impl Host {
             log,
             stopping: AtomicBool::new(false),
             hold_off: HOLD_OFF,
+            owner: Arc::new(foreground),
+            changes: Mutex::new(()),
         }
     }
 
@@ -550,12 +645,24 @@ impl Host {
         self
     }
 
+    /// With another way to see a foreground run (tests).
+    #[cfg(test)]
+    pub fn with_owner(mut self, owner: OwnerProbe) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    fn changes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Hosted>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Hosts every registered session.
+    /// Hosts every registered session (those not hosted yet).
     pub fn load(&self) -> io::Result<()> {
+        let _changes = self.changes();
         let registry = Registry::load(&self.registry_path)?;
         for entry in registry.sessions {
             self.host(&entry.name, entry.config, None);
@@ -563,12 +670,27 @@ impl Host {
         Ok(())
     }
 
-    /// Starts hosting `name` (after `hold_off`, if given).
-    fn host(&self, name: &str, config: PathBuf, hold_off: Option<Duration>) {
-        self.host_in(name, config, hold_off, None);
+    /// Starts hosting `name` (once a foreground run is done with it, given `hold_off`).
+    fn host(&self, name: &str, config: PathBuf, hold_off: Option<Duration>) -> bool {
+        self.host_in(name, config, hold_off, None)
     }
 
-    fn host_in(&self, name: &str, config: PathBuf, hold_off: Option<Duration>, mode: Option<Mode>) {
+    /// Starts hosting `name`; false, hosting nothing, when a session of that name is
+    /// hosted already or the daemon is stopping.
+    fn host_in(
+        &self,
+        name: &str,
+        config: PathBuf,
+        hold_off: Option<Duration>,
+        mode: Option<Mode>,
+    ) -> bool {
+        let key = name.to_ascii_lowercase();
+        // Under the lock `stop_all` takes after it sets `stopping`: a session is either
+        // inserted before and stopped by it, or not hosted at all.
+        let mut sessions = self.sessions();
+        if self.stopping.load(Ordering::SeqCst) || sessions.contains_key(&key) {
+            return false;
+        }
         let control = Control::new(mode.unwrap_or_default());
         let (wake, woken) = mpsc::channel();
         let mut hosted = Hosted {
@@ -591,6 +713,8 @@ impl Host {
             note: hosted.note.clone(),
             last: hosted.last.clone(),
             connector: self.connector.clone(),
+            owner: self.owner.clone(),
+            registry_path: self.registry_path.clone(),
             log: self.log.clone(),
             keep_mode: mode.is_some(),
         };
@@ -606,8 +730,10 @@ impl Host {
                     format!("error: cannot start a thread: {e}");
             }
         }
-        self.sessions().insert(name.to_ascii_lowercase(), hosted);
+        sessions.insert(key, hosted);
+        drop(sessions);
         self.log.line(name, "hosted");
+        true
     }
 
     /// Stops hosting `name` with a final flush; returns its outcome.
@@ -729,6 +855,26 @@ impl Host {
         Ok(entry)
     }
 
+    /// Refuses a session config the WSL side could rewrite ([`registry::check_placement`]).
+    fn check_placement(
+        &self,
+        name: &str,
+        config: &Path,
+        windows_root: Option<&Path>,
+    ) -> Result<(), registry::RegistryError> {
+        check_placement_in(&self.registry_path, name, config, windows_root)
+    }
+
+    /// The config the registry lists for `name`, if it lists it.
+    fn registered(&self, name: &str) -> Result<Option<PathBuf>, registry::RegistryError> {
+        let _guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Registry::load(&self.registry_path)?
+            .sessions
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.config))
+    }
+
     fn registry_remove(&self, name: &str) -> Result<registry::Entry, Reply> {
         let _guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut registry = Registry::load(&self.registry_path).map_err(refused)?;
@@ -741,6 +887,21 @@ impl Host {
         registry.save(&self.registry_path).map_err(failed)?;
         Ok(entry)
     }
+}
+
+fn check_placement_in(
+    registry_path: &Path,
+    name: &str,
+    config: &Path,
+    windows_root: Option<&Path>,
+) -> Result<(), registry::RegistryError> {
+    let registry = Registry::load(registry_path)?;
+    registry::check_placement(
+        name,
+        config,
+        windows_root,
+        &registry::placed(&registry, name),
+    )
 }
 
 fn refused(e: impl std::fmt::Display) -> Reply {
@@ -769,18 +930,19 @@ fn describe_final(result: &io::Result<Option<SyncReport>>) -> String {
     match result {
         Ok(Some(r)) if r.is_converged() => format!("stopped after a final flush: {r}"),
         Ok(Some(r)) => format!("stopped; paths remain unpublished: {r}"),
-        Ok(None) => "stopped".into(),
+        Ok(None) => "stopped; no final flush ran (paths may remain unpublished)".into(),
         Err(e) => format!("stopped without a final flush: {e}"),
     }
 }
 
 /// The exit code of a final flush: 0 converged, 1 paths may remain unpublished (not
-/// converged, or no connection to flush over), 2 a failed flush.
+/// converged, no connection to flush over, or no flush ran: the session was waiting or
+/// restarting), 2 a failed flush.
 pub fn final_exit(result: &io::Result<Option<SyncReport>>) -> u8 {
     match result {
         Ok(Some(r)) if r.is_converged() => 0,
         Ok(Some(_)) => 1,
-        Ok(None) => 0,
+        Ok(None) => 1,
         Err(e) if e.kind() == io::ErrorKind::NotConnected || is_lost_connection(e) => 1,
         Err(_) => 2,
     }
@@ -809,6 +971,9 @@ struct Worker {
     note: Note,
     last: Arc<Mutex<Option<io::Result<Option<SyncReport>>>>>,
     connector: Connector,
+    owner: OwnerProbe,
+    /// Checked again before every start: a config WSL could rewrite is not loaded.
+    registry_path: PathBuf,
     log: Arc<Log>,
     /// The mode was set at runtime: keep it over the config's.
     keep_mode: bool,
@@ -824,10 +989,67 @@ impl Worker {
         let _ = woken.recv_timeout(d);
     }
 
+    /// After a take-over (at `since`): waits until the foreground run owns the pair and
+    /// then until it ended, or `longest` if it never shows up. Starting the daemon's peer
+    /// as soon as a fixed delay ran out would race a foreground run that is still starting
+    /// (a cold WSL, a first scan) and take the pair from it.
+    fn wait_for_foreground(
+        &self,
+        r: &Resolved,
+        since: Timestamp,
+        woken: &mpsc::Receiver<()>,
+        longest: Duration,
+    ) {
+        self.set_note(format!(
+            "{} (taken over by a foreground run)",
+            crate::route::WAITING
+        ));
+        let started = Instant::now();
+        let mut seen = false;
+        while !self.control.is_stopped() {
+            match (self.owner)(r, since) {
+                Foreground::Running(pid) if !seen => {
+                    seen = true;
+                    self.log.line(
+                        &self.name,
+                        &format!("the foreground run (pid {pid}) owns the pair"),
+                    );
+                }
+                Foreground::Running(_) => {}
+                Foreground::Ended => {
+                    self.log.line(&self.name, "the foreground run ended");
+                    return;
+                }
+                Foreground::NotSeen if seen => {
+                    self.log.line(&self.name, "the foreground run ended");
+                    return;
+                }
+                Foreground::NotSeen if started.elapsed() >= longest => {
+                    self.log.line(
+                        &self.name,
+                        "no foreground run took the pair in time: syncing it again",
+                    );
+                    return;
+                }
+                Foreground::NotSeen => {}
+            }
+            match woken.recv_timeout(OWNER_POLL) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // A stop, or the host dropped the session.
+                _ => return,
+            }
+        }
+    }
+
     fn run(self, woken: &mpsc::Receiver<()>, hold_off: Option<Duration>) {
-        if let Some(d) = hold_off {
-            self.set_note("waiting (taken over by a foreground run)");
-            self.pause(woken, d);
+        // Taken before the take-over's reply goes out: a foreground run starts after it.
+        let since = Timestamp::now();
+        let mut hold_off = hold_off;
+        if hold_off.is_some() {
+            self.set_note(format!(
+                "{} (taken over by a foreground run)",
+                crate::route::WAITING
+            ));
         }
         let mut delay = RESTART_BASE;
         let mut first = true;
@@ -845,6 +1067,20 @@ impl Worker {
                     continue;
                 }
             };
+            if let Err(e) = check_placement_in(&self.registry_path, &self.name, &self.config, None)
+            {
+                self.log.line(&self.name, &format!("not started: {e}"));
+                self.set_note(format!("error: {e}"));
+                self.pause(woken, delay);
+                delay = (delay * 2).min(RESTART_MAX);
+                continue;
+            }
+            if let Some(longest) = hold_off.take() {
+                self.wait_for_foreground(&r, since, woken, longest);
+                if self.control.is_stopped() {
+                    break;
+                }
+            }
             if first && !self.keep_mode {
                 self.control.set_mode(r.mode);
             }
@@ -979,7 +1215,10 @@ fn report_reply(name: &str, mode: Mode, result: Result<SyncReport, CommandError>
         Err(CommandError::TimedOut) => Reply::new(
             ExitClass::Pending,
             ReplyKind::Timeout,
-            format!("{name}: no answer in time; the round may still run"),
+            format!(
+                "{name}: no answer in time; the request was dropped if it had not started, \
+                 and finishes if it had"
+            ),
         ),
         Err(CommandError::Offline) => Reply::error(
             ReplyKind::Failed,
@@ -1043,10 +1282,18 @@ impl Daemon {
             ));
         }
         // The config must describe a whole pair on its own: the daemon has no flags.
-        if let Err(e) = config::resolve(&SyncArgs {
+        let r = match config::resolve(&SyncArgs {
             config: Some(config.clone()),
             ..SyncArgs::default()
         }) {
+            Ok(r) => r,
+            Err(e) => return refused(e),
+        };
+        let _changes = self.host.changes();
+        if let Err(e) = self
+            .host
+            .check_placement(name, &config, Some(&r.pair.windows_root))
+        {
             return refused(e);
         }
         if self.host.pick(Some(name)).is_ok() {
@@ -1056,12 +1303,18 @@ impl Daemon {
             Ok(entry) => entry,
             Err(reply) => return reply,
         };
-        self.host.host(&entry.name, entry.config.clone(), None);
+        if !self.host.host(&entry.name, entry.config.clone(), None) {
+            return Reply::error(
+                ReplyKind::ShuttingDown,
+                format!("session {} added; the daemon is stopping", entry.name),
+            );
+        }
         Reply::ok(format!("session {} added and started", entry.name))
             .with_body(&serde_json::json!({ "session": entry }))
     }
 
     fn session_remove(&self, name: &str) -> Reply {
+        let _changes = self.host.changes();
         let entry = match self.host.registry_remove(name) {
             Ok(entry) => entry,
             Err(reply) => return reply,
@@ -1077,12 +1330,16 @@ impl Daemon {
                 .map(|s| format!(": {}", s.message))
                 .unwrap_or_default()
         );
-        Reply::new(exit_class(exit.min(1)), kind_of(exit), message).with_body(&StopBody {
+        // The removal succeeded: the reply is at worst pending; the flush's own code (2 a
+        // failed flush) is in the body, and `jumelle session remove` exits with it.
+        Reply::new(exit_class(exit.min(1)), kind_of(exit.min(1)), message).with_body(&StopBody {
             sessions: stopped.into_iter().collect(),
         })
     }
 
     fn take_over(&self, name: &str) -> Reply {
+        // One change: a `session remove` waits for it, and finds the session hosted again.
+        let _changes = self.host.changes();
         let mode = match self.host.pick(Some(name)) {
             Ok((_, control)) => control.mode(),
             Err(reply) => return reply,
@@ -1090,18 +1347,25 @@ impl Daemon {
         let Some((hosted, result)) = self.host.unhost(name) else {
             return Reply::error(ReplyKind::UnknownSession, "no such session");
         };
-        // Hosted again later: it waits while the foreground run owns the pair.
-        if !self.host.stopping.load(Ordering::SeqCst) {
-            self.host.host_in(
-                &hosted.name,
-                hosted.config.clone(),
-                Some(self.host.hold_off),
-                Some(mode),
-            );
+        // Hosted again, as registered: it waits while the foreground run owns the pair.
+        // A session the registry no longer lists stays released.
+        let registered = match self.host.registered(&hosted.name) {
+            Ok(config) => config,
+            Err(e) => {
+                self.host.log.line(
+                    &hosted.name,
+                    &format!("registry: {e}; hosted again as it was"),
+                );
+                Some(hosted.config.clone())
+            }
+        };
+        if let Some(config) = registered {
+            self.host
+                .host_in(&hosted.name, config, Some(self.host.hold_off), Some(mode));
         }
         let s = stopped(&hosted.name, &result);
         let message = format!("session {} released: {}", hosted.name, s.message);
-        Reply::new(exit_class(s.exit.min(1)), kind_of(s.exit), message)
+        Reply::new(exit_class(s.exit.min(1)), kind_of(s.exit.min(1)), message)
             .with_body(&StopBody { sessions: vec![s] })
     }
 
@@ -1110,10 +1374,12 @@ impl Daemon {
         let worst = body.sessions.iter().map(|s| s.exit).max().unwrap_or(0);
         let message = match worst {
             0 => "the daemon stopped; every session converged".to_owned(),
-            _ => "the daemon stopped; paths may remain unpublished".to_owned(),
+            1 => "the daemon stopped; paths may remain unpublished".to_owned(),
+            _ => "the daemon stopped; a final flush failed".to_owned(),
         };
         self.host.log.line("daemon", &message);
-        // Never a failure reply: the server only stops after a successful `stop`.
+        // Never a failure reply: the server only stops after a successful `stop`. Each
+        // session's code is in the body; `jumelle daemon stop` exits with the worst.
         Reply::new(exit_class(worst.min(1)), kind_of(worst.min(1)), message).with_body(&body)
     }
 }
@@ -1204,6 +1470,10 @@ fn serve() -> io::Result<u8> {
     let endpoint = endpoint().map_err(ipc_error)?;
     let server = match ipc::Server::bind(&endpoint, ipc::ServerOptions::default()) {
         Ok(s) => s,
+        Err(e @ ipc::Error::Squatted { .. }) => {
+            log.line("daemon", &format!("cannot listen: {e}"));
+            return Err(ipc_error(e));
+        }
         Err(ipc::Error::AddrInUse { .. }) => {
             log.line("daemon", "another daemon already runs for this user");
             return Err(io::Error::new(

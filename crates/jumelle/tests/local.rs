@@ -1088,6 +1088,109 @@ fn a_held_lot_is_approved_in_a_later_session() -> io::Result<()> {
 }
 
 #[test]
+fn a_frozen_conflict_survives_rounds_that_cannot_read_its_path() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || {
+        SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .conflicts(ConflictPolicy::Freeze)
+            .max_file_size(64)
+    };
+    p.write(Side::Windows, "clash", b"agreed");
+    let mut c = p.connect(options())?;
+    c.sync()?;
+    p.write(Side::Windows, "clash", b"windows edit");
+    p.write(Side::Wsl, "clash", b"wsl edit");
+    assert_eq!(c.sync()?.conflicts, ["clash"]);
+    let frozen = |c: &mut Connected| -> Vec<String> {
+        let pending = c.session.as_mut().unwrap().pending_decisions();
+        pending.frozen.iter().map(|f| f.path.clone()).collect()
+    };
+    assert_eq!(frozen(&mut c), ["clash"]);
+    // WSL's version can no longer be read (too large): the round skips the path and
+    // does not decide it, so its record stays, in this session and the next.
+    p.write(Side::Wsl, "clash", &[b'x'; 100]);
+    let r = c.sync()?;
+    assert!(
+        r.skipped
+            .iter()
+            .any(|s| s.path == "clash" && s.reason == SkipReason::TooLarge),
+        "{r:?}"
+    );
+    assert_eq!(frozen(&mut c), ["clash"]);
+    drop(c);
+    let mut c = p.connect(options())?;
+    assert_eq!(frozen(&mut c), ["clash"]);
+    // Readable again: the round decides it anew.
+    p.write(Side::Wsl, "clash", b"windows edit");
+    assert!(c.sync()?.is_converged());
+    assert!(frozen(&mut c).is_empty());
+    Ok(())
+}
+
+#[test]
+fn lot_ids_never_go_backwards_when_the_state_folder_is_dropped() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let guarded = SyncOptions::default().mass_delete(2, 0.0);
+    for i in 0..8 {
+        p.write(Side::Windows, &format!("f{i}"), b"x");
+    }
+    let mut c = p.connect(guarded.clone().state_dir(Some(state.clone())))?;
+    for _ in 0..3 {
+        c.sync()?;
+    }
+    for i in 0..3 {
+        fs::remove_file(p.path(Side::Wsl, &format!("f{i}")))?;
+    }
+    let saved = c.sync()?.held_lot.expect("a held lot");
+    assert!(saved > 1, "journal lots number every round: {saved}");
+    // Without a state folder, ids come from memory: they continue after the last one.
+    c.session.as_mut().unwrap().set_options(guarded.clone());
+    fs::remove_file(p.path(Side::Wsl, "f3"))?;
+    let memory = c.sync()?.held_lot.expect("a new held lot");
+    assert!(memory > saved, "{memory} after {saved}");
+    fs::remove_file(p.path(Side::Wsl, "f4"))?;
+    let next = c.sync()?.held_lot.expect("another held lot");
+    assert!(next > memory, "{next} after {memory}");
+    Ok(())
+}
+
+#[test]
+fn deletions_repair_held_wait_for_approval_across_sessions() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let normal = || SyncOptions::default().state_dir(Some(state.clone()));
+    for i in 0..4 {
+        p.write(Side::Windows, &format!("f{i}"), b"x");
+    }
+    p.sync(normal())?;
+    fs::remove_file(p.path(Side::Wsl, "f0"))?;
+    fs::remove_file(p.path(Side::Wsl, "f1"))?;
+    // Repair: every deletion held, whatever the threshold.
+    let r = p.sync(normal().rehash(true).hold_for_approval(true))?;
+    let lot = r.held_lot.expect("repair holds the deletions");
+    assert!(p.path(Side::Windows, "f0").exists());
+    // Normal syncs, in later sessions, under the default threshold: still held.
+    for _ in 0..2 {
+        let r = p.sync(normal())?;
+        assert!(deleted(&r).is_empty(), "{r:?}");
+        assert_eq!(r.held_lot, Some(lot), "the same lot waits");
+    }
+    // A deletion made after the repair is not repair-held: it is applied.
+    fs::remove_file(p.path(Side::Wsl, "f2"))?;
+    let r = p.sync(normal())?;
+    assert_eq!(deleted(&r), [("f2", Side::Windows)], "{r:?}");
+    let lot = r.held_lot.expect("the repaired deletions still wait");
+    let mut c = p.connect(normal())?;
+    let r = c.session.as_mut().unwrap().approve(lot)?;
+    assert_eq!(r.deleted_windows, 2, "{r:?}");
+    assert!(!p.path(Side::Windows, "f0").exists());
+    Ok(())
+}
+
+#[test]
 fn the_agreed_state_persists_across_sessions() -> io::Result<()> {
     let p = Pair::new();
     let state = p._tmp.path().join("state");
@@ -2160,6 +2263,8 @@ mod reported {
         let p = Pair::new();
         p.write(Side::Wsl, "evil\x1b]0;pwned\x07\u{202e}", b"x");
         p.write(Side::Wsl, "a:b", b"x");
+        // Invisible, separator and tag characters, in a name Windows refuses (`:`).
+        p.write(Side::Wsl, "zw\u{200b}\u{2028}\u{feff}\u{e0041}:x", b"x");
         let (s, events, _) = reported(&p, SyncOptions::default(), 1)?;
         assert_eq!(s.state, State::Pending);
         assert!(
@@ -2174,16 +2279,22 @@ mod reported {
             if name.ends_with(".status.json") || name.ends_with(".events.jsonl") {
                 let text = fs::read_to_string(&path)?;
                 assert!(
-                    !text
-                        .chars()
-                        .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+                    !text.chars().any(|c| (c.is_control() && c != '\n')
+                        || matches!(
+                            c,
+                            '\u{202e}' | '\u{200b}' | '\u{2028}' | '\u{feff}' | '\u{e0041}'
+                        )),
                     "{name}: {text:?}"
                 );
                 assert!(text.contains(r"evil\u001b]0;pwned\u0007\u202e"), "{name}");
+                assert!(
+                    text.contains(r"zw\u200b\u2028\ufeff\udb40\udc41:x"),
+                    "{name}"
+                );
             }
         }
         let blocked = of_kind(&events, "blocked");
-        assert_eq!(blocked.len(), 2);
+        assert_eq!(blocked.len(), 3);
         assert!(blocked.iter().all(|e| e["reason"] == "InvalidName"));
         Ok(())
     }

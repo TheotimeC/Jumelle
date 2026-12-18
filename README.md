@@ -56,6 +56,14 @@ is moved to a trash first.
 C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 ```
 
+> [!IMPORTANT]
+> **Security note: turn WSL interop off where an untrusted agent runs.** By default, any
+> process in a WSL distribution can start Windows programs (`cmd.exe`, `powershell.exe`,
+> `jumelle.exe`) as you, which goes around everything Jumelle checks. In that distribution
+> set `[interop]` `enabled=false` in `/etc/wsl.conf` and run `wsl --terminate <distro>`;
+> do not give the agent root there (or run it in a container). `jumelle doctor` warns
+> while interop is on ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
+
 <div align="center">
 
 | | Jumelle |
@@ -158,14 +166,14 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle status [--json]` | What the running (or last) `sync`/`watch` of the pair reports: state, last round, conflicts, blocked paths, held deletions. Reads a file only. Exit code `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status ([details](#-status-for-uis-and-scripts)). |
 | `jumelle conflicts` | Lists what waits for a decision, from the last sync: conflicts frozen by their policy (both sizes and hashes, the rule) and deletions held by the mass-deletion guard (lot id). Needs no WSL; works while `watch` runs. Exit code `1` if a conflict is frozen. |
 | `jumelle resolve <PATH> --keep alpha\|beta` | Resolves a frozen conflict: keeps the Windows (`alpha`) or WSL (`beta`) version on both sides; the other one goes to `.jumelle/conflicts/` first. Refused (exit code `2`) if either side changed the file since it was reported. |
-| `jumelle approve <LOT-ID>` | Applies the deletions the mass-deletion guard held, by the lot id the sync printed: only those whose files both sides still hold as they were. Refused while the session is `paused`. |
+| `jumelle approve <LOT-ID>` | Applies the deletions the mass-deletion guard held, by the lot id the sync printed: only those whose files both sides still hold as they were. Refused while the session's mode does not write a side the lot deletes on (always while `paused`); the lot waits under its id meanwhile. |
 | `jumelle flush [SESSION]` | A full round now in the session's [mode](#modes), and wait (`--timeout`, default 10 min). Exit codes of `sync`; `1` also when no answer came in time. |
 | `jumelle checkpoint [SESSION]` | A full round in both directions now, whatever the mode, and wait. |
-| `jumelle pull-now [SESSION]` | Brings Windows' changes to WSL now and waits at most `--timeout` (default 15 s): call it before an agent's turn. |
+| `jumelle pull-now [SESSION]` | Brings Windows' changes to WSL now and waits at most `--timeout` (default 15 s; without a daemon, starting WSL and the peer is not counted): call it before an agent's turn. |
 | `jumelle mode [MODE] [SESSION]` | Shows the mode, or changes it in a session the daemon runs: `two-way`, `push-only`, `pull-only`, `paused`. |
 | `jumelle session add\|remove\|list` | Names a `jumelle.toml` as a session for the daemon (`add NAME [--config FILE]`). |
 | `jumelle daemon start\|stop\|status` | The per-user background controller ([details](#-run-in-the-background)). |
-| `jumelle repair` | Hashes every file again on both sides and reconciles them, deleting nothing: deletions it finds are held as a lot for `jumelle approve`. |
+| `jumelle repair` | Hashes every file again on both sides and reconciles them in the pair's mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot for `jumelle approve`, and no later sync applies them unasked, whatever the mass-deletion limit. |
 
 Common flags for `sync`, `run`, `watch`, `repair` and `doctor` (`restore`, `conflicts`,
 `resolve`, `approve`, `status`, `flush`, `checkpoint`, `pull-now` and `mode` take the
@@ -443,7 +451,7 @@ cd C:\work\app; jumelle session add app       # a name for .\jumelle.toml (both 
 jumelle daemon start                            # detached; log in %LOCALAPPDATA%\jumelle\daemon
 jumelle daemon status                           # sessions, their mode and state
 jumelle flush app                               # commands go through the daemon when it runs
-jumelle daemon stop                             # final flush of each session; exit 1 if paths stay unpublished
+jumelle daemon stop                             # final flush of each session; exit 1 if paths stay unpublished, 2 if a flush failed
 ```
 
 - One daemon per Windows user, no admin. It talks to the CLI over a named pipe only your
@@ -566,6 +574,7 @@ figures, caveats and public sources:
 ## 🩺 Troubleshooting
 
 - **`jumelle doctor` first.** It names the failing piece and the fix.
+- **"WSL interop is enabled"** (`jumelle doctor`): see the security note below.
 - **"docker-desktop is Docker Desktop's internal distribution"**: Docker Desktop can
   become the WSL default. Pass `--distro Ubuntu` (or set `distro`) to every command,
   including `install-peer`.

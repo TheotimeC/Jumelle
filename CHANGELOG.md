@@ -70,6 +70,47 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   lot no longer stays listed until the next round.
 - `jumelle daemon start` no longer keeps its caller's output pipe open while the daemon
   runs.
+- A frozen conflict is no longer forgotten by a round that could not read its path (a
+  file too large, locked, or reported unreadable by the peer); it is decided again once
+  the path can be read.
+- `jumelle conflicts` lists what a session would load: after a damaged snapshot or an
+  interrupted `--reset-state`, nothing held or frozen (as a session sees it).
+- Held lot ids issued without a state folder no longer restart below an id issued before
+  the folder was dropped.
+- `<pair>.conflicts.jsonl` is written in time linear in the number of conflicts (it was
+  quadratic: tens of thousands of conflicts decided in one round took minutes), and is
+  rotated by size like `events.jsonl` (above 4 MiB, `<pair>.conflicts.1.jsonl` to `.3`
+  kept).
+- The snapshot and the decisions file of a pair are written through temporary files of
+  their own (`<key>.state.tmp-<pid>`, `<key>.decisions.tmp-<pid>`).
+- `jumelle doctor` and IPC messages no longer contain a run of spaces left by a broken
+  line continuation.
+- `jumelle pull-now` (or `checkpoint`) in a session whose mode is narrower than the
+  trigger's round is followed by a full round in the mode, so changes noticed meanwhile
+  no longer wait for the next event.
+- A `status.json` whose heartbeat stopped (its writer died; its pid may belong to another
+  program now) no longer makes the daemon leave a pair alone as owned by another process.
+- A command the daemon could not start before its caller stopped waiting is dropped
+  (answered as timed out) instead of running later; timed-out requests no longer pile up.
+- After `jumelle run --take-over`, the daemon waits until the foreground run owns the
+  pair and then until it ends (at most 2 minutes if it never takes the pair), instead of
+  trying again after 10 s and taking the pair from a run whose WSL was still starting.
+  A take-over racing `session remove` no longer leaves the removed session hosted, and a
+  session name is never hosted twice.
+- Exit codes match docs/daemon-ipc.md: a final round that failed exits 2 (a peer that
+  could not be reached still exits 1); `daemon stop` and `session remove` exit with the
+  worst final flush (2 if one failed), a session that ran no final flush counting as 1;
+  `jumelle resolve` through the daemon exits 1 when no answer came in time (it exited 0).
+- `jumelle approve` is refused while the session's mode does not write a side the lot
+  deletes on (it applied none of those deletions and looked like success), and a round
+  in such a mode keeps the lot under its id while it only queues those deletions.
+- `jumelle repair` runs in the pair's mode (refused while `paused`), and the deletions it
+  holds stay held by later syncs, whatever their mass-deletion limit, until approved (a
+  normal sync applied those under the limit unasked).
+- `jumelle run NAME` reports a damaged session registry instead of taking NAME for a
+  folder.
+- Without a daemon, the `--timeout` of `pull-now`, `flush` and `checkpoint` counts from
+  the moment WSL and the peer are up (starting them is bounded at 2 minutes on its own).
 
 - Lot ids (journal sequence numbers) are never reused, even after a damaged journal record,
   a gap or an interrupted first sync; numbers above 2^62 read as damage instead of
@@ -91,6 +132,24 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Security
 
+- Terminal output escapes every Unicode format character (zero-width, invisible, tag
+  characters, the byte-order mark, besides the bidirectional controls), the line and
+  paragraph separators, and a backslash that starts `\u{` (shown `\u{5c}`, so a name
+  cannot spell a fake escape). JSON outputs (`status.json`, `events.jsonl`, `--json`,
+  `<pair>.conflicts.jsonl`) escape the same characters.
+- `jumelle status` escapes the details of a damaged `status.json` it quotes in its error.
+- The daemon IPC reports a pipe name held by an untrusted process (`Squatted`, with its
+  pid and integrity level) instead of a misleading "probably running already"; the CLI
+  warns and works locally. A failure to create the next listening instance no longer
+  stops the daemon. A pipe whose only integrity labels are inherit-only is refused.
+- A session's config is refused, when added and before each start, where the WSL side
+  could rewrite it: on a share (`\\wsl$`, `\\wsl.localhost`, any UNC or device path) or
+  inside another registered pair's Windows folder unless it is named `jumelle.toml`; so
+  is a pair whose Windows folder would hold another session's config.
+- `jumelle doctor` warns when WSL interop is enabled in the distribution: a process
+  there can start Windows programs as the user, outside every guard. SPEC §9.1 and the
+  README say to disable it where an untrusted agent runs.
+- `read_events` skips lines over 1 MiB and reads at most 256 MiB of a file.
 - Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec
   vulnerability or unsound advisory, a yanked crate, a licence that is not compatible with
   MIT, or a crate from outside crates.io.

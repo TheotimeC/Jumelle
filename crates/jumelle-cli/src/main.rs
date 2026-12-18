@@ -201,23 +201,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Sync(args) => run_sync(&args),
-        Command::Run(args) => {
-            let mut sync = args.sync.clone();
-            // A first positional that names no session is the Windows folder.
-            let name = match args.name {
-                Some(name) if is_session(&name) => Some(name),
-                Some(folder) => {
-                    sync.linux = sync.windows.take().map(|w| w.display().to_string());
-                    sync.windows = Some(folder.into());
-                    None
-                }
-                None => None,
-            };
-            if name.is_some() {
-                sync.session = name;
-            }
-            run_continuous(&sync, &args.tune, "run", args.take_over)
-        }
+        Command::Run(args) => run_command(&args),
         Command::Watch { sync, tune } => run_continuous(&sync, &tune, "watch", false),
         Command::Flush(args) => route::trigger(route::Trigger::Flush, &args),
         Command::Checkpoint(args) => route::trigger(route::Trigger::Checkpoint, &args),
@@ -245,10 +229,37 @@ fn main() -> ExitCode {
     }
 }
 
-/// True if `name` is a registered session.
-fn is_session(name: &str) -> bool {
-    registry::check_name(name).is_ok()
-        && registry::Registry::load_default().is_ok_and(|r| r.get(name).is_some())
+/// `jumelle run [SESSION]`.
+fn run_command(args: &RunArgs) -> io::Result<u8> {
+    let mut sync = args.sync.clone();
+    // A first positional that names no session is the Windows folder.
+    let name = match &args.name {
+        Some(name) if is_session(name)? => Some(name.clone()),
+        Some(folder) => {
+            sync.linux = sync.windows.take().map(|w| w.display().to_string());
+            sync.windows = Some(folder.into());
+            None
+        }
+        None => None,
+    };
+    if name.is_some() {
+        sync.session = name;
+    }
+    run_continuous(&sync, &args.tune, "run", args.take_over)
+}
+
+/// True if `name` is a registered session. A registry that cannot be read is an error,
+/// never "no such session": the word would otherwise be taken for a folder.
+fn is_session(name: &str) -> io::Result<bool> {
+    if registry::check_name(name).is_err() {
+        return Ok(false);
+    }
+    match registry::Registry::load_default() {
+        Ok(r) => Ok(r.get(name).is_some()),
+        // No folder for Jumelle's files: no session can be registered.
+        Err(registry::RegistryError::NoFolder) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// How a report is printed.

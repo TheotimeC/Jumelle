@@ -26,6 +26,25 @@ struct Engine {
 
 impl Engine {
     fn start(mode: Mode, sync: SyncOptions) -> Self {
+        let mut options = WatchOptions::default();
+        options.events = false;
+        options.poll_interval = Duration::from_secs(3600);
+        options.rescan = None;
+        Self::start_with(mode, sync, options)
+    }
+
+    /// With change events on, but slow to act on them (a long debounce): a round that
+    /// consumes the events decides alone what happens to them.
+    fn start_with_events(mode: Mode) -> Self {
+        let mut options = WatchOptions::default();
+        options.debounce = Duration::from_secs(20);
+        options.max_delay = Duration::from_secs(40);
+        options.poll_interval = Duration::from_secs(3600);
+        options.rescan = None;
+        Self::start_with(mode, SyncOptions::default(), options)
+    }
+
+    fn start_with(mode: Mode, sync: SyncOptions, options: WatchOptions) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let (windows, wsl) = (tmp.path().join("windows"), tmp.path().join("wsl"));
         fs::create_dir(&windows).unwrap();
@@ -42,10 +61,6 @@ impl Engine {
                 Session::from_streams(&windows, from_peer, to_peer, sync.clone())
             }
         };
-        let mut options = WatchOptions::default();
-        options.events = false;
-        options.poll_interval = Duration::from_secs(3600);
-        options.rescan = None;
         let handle = control.clone();
         let thread = std::thread::spawn(move || {
             run(connect, &options, &handle, move |event| {
@@ -139,17 +154,35 @@ fn push_only_queues_windows_changes_until_pull_now_or_checkpoint() {
     write(&e.wsl, "later-wsl", "l2");
     let pull = e.request(Command::PullNow);
     assert_eq!(read(&e.wsl, "from-windows").as_deref(), Some("w"));
-    assert_eq!(read(&e.windows, "later-wsl"), None);
     assert_eq!(queued(&pull), [(Side::Windows, "later-wsl")]);
-
-    let checkpoint = e.request(Command::Checkpoint);
+    // pull-now applied one direction only: a round in the mode (push-only, towards
+    // Windows) follows at once and applies what it queued.
+    e.round(RoundCause::Mode);
     assert_eq!(read(&e.windows, "later-wsl").as_deref(), Some("l2"));
+
+    write(&e.wsl, "last-wsl", "l3");
+    let checkpoint = e.request(Command::Checkpoint);
+    assert_eq!(read(&e.windows, "last-wsl").as_deref(), Some("l3"));
     assert!(checkpoint.queued.is_empty() && checkpoint.is_converged());
     assert_eq!(
         e.control.mode(),
         Mode::PushOnly,
         "triggers do not change the mode"
     );
+}
+
+#[test]
+fn pull_now_in_two_way_is_followed_by_a_round_in_the_mode() {
+    let e = Engine::start_with_events(Mode::TwoWay);
+    write(&e.windows, "from-windows", "w");
+    write(&e.wsl, "from-wsl", "l");
+    // pull-now applies Windows -> WSL only, and consumes the change events of both.
+    let pull = e.request(Command::PullNow);
+    assert_eq!(read(&e.wsl, "from-windows").as_deref(), Some("w"));
+    assert_eq!(queued(&pull), [(Side::Windows, "from-wsl")]);
+    // Two-way applies the rest at once, without waiting for new events or a rescan.
+    e.round(RoundCause::Mode);
+    assert_eq!(read(&e.windows, "from-wsl").as_deref(), Some("l"));
 }
 
 #[test]
@@ -240,8 +273,61 @@ fn resolve_and_approve_run_on_the_session_thread_and_refusals_keep_it_alive() {
     e.control.set_mode(Mode::Paused);
     let paused = e.control.request(Command::Approve { lot }, WAIT);
     assert!(matches!(paused, Err(CommandError::Failed(_))), "{paused:?}");
+    // Pull-only writes WSL only, and the lot deletes on Windows: refused, and a round in
+    // that mode keeps the lot waiting under its id.
+    e.control.set_mode(Mode::PullOnly);
+    let refused = e.control.request(Command::Approve { lot }, WAIT);
+    match &refused {
+        Err(CommandError::Failed(why)) => assert!(why.to_string().contains("on Windows"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let queued = e.request(Command::Flush);
+    assert_eq!(queued.deleted_windows, 0);
+    assert!(e.windows.join("d1").exists());
     e.control.set_mode(Mode::TwoWay);
     let approved = e.request(Command::Approve { lot });
     assert_eq!(approved.deleted_windows, 2);
     assert!(!e.windows.join("d1").exists());
+}
+
+#[test]
+fn a_command_whose_caller_gave_up_is_not_run() {
+    let e = Engine::start(Mode::TwoWay, SyncOptions::default());
+    write(&e.windows, "late", "x");
+    // The caller stops waiting at once: by the time the session thread takes the command,
+    // its deadline has passed, and it is dropped instead of run.
+    let r = e.control.request(Command::Flush, Duration::ZERO);
+    assert!(matches!(r, Err(CommandError::TimedOut)), "{r:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    let rounds: Vec<RoundCause> = e.rounds.try_iter().map(|(c, _)| c).collect();
+    assert!(rounds.is_empty(), "{rounds:?}");
+    assert_eq!(read(&e.wsl, "late"), None);
+    // A command given time runs.
+    let flush = e.request(Command::Flush);
+    assert_eq!(flush.to_wsl, 1);
+}
+
+#[test]
+fn a_final_flush_that_failed_is_not_reported_as_a_lost_peer() {
+    for kind in [
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::NotConnected,
+    ] {
+        let e = not_flushed(&io::Error::new(kind, "x"), true);
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{kind:?}");
+    }
+    // A peer that never started (not jumelle-peer, no distribution): not reachable.
+    let e = not_flushed(&io::Error::new(io::ErrorKind::InvalidData, "bytes"), false);
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+    for kind in [
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Other,
+    ] {
+        let e = not_flushed(&io::Error::new(kind, "the round failed"), true);
+        assert_eq!(e.kind(), kind);
+        assert!(e.to_string().contains("the round failed"), "{e}");
+    }
 }

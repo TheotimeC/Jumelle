@@ -389,6 +389,293 @@ fn take_over_releases_the_pair_and_takes_it_back_afterwards() {
 }
 
 #[test]
+fn after_a_take_over_the_daemon_waits_for_a_slow_foreground_run_to_come_and_go() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inner = connector(&world.state);
+    let counted = calls.clone();
+    // What another process's status.json would say: set while the foreground run owns
+    // the pair. The longest wait is far longer than the test: the daemon must follow the
+    // foreground run, not a delay.
+    let owner = Arc::new(AtomicBool::new(false));
+    let seen = owner.clone();
+    let host = Arc::new(
+        Host::new(
+            world.registry.clone(),
+            Arc::new(move |r: &Resolved, o: SyncOptions| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                inner(r, o)
+            }),
+            Arc::new(Log::open(None)),
+        )
+        .with_hold_off(Duration::from_secs(600))
+        .with_owner(Arc::new(move |_: &Resolved, _| {
+            if seen.load(Ordering::SeqCst) {
+                Foreground::Running(4242)
+            } else {
+                Foreground::NotSeen
+            }
+        })),
+    );
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    let before = calls.load(Ordering::SeqCst);
+
+    // The foreground run takes a while to own the pair (a cold WSL start, a scan).
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "the daemon must not race a foreground run that has not started yet"
+    );
+    assert!(note(&host, "a").starts_with(crate::route::WAITING));
+    owner.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "still owned elsewhere"
+    );
+
+    // Once it has gone, the daemon syncs the pair again.
+    owner.store(false, Ordering::SeqCst);
+    running(&host, "a");
+    assert!(calls.load(Ordering::SeqCst) > before);
+    host.stop_all();
+}
+
+#[test]
+fn a_foreground_run_that_came_and_went_between_two_looks_gives_the_pair_back_at_once() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    // Its status.json, at the daemon's first look: started after the take-over, stopped.
+    let host = Arc::new(
+        Host::new(
+            world.registry.clone(),
+            connector(&world.state),
+            Arc::new(Log::open(None)),
+        )
+        .with_hold_off(Duration::from_secs(600))
+        .with_owner(Arc::new(|_: &Resolved, _| Foreground::Ended)),
+    );
+    host.load().unwrap();
+    running(&host, "a");
+    let reply = Daemon { host: host.clone() }.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    running(&host, "a");
+    host.stop_all();
+}
+
+#[test]
+fn a_status_tells_a_foreground_run_that_came_and_went() {
+    use jumelle::status::Heartbeat;
+    let since = Timestamp(1_000_000);
+    let other = std::process::id().wrapping_add(1);
+    let run = |running: bool, started: u64| Status {
+        schema: 1,
+        running,
+        pid: other,
+        started: Timestamp(started),
+        heartbeat: Heartbeat {
+            at: Timestamp(since.millis() + 500),
+            interval_ms: 5000,
+        },
+        ..Status::default()
+    };
+    let now = Timestamp(since.millis() + 1000);
+    assert_eq!(
+        foreground_of(&run(true, since.millis() + 100), now, Some(true), since),
+        Foreground::Running(other)
+    );
+    assert_eq!(
+        foreground_of(&run(false, since.millis() + 100), now, Some(true), since),
+        Foreground::Ended
+    );
+    // The file of a run from before the take-over (the daemon's own, or an older run).
+    assert_eq!(
+        foreground_of(&run(false, since.millis() - 100), now, Some(true), since),
+        Foreground::NotSeen
+    );
+    let mine = Status {
+        pid: std::process::id(),
+        ..run(false, since.millis() + 100)
+    };
+    assert_eq!(
+        foreground_of(&mine, now, Some(true), since),
+        Foreground::NotSeen
+    );
+    // A run that died without saying so: its heartbeat went stale.
+    let late = Timestamp(since.millis() + 3_600_000);
+    assert_eq!(
+        foreground_of(&run(true, since.millis() + 100), late, Some(true), since),
+        Foreground::Ended
+    );
+}
+
+#[test]
+fn a_foreground_run_that_never_shows_up_gives_the_pair_back_after_the_hold_off() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let host = Arc::new(
+        Host::new(
+            world.registry.clone(),
+            connector(&world.state),
+            Arc::new(Log::open(None)),
+        )
+        .with_hold_off(Duration::from_millis(300))
+        .with_owner(Arc::new(|_: &Resolved, _| Foreground::NotSeen)),
+    );
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    running(&host, "a");
+    host.stop_all();
+}
+
+#[test]
+fn a_session_removed_during_a_take_over_is_not_hosted_again() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    // Removed from the registry while the take-over's final flush runs.
+    let mut registry = Registry::load(&world.registry).unwrap();
+    registry.remove("a").unwrap();
+    registry.save(&world.registry).unwrap();
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert!(host.list().is_empty(), "{:?}", host.list());
+
+    // Racing for real: whichever comes first, nothing is left hosted.
+    world.register(&[("a", &a)]);
+    host.load().unwrap();
+    running(&host, "a");
+    let taking = {
+        let daemon = Daemon { host: host.clone() };
+        std::thread::spawn(move || {
+            daemon.handle(
+                Request::TakeOver {
+                    session: "a".into(),
+                },
+                client_info(),
+            )
+        })
+    };
+    std::thread::sleep(Duration::from_millis(5));
+    let removed = daemon.handle(Request::SessionRemove { name: "a".into() }, client_info());
+    let taken = taking.join().unwrap();
+    assert!(
+        removed.is_success() || removed.kind == ReplyKind::UnknownSession,
+        "{removed}"
+    );
+    assert!(
+        taken.is_success() || taken.kind == ReplyKind::UnknownSession,
+        "{taken}"
+    );
+    assert!(host.list().is_empty(), "{:?}", host.list());
+    assert!(Registry::load(&world.registry).unwrap().sessions.is_empty());
+    host.stop_all();
+}
+
+#[test]
+fn a_config_the_wsl_side_could_rewrite_is_neither_added_nor_loaded() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    // b's config inside a's Windows folder: a's WSL side could change it.
+    let b_source = world.config("b", "");
+    let exposed = world.windows("a").join("b.toml");
+    fs::copy(&b_source, &exposed).unwrap();
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    let reply = daemon.handle(
+        Request::SessionAdd {
+            name: "b".into(),
+            config_path: exposed.display().to_string(),
+        },
+        client_info(),
+    );
+    assert_eq!(reply.kind, ReplyKind::Refused, "{reply}");
+    assert!(reply.message.contains("session `a`"), "{reply}");
+    assert!(host.pick(Some("b")).is_err());
+    // Out of the way, it is accepted.
+    let reply = daemon.handle(
+        Request::SessionAdd {
+            name: "b".into(),
+            config_path: b_source.display().to_string(),
+        },
+        client_info(),
+    );
+    assert!(reply.is_success(), "{reply}");
+    host.stop_all();
+
+    // Registered by hand anyway (an older jumelle, an edited registry): not loaded.
+    let world = World::new();
+    let a = world.config("a", "");
+    let b_source = world.config("b", "");
+    let exposed = world.windows("a").join("b.toml");
+    fs::copy(&b_source, &exposed).unwrap();
+    world.register(&[("a", &a), ("b", &exposed)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    until("b refused", || note(&host, "b").contains("session `a`"));
+    assert!(
+        note(&host, "b").starts_with("error:"),
+        "{}",
+        note(&host, "b")
+    );
+    assert!(world.log().contains("not started"), "{}", world.log());
+    host.stop_all();
+}
+
+#[test]
+fn a_name_already_hosted_is_not_hosted_twice() {
+    let world = World::new();
+    let a = world.config("a", "");
+    let host = world.host(connector(&world.state));
+    assert!(host.host_in("a", a.clone(), None, None));
+    assert!(!host.host_in("A", a.clone(), None, None));
+    assert_eq!(host.list().len(), 1);
+    host.stop_all();
+    assert!(!host.host_in("a", a, None, None), "the daemon is stopping");
+}
+
+#[test]
 fn a_crashed_session_is_restarted_and_reported() {
     let world = World::new();
     let a = world.config("a", "");
@@ -525,4 +812,100 @@ fn handler_dispatch() {
         ask(Request::SessionRemove { name: "a".into() }).kind,
         ReplyKind::UnknownSession
     );
+}
+
+#[test]
+fn a_squatted_pipe_means_working_locally_after_a_warning() {
+    let mut warned = Vec::new();
+    let squatted = ipc::Error::Squatted {
+        endpoint: r"\.\pipe\jumelle-test".into(),
+        pid: 4242,
+        integrity: ipc::INTEGRITY_LOW,
+        reason: "the jumelle pipe is at integrity level 0x1000".into(),
+    };
+    let got = without_daemon::<()>(squatted, &mut warned).unwrap();
+    assert!(got.is_none());
+    let text = String::from_utf8(warned).unwrap();
+    assert!(
+        text.starts_with("warning: ")
+            && text.contains("pid 4242")
+            && text.contains("without the daemon"),
+        "{text}"
+    );
+    // No daemon: silently local. Refused: an error.
+    let mut quiet = Vec::new();
+    let none = ipc::Error::NoDaemon {
+        endpoint: "x".into(),
+    };
+    assert!(without_daemon::<()>(none, &mut quiet).unwrap().is_none());
+    assert!(quiet.is_empty());
+    let refused = without_daemon::<()>(ipc::Error::Refused("no".into()), &mut quiet).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn a_stale_status_does_not_name_an_owner() {
+    use jumelle::status::Heartbeat;
+    let at = Timestamp(1_000_000);
+    let status = Status {
+        schema: 1,
+        running: true,
+        pid: std::process::id().wrapping_add(1),
+        heartbeat: Heartbeat {
+            at,
+            interval_ms: 5000,
+        },
+        ..Status::default()
+    };
+    let later = |ms: u64| Timestamp(at.millis() + ms);
+    assert_eq!(
+        live_owner(&status, later(1000), Some(true)),
+        Some(status.pid)
+    );
+    // A dead daemon's file after a logoff: its pid reused by another program.
+    assert_eq!(live_owner(&status, later(3_600_000), Some(true)), None);
+    assert_eq!(live_owner(&status, later(1000), Some(false)), None);
+    assert_eq!(live_owner(&status, later(1000), None), None);
+    let stopped = Status {
+        running: false,
+        ..status.clone()
+    };
+    assert_eq!(live_owner(&stopped, later(1000), Some(true)), None);
+    let mine = Status {
+        pid: std::process::id(),
+        ..status
+    };
+    assert_eq!(live_owner(&mine, later(1000), Some(true)), None);
+}
+
+#[test]
+fn exit_codes_of_final_flushes_follow_the_documentation() {
+    let failed = || {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the round failed",
+        ))
+    };
+    let unreachable = || Err(io::Error::new(io::ErrorKind::NotConnected, "no peer"));
+    assert_eq!(final_exit(&failed()), 2);
+    assert_eq!(final_exit(&unreachable()), 1);
+    // No flush ran (waiting, restarting): nothing says the pair is in sync.
+    assert_eq!(final_exit(&Ok(None)), 1);
+    assert!(describe_final(&Ok(None)).contains("no final flush"));
+
+    // The reply that stopped them is never a failure; the command exits with the worst.
+    let body = StopBody {
+        sessions: vec![stopped("a", &Ok(None)), stopped("b", &failed())],
+    };
+    let reply = Reply::new(ExitClass::Pending, ReplyKind::Pending, "stopped").with_body(&body);
+    assert!(reply.is_success());
+    assert_eq!(stop_exit(&reply), 2);
+    let body = StopBody {
+        sessions: vec![stopped("a", &unreachable())],
+    };
+    let reply = Reply::new(ExitClass::Pending, ReplyKind::Pending, "stopped").with_body(&body);
+    assert_eq!(stop_exit(&reply), 1);
+    let none = Reply::new(ExitClass::Converged, ReplyKind::Ok, "stopped")
+        .with_body(&StopBody { sessions: vec![] });
+    assert_eq!(stop_exit(&none), 0);
 }

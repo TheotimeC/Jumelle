@@ -255,7 +255,8 @@ fn run(seed: u64) -> io::Result<()> {
             session.set_options(real.clone());
             assert!(
                 after.copied.is_empty() && after.deleted.is_empty() && after.moved.is_empty(),
-                "seed {seed} step {step}: hints were complete but {:?} {:?} was left to do                  (scope {:?})",
+                "seed {seed} step {step}: hints were complete but {:?} {:?} was left to do \
+                 (scope {:?})",
                 after.copied,
                 after.deleted,
                 hints.scope
