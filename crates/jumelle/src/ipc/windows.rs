@@ -704,6 +704,28 @@ pub(crate) fn connect(
     Ok((Pipe::new(handle, None)?, pid, identity))
 }
 
+/// Clears the inherit flag of this process's standard handles (see
+/// [`super::keep_std_handles`]). A handle that is not a real one (no console, closed) is
+/// skipped.
+pub(crate) fn keep_std_handles() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let handles = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for handle in handles {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: `handle` is one of this process's standard handles, owned by the
+        // process for its lifetime; changing its inherit flag touches no memory and
+        // leaves the handle valid for this process.
+        // A failure means a pseudo handle (a console's): nothing to keep from children.
+        unsafe { SetHandleInformation(handle as HANDLE, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

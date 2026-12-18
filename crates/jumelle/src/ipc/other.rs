@@ -79,3 +79,5 @@ pub(crate) fn connect(
 ) -> Result<(Pipe, u32, Identity), Error> {
     Err(Error::Unsupported)
 }
+
+pub(crate) fn keep_std_handles() {}
