@@ -187,6 +187,10 @@ fn sessions_and_modes_without_a_daemon() {
     let out = env.run(&["session", "list"]);
     assert_eq!(out.code, 2);
     assert!(out.stderr.contains("sessions.json"), "{}", out.stderr);
+    // Nor is a session name then taken for a folder.
+    let out = env.run(&["run", "web", "--stop-on-eof"]);
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("sessions.json"), "{}", out.stderr);
 }
 
 #[test]
