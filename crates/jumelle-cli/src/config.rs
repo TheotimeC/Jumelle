@@ -4,6 +4,7 @@ use clap::{Args, ValueEnum};
 use jumelle::{
     ConflictPolicy, Direction, Durability, FolderPair, SyncOptions, SyncReport, Transport,
     WatchOptions,
+    status::{EventLogOptions, ReporterOptions},
 };
 use serde::Deserialize;
 use std::{
@@ -73,6 +74,10 @@ pub struct SyncArgs {
     /// Do not keep the Windows hash cache between runs: hash every Windows file again.
     #[arg(long)]
     pub no_hash_cache: bool,
+    /// Also append notable events (rounds, conflicts, blocked paths...) to the pair's
+    /// events.jsonl, next to its status.json (`[status] events` in jumelle.toml).
+    #[arg(long)]
+    pub events: bool,
     /// Print the report as JSON.
     #[arg(long)]
     pub json: bool,
@@ -150,6 +155,22 @@ struct Config {
     hash_cache: Option<bool>,
     #[serde(default)]
     watch: WatchConfig,
+    #[serde(default)]
+    status: StatusConfig,
+}
+
+/// The `[status]` table of `jumelle.toml` (ADR 0018).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct StatusConfig {
+    /// Write events.jsonl (default false).
+    events: Option<bool>,
+    /// Rotate events.jsonl above this size (default 8MiB).
+    events_max_size: Option<String>,
+    /// Rotated events files kept (default 3).
+    events_keep: Option<usize>,
+    /// Longest time between two writes of status.json (default and maximum 5s).
+    heartbeat: Option<String>,
 }
 
 /// The `[watch]` table of `jumelle.toml`.
@@ -170,6 +191,12 @@ pub struct Resolved {
     pub options: SyncOptions,
     /// Watch settings from the config file; flags of `jumelle watch` come on top.
     pub watch: WatchOptions,
+    /// Where the agreed state, `status.json` and `events.jsonl` of the pair are kept.
+    pub state_dir: Option<PathBuf>,
+    /// How `status.json` and `events.jsonl` are written.
+    pub status: ReporterOptions,
+    /// Nothing is changed, so nothing is reported in status.json either.
+    pub dry_run: bool,
     pub json: bool,
     pub verbose: bool,
     pub quiet: bool,
@@ -265,11 +292,12 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
             "mass-delete.fraction must be between 0 and 1, not {fraction}"
         )));
     }
+    let state_dir = local_dir("state");
     options = options
         .mass_delete(mass.count.unwrap_or(1000), fraction)
         .allow_mass_delete(args.allow_mass_delete)
         .reset_state(args.reset_state)
-        .state_dir(local_dir("state"));
+        .state_dir(state_dir.clone());
     let fast = args.fast || matches!(config.durability, Some(DurabilityArg::Fast));
     options = options.durability(if fast {
         Durability::Fast
@@ -322,15 +350,47 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
     if let Some(text) = &w.rescan {
         watch.rescan = parse_rescan(text).map_err(invalid)?;
     }
+    let status = status_options(&config.status, args.events)?;
     Ok(Resolved {
         pair,
         transport,
         options,
         watch,
+        state_dir,
+        status,
+        dry_run: args.dry_run,
         json: args.json,
         verbose: args.verbose,
         quiet: args.quiet,
     })
+}
+
+/// The `[status]` table and `--events`, checked.
+fn status_options(c: &StatusConfig, events_flag: bool) -> io::Result<ReporterOptions> {
+    let mut options = ReporterOptions::default();
+    if let Some(text) = &c.heartbeat {
+        let d = parse_duration(text).map_err(invalid)?;
+        if !(Duration::from_millis(100)..=jumelle::status::DEFAULT_HEARTBEAT).contains(&d) {
+            return Err(invalid(format!(
+                "status.heartbeat must be between 100ms and 5s, not {text:?}"
+            )));
+        }
+        options = options.heartbeat(d);
+    }
+    if events_flag || c.events == Some(true) {
+        let max = match &c.events_max_size {
+            Some(text) => parse_size(text).map_err(invalid)?,
+            None => EventLogOptions::default().max_bytes,
+        };
+        let keep = c.events_keep.unwrap_or(EventLogOptions::default().keep);
+        if keep > 100 {
+            return Err(invalid(format!(
+                "status.events-keep must be at most 100, not {keep}"
+            )));
+        }
+        options = options.events(Some(EventLogOptions::new(max, keep)));
+    }
+    Ok(options)
 }
 
 /// A folder of Jumelle's own: `%LOCALAPPDATA%\jumelle\<name>` on Windows (`hash-cache`,
@@ -498,6 +558,14 @@ ignore = [
 # max-delay = "1s"                       # ... but never wait longer than this
 # rescan = "5m"                          # safety-net full scan; "never" disables
 # interval = "2s"                        # time between rounds when events are off
+
+# status.json (always written, next to the pair's state) and events.jsonl, for UIs and
+# scripts: see `jumelle status` and docs/status-and-events.md.
+# [status]
+# events = false                         # true: append events to <pair>.events.jsonl
+# events-max-size = "8MiB"               # rotate above this size
+# events-keep = 3                        # rotated files kept
+# heartbeat = "5s"                       # status.json rewritten at least this often
 "#;
 
 pub fn init(windows: Option<PathBuf>, linux: Option<String>, force: bool) -> io::Result<()> {
@@ -658,7 +726,7 @@ mod tests {
             .replace("{windows}", &toml_string("C:/x"))
             .replace("{linux}", &toml_string("~/x"))
             .replace("# [watch]", "[watch]")
-            .replace("# events", "events")
+            .replace("# events = true", "events = true")
             .replace("# debounce", "debounce")
             .replace("# max-delay", "max-delay")
             .replace("# rescan", "rescan")
@@ -724,6 +792,44 @@ conflicts = 'freeze'
         std::fs::remove_dir_all(&root).unwrap();
         assert!(shown.contains("conflicts: Freeze"), "{shown}");
         assert!(shown.contains("state_dir: Some("), "{shown}");
+    }
+
+    #[test]
+    fn status_table_parses_and_is_checked() {
+        let text = TEMPLATE
+            .replace("{windows}", &toml_string("C:/x"))
+            .replace("{linux}", &toml_string("~/x"))
+            .replace("# [status]", "[status]")
+            .replace("# events = false", "events = false")
+            .replace("# events-max-size", "events-max-size")
+            .replace("# events-keep", "events-keep")
+            .replace("# heartbeat", "heartbeat");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert_eq!(c.status.events, Some(false));
+        let o = status_options(&c.status, false).unwrap();
+        assert_eq!((o.heartbeat, o.events), (Duration::from_secs(5), None));
+        let o = status_options(&c.status, true).unwrap();
+        assert_eq!(o.events, Some(EventLogOptions::new(8 << 20, 3)));
+        for bad in [
+            "heartbeat = '10s'",
+            "heartbeat = '1ms'",
+            "events-keep = 1000",
+        ] {
+            let c: Config = toml::from_str(&format!(
+                "[status]
+events = true
+{bad}"
+            ))
+            .unwrap();
+            assert!(status_options(&c.status, false).is_err(), "{bad}");
+        }
+        assert!(
+            toml::from_str::<Config>(
+                "[status]
+event = true"
+            )
+            .is_err()
+        );
     }
 
     #[test]

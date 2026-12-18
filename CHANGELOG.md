@@ -5,6 +5,22 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ## [Unreleased]
 
+### Added
+
+- `status.json` per folder pair (SPEC §12.3, ADR 0018), next to its state in
+  `%LOCALAPPDATA%\jumelle\state`: state (`synced`, `syncing`, `pending`, `conflict`,
+  `error`, `offline`), counts, the last and current round, conflicts with ids, blocked
+  paths with their reasons, deletions held by the mass-deletion guard, and a heartbeat.
+  `sync` and `watch` rewrite it atomically after each round and at least every 5 s.
+  Schema 1 is a stable interface: [docs/status-and-events.md](docs/status-and-events.md).
+- `jumelle status [--json]`: reads that file (no lock, no peer); a stopped session, a
+  process that is gone or a heartbeat older than three intervals is `offline`. Exit code
+  `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status.
+- `events.jsonl` (off by default): one JSON object per round, conflict, blocked path,
+  held mass deletion, peer connection or loss, and error, rotated by size. Turn it on
+  with `--events` or a new `[status]` table in `jumelle.toml` (`events`,
+  `events-max-size`, `events-keep`, `heartbeat`).
+
 ### Security
 
 - Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec

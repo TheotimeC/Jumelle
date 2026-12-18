@@ -79,6 +79,19 @@ pub struct Session {
     pub(crate) duplex: Duplex,
 }
 
+/// The key naming the state files of a folder pair: the Windows folder (`root`, absolute)
+/// and, for a [`FolderPair`](crate::FolderPair), the Linux folder and the distribution.
+pub(crate) fn session_key(root: &Path, pair: Option<(&str, &str)>) -> Vec<u8> {
+    // The real path (letter case, links resolved), so that every spelling of a folder
+    // finds the same state.
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let canonical = canonical.as_os_str().as_encoded_bytes();
+    match pair {
+        Some((linux, distro)) => pair_key(&[canonical, linux.as_bytes(), distro.as_bytes()]),
+        None => pair_key(&[b"streams", canonical]),
+    }
+}
+
 /// What the peer sent before the plan.
 pub(crate) struct Remote {
     pub identity: Identity,
@@ -128,14 +141,7 @@ impl Session {
             .as_deref()
             .map(HashCache::load)
             .unwrap_or_default();
-        // The real path (letter case, links resolved), so that every spelling of a folder
-        // finds the same state.
-        let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let canonical = canonical.as_os_str().as_encoded_bytes();
-        let state_key = match pair {
-            Some((linux, distro)) => pair_key(&[canonical, linux.as_bytes(), distro.as_bytes()]),
-            None => pair_key(&[b"streams", canonical]),
-        };
+        let state_key = session_key(&root, pair);
         let state_file = options
             .state_dir
             .as_deref()
@@ -182,6 +188,16 @@ impl Session {
             return Err(session.explain(e));
         }
         Ok(session)
+    }
+
+    /// Where a [`status::Reporter`](crate::status::Reporter) of this session writes
+    /// `status.json`: next to the agreed state, so `None` without
+    /// [`SyncOptions::state_dir`]. The same path as
+    /// [`FolderPair::status_file`](crate::FolderPair::status_file) for its pair.
+    pub fn status_file(&self) -> Option<PathBuf> {
+        self.state_file
+            .as_deref()
+            .map(crate::status::status_file_of)
     }
 
     /// The options used by the next [`sync`](Session::sync).
@@ -539,6 +555,9 @@ impl Session {
     fn round(&mut self, scope: Option<&Scope>) -> io::Result<SyncReport> {
         let started = Instant::now();
         let options = self.options.clone();
+        options.notify(Progress::Started {
+            targeted: scope.is_some(),
+        });
         self.tree.reset();
         let patterns = self.patterns()?;
         let ignore = matcher(&patterns)?;
@@ -743,6 +762,7 @@ impl Session {
             }
             _ => None,
         };
+        report.lot = lot;
         let recorder = match (&mut self.store, lot) {
             (Some(store), Some(lot)) if !first => Some(Recorder {
                 store: Mutex::new(store),

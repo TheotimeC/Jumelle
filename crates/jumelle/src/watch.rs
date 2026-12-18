@@ -110,6 +110,23 @@ pub enum RoundCause {
     Poll,
 }
 
+impl RoundCause {
+    /// A stable machine-readable name (`startup`, `changes`, `retry`, `rescan`,
+    /// `lost-events`, `settings`, `poll`), as written in `status.json` and
+    /// `events.jsonl`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Changes => "changes",
+            Self::Retry => "retry",
+            Self::Rescan => "rescan",
+            Self::Lost => "lost-events",
+            Self::Settings => "settings",
+            Self::Poll => "poll",
+        }
+    }
+}
+
 impl std::fmt::Display for RoundCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
