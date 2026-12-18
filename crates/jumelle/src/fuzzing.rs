@@ -9,7 +9,7 @@
 use crate::{
     PendingDecisions, SyncOptions,
     decisions::{self, Decisions},
-    journal::{self, HEADER, Intent, OpenLot, Record, Summary},
+    journal::{self, Intent, OpenLot, Record, Summary},
     protocol::{DisplaceOutcome, Failure, MoveOutcome, Reply, RestoreReply, WireKept},
     reconcile::{Agreed, Entry},
     reconcile::{Displace, Store},
@@ -153,7 +153,7 @@ pub fn journal_files(data: &[u8]) {
         Some((first, rest)) => (u64::from(*first), rest),
         None => (0, data),
     };
-    let mut headed = HEADER.to_vec();
+    let mut headed = journal::header(&[0; 32]).to_vec();
     headed.extend_from_slice(rest);
     for bytes in [rest, &headed[..]] {
         let Ok(decoded) = journal::decode(bytes, seq) else {
@@ -171,7 +171,7 @@ pub fn journal_files(data: &[u8]) {
             .collect(),
             dirs: ["d".to_owned()].into_iter().collect(),
         };
-        let replayed = journal::replay(Some(base), decoded.records);
+        let replayed = journal::replay(Some(base), Vec::new(), decoded.records);
         if let Some(mut agreed) = replayed.agreed {
             let view = View {
                 files: agreed.files.clone(),

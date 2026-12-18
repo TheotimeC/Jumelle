@@ -539,11 +539,6 @@ struct World {
     decisions_dirty: bool,
     /// The last round was a resolve refused because the conflict changed.
     refused: bool,
-    /// Open lots, and a store that will start again from a snapshot (after damage made it
-    /// skip numbers), which cannot hold open lots: the next round is full, so that it
-    /// recovers them first. (A targeted round would let the snapshot drop them: the
-    /// known open-lot dropping of compaction, outside this simulation's checks.)
-    force_full: bool,
     protection: Rc<Protection>,
     mass: MassDelete,
     next_id: u32,
@@ -626,7 +621,7 @@ impl World {
             max_held: 0,
             decisions_dirty: false,
             refused: false,
-            force_full: false,
+
             protection: Rc::new(Protection::new(&["jumelle.toml"]).unwrap()),
             mass: MassDelete {
                 count: 2 + rng.below(3),
@@ -891,9 +886,8 @@ impl World {
                 (Some(scope), Pending::default())
             }
             None => {
-                let scope =
-                    (round.scoped && !round.approve && !self.force_full && !self.hints.everything)
-                        .then(|| self.hints.scope.clone());
+                let scope = (round.scoped && !round.approve && !self.hints.everything)
+                    .then(|| self.hints.scope.clone());
                 // The scan consumes the hints; a crash before the state is saved keeps them.
                 (scope, std::mem::take(&mut self.hints))
             }
@@ -922,7 +916,6 @@ impl World {
                 self.open.iter().map(|l| l.lot).collect::<Vec<_>>()
             ));
             self.open.clear();
-            self.force_full = false;
         }
         let agreed = self.agreed.clone();
         let protection = Rc::clone(&self.protection);
@@ -1144,7 +1137,7 @@ impl World {
             };
             match self
                 .store
-                .begin(agreed.clone().map(saved).as_ref(), &intent, &now)
+                .begin(agreed.clone().map(saved).as_ref(), intent, &now)
             {
                 Ok(l) => {
                     if l <= self.max_lot {
@@ -1313,7 +1306,6 @@ impl World {
                     "  read back: open lots {:?}",
                     open.iter().map(|l| l.lot).collect::<Vec<_>>()
                 ));
-                self.force_full = !open.is_empty() && store.rebase_pending();
                 self.agreed = back;
                 self.open = open;
                 self.store = store;
@@ -1481,7 +1473,6 @@ impl World {
         } else {
             self.max_lot = floor;
         }
-        self.force_full = !open.is_empty() && store.rebase_pending();
         self.agreed = back;
         self.open = open;
         self.store = store;
@@ -2091,9 +2082,7 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
         };
         let frozen: Vec<FrozenRecord> = world.decisions.frozen.values().cloned().collect();
         let mut changed_first = false;
-        if world.force_full {
-            round.scoped = false;
-        } else if world.decisions.held.is_some() && rng.chance(60) {
+        if world.decisions.held.is_some() && rng.chance(60) {
             round.approve = true;
             round.allow = false;
             world.log.push(format!(

@@ -947,7 +947,7 @@ impl Session {
                     summary: Summary::of(&actions),
                     targets,
                 };
-                match store.begin(saved.as_ref(), &intent, &now) {
+                match store.begin(saved.as_ref(), intent, &now) {
                     Ok(lot) => Some(lot),
                     Err(e) => {
                         // Nothing may change before the intent is on disk.
