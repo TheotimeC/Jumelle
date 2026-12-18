@@ -697,6 +697,60 @@ pub(crate) fn recover(
     out
 }
 
+/// What a full round's recovery did (see [`recover_lots`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Recovery {
+    /// The entries recorded, for a progress record of lot `last`.
+    pub entries: Vec<Change>,
+    /// The newest lot that was open (0: none).
+    pub last: u64,
+    /// The round's commit closes every open lot up to this id (0: none).
+    pub closes: u64,
+    /// The lots still open after the commit, oldest first.
+    pub open: Vec<OpenLot>,
+}
+
+/// Recovery of the open lots in a full round, after the scans, the identity check and
+/// the holding of unreadable paths (see [`recover`]); also decides which lots the round's
+/// commit closes. A lot with a target at or below a path a scan could not read (`""`:
+/// the whole tree) stays open, with every lot after it (a commit closes the lots up to
+/// an id): that path is held at its agreed entry, so the round could neither confirm nor
+/// decide the target, and a later full round that reads it recovers it. Recording a
+/// target later is as safe as now: it is recorded only once both scans show it.
+pub(crate) fn recover_lots(
+    open: Vec<OpenLot>,
+    agreed: &mut Agreed,
+    windows: &View,
+    wsl: &View,
+    unreadable: &[&str],
+) -> Recovery {
+    let entries = recover(&open, agreed, windows, wsl);
+    let last = open.last().map_or(0, |l| l.lot);
+    let held = |path: &str| {
+        unreadable.iter().any(|u| {
+            let u = u.trim_end_matches('/');
+            u.is_empty()
+                || path == u
+                || path
+                    .strip_prefix(u)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    let kept = open
+        .iter()
+        .position(|l| l.targets.iter().any(|(path, _)| held(path)));
+    let (closes, open) = match kept {
+        Some(i) => (open[i].lot - 1, open[i..].to_vec()),
+        None => (last, Vec::new()),
+    };
+    Recovery {
+        entries,
+        last,
+        closes,
+        open,
+    }
+}
+
 /// The entries a round records: every settled path (see `Actions::settled`) whose action
 /// did not fail and whose state differs from its agreed entry. Applied to `agreed`, they
 /// give [`next_agreed`](crate::reconcile::next_agreed).
@@ -1281,5 +1335,59 @@ mod tests {
         );
         // Idempotent.
         assert!(recover(&open, &mut a, &windows, &wsl).is_empty());
+    }
+
+    #[test]
+    fn lots_with_targets_a_scan_could_not_read_stay_open() {
+        let lot = |lot: u64, paths: &[&str]| OpenLot {
+            lot,
+            summary: Summary::default(),
+            targets: paths.iter().map(|p| (p.to_string(), file(2))).collect(),
+        };
+        let open = vec![lot(3, &["a"]), lot(5, &["d/x", "b"]), lot(8, &["c"])];
+        // Both sides hold every target: all recorded, all closed.
+        let both = View {
+            files: ["a", "b", "c", "d/x"]
+                .iter()
+                .map(|p| (p.to_string(), v(2)))
+                .collect(),
+            dirs: ["d".to_owned()].into_iter().collect(),
+        };
+        let mut a = Agreed::default();
+        let r = recover_lots(open.clone(), &mut a, &both, &both, &[]);
+        assert_eq!((r.entries.len(), r.last, r.closes), (4, 8, 8));
+        assert!(r.open.is_empty());
+        // "d" could not be read: lot 5 and every later lot stay open; lot 3 is closed.
+        for unreadable in [&["d"][..], &["d/"], &["d/x"]] {
+            let r = recover_lots(
+                open.clone(),
+                &mut Agreed::default(),
+                &both,
+                &both,
+                unreadable,
+            );
+            assert_eq!((r.last, r.closes), (8, 4), "{unreadable:?}");
+            assert_eq!(r.open, open[1..].to_vec());
+        }
+        // A sibling with the same prefix is not below it.
+        let r = recover_lots(
+            open.clone(),
+            &mut Agreed::default(),
+            &both,
+            &both,
+            &["d/xy", "b2"],
+        );
+        assert!(r.open.is_empty());
+        // The whole tree unreadable: nothing recovered, nothing closed.
+        let agreed_only = View::default();
+        let mut a = Agreed::default();
+        let r = recover_lots(open.clone(), &mut a, &agreed_only, &agreed_only, &[""]);
+        assert_eq!((r.entries.len(), r.closes), (0, 2));
+        assert_eq!(r.open, open);
+        // No open lot.
+        assert_eq!(
+            recover_lots(Vec::new(), &mut a, &both, &both, &[""]),
+            Recovery::default()
+        );
     }
 }

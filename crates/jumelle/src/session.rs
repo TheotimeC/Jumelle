@@ -837,30 +837,35 @@ impl Session {
             report.skipped.iter().map(|s| s.path.as_str()),
         );
         // Rounds a crash interrupted: what both sides now hold of their targets is agreed
-        // (ADR 0016). Only after full scans, and never in a dry run.
+        // (ADR 0016). Only after full scans, and never in a dry run. A lot with a target
+        // the scans could not read stays open for a later full round.
         let mut closes = 0;
         if !options.dry_run
             && scope.is_none()
-            && let (Some(last), Some(s)) = (self.open_lots.last(), saved.as_mut())
+            && !self.open_lots.is_empty()
+            && let Some(s) = saved.as_mut()
         {
-            closes = last.lot;
-            let recovered = journal::recover(&self.open_lots, &mut s.agreed, &windows, &wsl);
+            let lots = std::mem::take(&mut self.open_lots);
+            let (count, targets) = (
+                lots.len(),
+                lots.iter().map(|l| l.targets.len()).sum::<usize>(),
+            );
+            let unreadable: Vec<&str> = report.skipped.iter().map(|k| k.path.as_str()).collect();
+            let recovery = journal::recover_lots(lots, &mut s.agreed, &windows, &wsl, &unreadable);
             trace!(
                 "controller",
-                "recovered {} interrupted round(s): {} of {} entries completed",
-                self.open_lots.len(),
-                recovered.len(),
-                self.open_lots
-                    .iter()
-                    .map(|l| l.targets.len())
-                    .sum::<usize>()
+                "recovered {count} interrupted round(s): {} of {targets} entries completed, {} \
+                 round(s) left open (unreadable paths)",
+                recovery.entries.len(),
+                recovery.open.len()
             );
+            closes = recovery.closes;
             if let Some(store) = &mut self.store
-                && let Err(e) = store.progress(closes, &recovered)
+                && let Err(e) = store.progress(recovery.last, &recovery.entries)
             {
                 trace!("controller", "recovery not journaled: {e}");
             }
-            self.open_lots.clear();
+            self.open_lots = recovery.open;
         }
         if let Some((record, _)) = special.resolve {
             // Both sides must still hold what was reported (each compared with the record,

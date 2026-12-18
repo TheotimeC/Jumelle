@@ -80,7 +80,7 @@ use crate::{
     },
     scan::Manifest,
     scope::{Pending, Scope},
-    settle::{KEPT_FOLDER, View},
+    settle::{KEPT_FOLDER, View, hold_unreadable},
     state::{MemDisk, Saved, StateStore},
     transfer::Outcome,
     tree::Version,
@@ -114,6 +114,8 @@ struct Stats {
     crash_commit: AtomicUsize,
     torn: AtomicUsize,
     lots_recovered: AtomicUsize,
+    lots_kept_open: AtomicUsize,
+    unreadable: AtomicUsize,
     entries_recovered: AtomicUsize,
     progress_records: AtomicUsize,
     lots_held: AtomicUsize,
@@ -144,6 +146,8 @@ static STATS: Stats = Stats {
     crash_commit: AtomicUsize::new(0),
     torn: AtomicUsize::new(0),
     lots_recovered: AtomicUsize::new(0),
+    lots_kept_open: AtomicUsize::new(0),
+    unreadable: AtomicUsize::new(0),
     entries_recovered: AtomicUsize::new(0),
     progress_records: AtomicUsize::new(0),
     lots_held: AtomicUsize::new(0),
@@ -575,6 +579,8 @@ struct Round {
     approve: bool,
     /// `jumelle resolve <path> --keep <side>`.
     resolve: Option<(String, Side)>,
+    /// Some paths may be unreadable to the scans.
+    unreadable: bool,
 }
 
 impl Round {
@@ -587,6 +593,7 @@ impl Round {
             scoped: false,
             approve: false,
             resolve: None,
+            unreadable: false,
         }
     }
 }
@@ -892,30 +899,66 @@ impl World {
                 (scope, std::mem::take(&mut self.hints))
             }
         };
-        let ((wf, wd), (lf, ld)) = (self.w.view(scope.as_ref()), self.l.view(scope.as_ref()));
+        let ((mut wf, mut wd), (mut lf, mut ld)) =
+            (self.w.view(scope.as_ref()), self.l.view(scope.as_ref()));
+        // Paths a scan could not read, held at their agreed entry on both sides as the
+        // controller does (`hold_unreadable`).
+        let unreadable = if round.unreadable {
+            self.unreadable(rng, [(&wf, &wd), (&lf, &ld)])
+        } else {
+            Vec::new()
+        };
+        if !unreadable.is_empty() {
+            count(&STATS.unreadable, 1);
+            self.log.push(format!("  unreadable {unreadable:?}"));
+            let mut w = View {
+                files: wf,
+                dirs: wd,
+            };
+            let mut l = View {
+                files: lf,
+                dirs: ld,
+            };
+            hold_unreadable(
+                self.agreed.as_ref(),
+                &mut w,
+                &mut l,
+                unreadable.iter().map(String::as_str),
+            );
+            (wf, wd, lf, ld) = (w.files, w.dirs, l.files, l.dirs);
+        }
         // What the disk holds before the round (after a reset, the state forgotten in
         // memory is still there until the round writes).
         let on_disk = self.read_back()?.0;
         let before = self.agreed.clone();
-        // Recovery of interrupted lots, after full scans (as the controller does).
+        // Recovery of interrupted lots, after full scans, with the controller's code.
         let mut recovered: Vec<Change> = Vec::new();
         let mut closes = 0;
+        let mut recovered_lot = 0;
         if scope.is_none()
-            && let (Some(last), Some(agreed)) = (self.open.last(), self.agreed.as_mut())
+            && !self.open.is_empty()
+            && let Some(agreed) = self.agreed.as_mut()
         {
-            closes = last.lot;
             let view = |files: &Manifest, dirs: &BTreeSet<String>| View {
                 files: files.clone(),
                 dirs: dirs.clone(),
             };
-            recovered = journal::recover(&self.open, agreed, &view(&wf, &wd), &view(&lf, &ld));
-            count(&STATS.lots_recovered, self.open.len());
-            count(&STATS.entries_recovered, recovered.len());
+            let lots = std::mem::take(&mut self.open);
+            let ids: Vec<u64> = lots.iter().map(|l| l.lot).collect();
+            let held: Vec<&str> = unreadable.iter().map(String::as_str).collect();
+            let recovery =
+                journal::recover_lots(lots, agreed, &view(&wf, &wd), &view(&lf, &ld), &held);
+            count(&STATS.lots_recovered, ids.len() - recovery.open.len());
+            count(&STATS.lots_kept_open, recovery.open.len());
+            count(&STATS.entries_recovered, recovery.entries.len());
             self.log.push(format!(
-                "  recovered {:?}: {recovered:?}",
-                self.open.iter().map(|l| l.lot).collect::<Vec<_>>()
+                "  recovered {ids:?}: {:?}, closes {}, still open {:?}",
+                recovery.entries,
+                recovery.closes,
+                recovery.open.iter().map(|l| l.lot).collect::<Vec<_>>()
             ));
-            self.open.clear();
+            (recovered, closes, recovered_lot) = (recovery.entries, recovery.closes, recovery.last);
+            self.open = recovery.open;
         }
         let agreed = self.agreed.clone();
         let protection = Rc::clone(&self.protection);
@@ -1122,7 +1165,7 @@ impl World {
         };
         let (mut early, now) = Early::new(&actions, &targets);
         let mut crash: Option<&AtomicUsize> = None;
-        if self.store.progress(closes, &recovered).is_err() {
+        if self.store.progress(recovered_lot, &recovered).is_err() {
             crash = Some(&STATS.crash_early);
         }
         let mut lot = None;
@@ -1210,9 +1253,15 @@ impl World {
         let mut failed = HashSet::new();
         if let Some((done_failed, reported)) = outcome {
             failed = done_failed;
+            count(&STATS.refused_concurrent, failed.len());
+            // As the controller does after `settle`: an unreadable path keeps its entry.
+            failed.extend(unreadable.iter().cloned());
+            actions.skipped.extend(
+                (unreadable.iter())
+                    .map(|p| Skipped::new(p, Side::Windows, SkipReason::Io, "unreadable")),
+            );
             // Reported as the controller does (a released folder only this once).
             actions.skipped.extend(reported);
-            count(&STATS.refused_concurrent, failed.len());
             let entries = journal::changes(agreed.as_ref(), &actions, &failed);
             let n = next_agreed(&inputs, &actions, &failed);
             let mut check = agreed.clone().unwrap_or_default();
@@ -1360,6 +1409,37 @@ impl World {
             }
         }
         Ok(actions)
+    }
+
+    /// Sometimes, the paths a full scan could not read: the whole tree, or entries (and
+    /// what is below them) where both trees hold exactly the agreed state, so that no
+    /// action the round plans meets content the scans missed (the controller reports
+    /// that case as a failure the model does not reproduce).
+    fn unreadable(&self, rng: &mut Rng, views: [(&Manifest, &BTreeSet<String>); 2]) -> Vec<String> {
+        let Some(agreed) = &self.agreed else {
+            return Vec::new();
+        };
+        if rng.chance(20) {
+            return vec![String::new()];
+        }
+        let paths: Vec<&String> = agreed.files.keys().chain(&agreed.dirs).collect();
+        let quiet = |p: &str| {
+            let below = |q: &str| q == p || under(q, p);
+            let all = (agreed.files.keys().chain(&agreed.dirs))
+                .chain(views.iter().flat_map(|(f, d)| f.keys().chain(d.iter())))
+                .filter(|q| below(q));
+            all.into_iter().all(|q| {
+                let want = agreed_state(Some(agreed), q);
+                views.iter().all(|(f, d)| scanned(f, d, q) == want)
+            })
+        };
+        let mut out = Vec::new();
+        for _ in 0..1 + rng.below(2) {
+            if let Some(p) = rng.pick(&paths).filter(|p| quiet(p)) {
+                out.push(p.clone());
+            }
+        }
+        out
     }
 
     /// Reads the state back from the simulated disk, as a restarted controller would:
@@ -2079,6 +2159,7 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             scoped: rng.chance(30),
             approve: false,
             resolve: None,
+            unreadable: rng.chance(15),
         };
         let frozen: Vec<FrozenRecord> = world.decisions.frozen.values().cloned().collect();
         let mut changed_first = false;
@@ -2160,7 +2241,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         "reconcile sim: {} rounds ({} compared with plan), {} actions, {} trashed, \
          {} to conflicts, {} moves, {} folder removals, {} conflicts, {} held by the mass guard, \
          {} crashes ({} before the actions, {} during the apply, {} after them), \
-         {} torn or damaged journals read back, {} lots recovered ({} entries), \
+         {} torn or damaged journals read back, {} lots recovered ({} entries), {} kept open \
+         by {} rounds with unreadable paths, \
          {} progress records, {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
          ({} deletions approved), {} frozen conflicts, {} resolves ({} refused as changed), \
@@ -2181,6 +2263,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.torn),
         n(&s.lots_recovered),
         n(&s.entries_recovered),
+        n(&s.lots_kept_open),
+        n(&s.unreadable),
         n(&s.progress_records),
         n(&s.refused_concurrent),
         n(&s.one_sided_checked),
