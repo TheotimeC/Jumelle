@@ -161,7 +161,9 @@ impl TargetArgs {
 pub struct TriggerArgs {
     #[command(flatten)]
     pub target: TargetArgs,
-    /// Longest wait, e.g. 15s, 2m [default: 15s for pull-now, 10m otherwise].
+    /// Longest wait for the round, e.g. 15s, 2m [default: 15s for pull-now, 10m
+    /// otherwise]. Without a daemon, starting WSL and the peer comes first and is not part
+    /// of it (at most 2 min).
     #[arg(long, value_parser = config::parse_duration)]
     pub timeout: Option<Duration>,
 }
@@ -233,8 +235,13 @@ pub fn trigger(which: Trigger, args: &TriggerArgs) -> io::Result<u8> {
     }
 }
 
-/// One full round here, in `direction`, bounded by `timeout`: an unfinished round is
-/// abandoned when the process exits (the journal recovers it, I8).
+/// Longest wait for WSL and the peer to start before a local trigger's round: a cold WSL
+/// start alone can take tens of seconds, which `--timeout` (15 s for `pull-now`) does not
+/// count.
+const CONNECT_WAIT: Duration = Duration::from_secs(120);
+
+/// One full round here, in `direction`, bounded by `timeout` once connected: an
+/// unfinished round is abandoned when the process exits (the journal recovers it, I8).
 fn local_round(
     r: Resolved,
     command: &'static str,
@@ -242,17 +249,22 @@ fn local_round(
     timeout: Duration,
     out: Output,
 ) -> io::Result<u8> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(one_round(&r, command, direction, out));
+    let result = bounded(CONNECT_WAIT, timeout, move |connected| {
+        one_round(&r, command, direction, out, connected)
     });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => {
+    match result {
+        Bounded::Done(result) => {
             let report = result?;
             crate::print_report(&report, out);
             Ok(if report.is_converged() { 0 } else { 1 })
         }
-        Err(_) => {
+        Bounded::NotConnected => {
+            eprintln!(
+                "{command}: WSL and the peer did not start within {CONNECT_WAIT:?}; nothing ran"
+            );
+            Ok(1)
+        }
+        Bounded::TimedOut => {
             eprintln!(
                 "{command}: no answer within {timeout:?}; the round is abandoned (the next \
                  sync recovers it)"
@@ -262,11 +274,51 @@ fn local_round(
     }
 }
 
+/// What [`bounded`] got.
+enum Bounded<T> {
+    Done(T),
+    /// `work` did not say it connected in time.
+    NotConnected,
+    /// It connected, then did not finish in time.
+    TimedOut,
+}
+
+/// Runs `work` on a thread of its own: it calls the function it is given once connected.
+/// Waits at most `connect` for that, then at most `timeout` for the result.
+fn bounded<T: Send + 'static>(
+    connect: Duration,
+    timeout: Duration,
+    work: impl FnOnce(&dyn Fn()) -> T + Send + 'static,
+) -> Bounded<T> {
+    enum Step<T> {
+        Connected,
+        Done(T),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let connected = tx.clone();
+        let result = work(&move || {
+            let _ = connected.send(Step::Connected);
+        });
+        let _ = tx.send(Step::Done(result));
+    });
+    match rx.recv_timeout(connect) {
+        Ok(Step::Done(result)) => return Bounded::Done(result),
+        Ok(Step::Connected) => {}
+        Err(_) => return Bounded::NotConnected,
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Step::Done(result)) => Bounded::Done(result),
+        Ok(Step::Connected) | Err(_) => Bounded::TimedOut,
+    }
+}
+
 fn one_round(
     r: &Resolved,
     command: &str,
     direction: Direction,
     out: Output,
+    connected: &dyn Fn(),
 ) -> io::Result<SyncReport> {
     let reporter = engine::reporter(r, command);
     if let Some(reporter) = &reporter {
@@ -280,6 +332,7 @@ fn one_round(
         reporter.as_ref(),
         &engine::wsl,
     )?;
+    connected();
     let result = session.sync();
     if let Some(reporter) = &reporter {
         reporter.sync_result(&result);
@@ -779,7 +832,7 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
         .rehash(true)
         .hold_for_approval(true)
         .allow_mass_delete(false);
-    let report = one_round(&r, "repair", direction, out)?;
+    let report = one_round(&r, "repair", direction, out, &|| {})?;
     crate::print_report(&report, out);
     if let (Some(lot), false) = (report.held_lot, out.json) {
         println!(
@@ -793,6 +846,31 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_trigger_waits_for_the_round_not_for_wsl_to_start() {
+        let slow_start = Duration::from_millis(300);
+        let wait = Duration::from_millis(150);
+        // Starting takes longer than the wait: the round still gets its time.
+        let got = bounded(Duration::from_secs(10), wait, move |connected| {
+            std::thread::sleep(slow_start);
+            connected();
+            7
+        });
+        assert!(matches!(got, Bounded::Done(7)));
+        // A round longer than the wait is abandoned.
+        let got = bounded(Duration::from_secs(10), wait, move |connected| {
+            connected();
+            std::thread::sleep(slow_start);
+        });
+        assert!(matches!(got, Bounded::TimedOut));
+        // A start that never ends.
+        let got = bounded(wait, wait, move |_| std::thread::sleep(slow_start));
+        assert!(matches!(got, Bounded::NotConnected));
+        // A failure before connecting comes back as it is.
+        let got = bounded(Duration::from_secs(10), wait, |_| "refused");
+        assert!(matches!(got, Bounded::Done("refused")));
+    }
 
     #[test]
     fn a_resolve_without_an_answer_in_time_is_not_a_success() {

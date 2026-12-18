@@ -44,8 +44,10 @@ Triggers, each a full round that waits:
 
 `--timeout` changes the wait. Exit code: 0 in sync, 1 paths left (conflicts, blocked) or
 no answer in time, 2 error (for instance the session is not connected). Through the
-daemon, a round that outlives the wait still runs; here it is abandoned and the next
-round recovers it (I8).
+daemon, a request still waiting for its turn when the wait ends is dropped, and a round
+that already started finishes. Without a daemon the wait starts once WSL and the peer
+are up (that start, up to 2 minutes on a cold WSL, is not counted), and a round that
+outlives it is abandoned; the next round recovers it (I8).
 
 `jumelle resolve` and `jumelle approve` work in the session's mode. `approve` is refused
 while the mode does not write a side the lot deletes on (`paused` writes neither; a lot

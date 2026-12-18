@@ -169,7 +169,7 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle approve <LOT-ID>` | Applies the deletions the mass-deletion guard held, by the lot id the sync printed: only those whose files both sides still hold as they were. Refused while the session's mode does not write a side the lot deletes on (always while `paused`); the lot waits under its id meanwhile. |
 | `jumelle flush [SESSION]` | A full round now in the session's [mode](#modes), and wait (`--timeout`, default 10 min). Exit codes of `sync`; `1` also when no answer came in time. |
 | `jumelle checkpoint [SESSION]` | A full round in both directions now, whatever the mode, and wait. |
-| `jumelle pull-now [SESSION]` | Brings Windows' changes to WSL now and waits at most `--timeout` (default 15 s): call it before an agent's turn. |
+| `jumelle pull-now [SESSION]` | Brings Windows' changes to WSL now and waits at most `--timeout` (default 15 s; without a daemon, starting WSL and the peer is not counted): call it before an agent's turn. |
 | `jumelle mode [MODE] [SESSION]` | Shows the mode, or changes it in a session the daemon runs: `two-way`, `push-only`, `pull-only`, `paused`. |
 | `jumelle session add\|remove\|list` | Names a `jumelle.toml` as a session for the daemon (`add NAME [--config FILE]`). |
 | `jumelle daemon start\|stop\|status` | The per-user background controller ([details](#-run-in-the-background)). |
