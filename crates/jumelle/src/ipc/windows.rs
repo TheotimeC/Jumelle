@@ -26,12 +26,14 @@ use windows_sys::Win32::{
     },
     Security::{
         Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1,
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT,
         },
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSECURITY_DESCRIPTOR,
-        SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-        TOKEN_USER, TokenIntegrityLevel, TokenUser,
+        DACL_SECURITY_INFORMATION, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
@@ -51,7 +53,8 @@ use windows_sys::Win32::{
     },
 };
 
-/// Consecutive failed connections after which `accept` gives up.
+/// Failed connections (other than clients that left at once) after which one `accept`
+/// gives up.
 const MAX_ACCEPT_FAILURES: u32 = 64;
 
 /// Pipe buffer sizes, each way. Hellos and most replies fit, so a write rarely waits.
@@ -356,14 +359,20 @@ impl Stream for Pipe {
 }
 
 /// The security descriptor of every instance: owner and only trustee the current user,
-/// no inheritance, medium mandatory label denying lower-integrity processes read and
-/// write access.
-pub(crate) fn sddl(user_sid: &str) -> String {
-    format!("O:{user_sid}D:P(A;;GA;;;{user_sid})S:(ML;;NWNR;;;ME)")
+/// no inheritance, a mandatory label at the daemon's level (medium; high when elevated)
+/// denying lower-integrity processes read and write access.
+pub(crate) fn sddl(own: &Identity) -> String {
+    let label = if own.integrity >= super::INTEGRITY_HIGH {
+        "HI"
+    } else {
+        "ME"
+    };
+    let sid = &own.user_sid;
+    format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NWNR;;;{label})")
 }
 
-fn security_descriptor(user_sid: &str) -> io::Result<Local> {
-    let text = wide(&sddl(user_sid));
+fn security_descriptor(own: &Identity) -> io::Result<Local> {
+    let text = wide(&sddl(own));
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: `text` is NUL-terminated; on success `sd` receives a LocalAlloc block that
     // `Local` frees.
@@ -412,9 +421,9 @@ fn create_instance(
 }
 
 impl Listener {
-    pub fn bind(name: &str, user_sid: &str, instances: u32) -> Result<Listener, Error> {
+    pub fn bind(name: &str, own: &Identity, instances: u32) -> Result<Listener, Error> {
         let wname = wide(name);
-        let sd = security_descriptor(user_sid)?;
+        let sd = security_descriptor(own)?;
         let next = create_instance(&wname, &sd, instances, true).map_err(|e| {
             match e.raw_os_error() {
                 // FILE_FLAG_FIRST_PIPE_INSTANCE: an instance of this name exists already.
@@ -462,12 +471,14 @@ impl Listener {
                 Ok(_) => {}
                 Err(_) if shutdown.is_set() => return Ok(None),
                 Err(e) => {
-                    // A client that connected and left already (`ERROR_NO_DATA`), or a
-                    // failed connection: reset this instance and wait again, unless the
-                    // pipe keeps failing.
-                    failures += 1;
-                    if failures > MAX_ACCEPT_FAILURES {
-                        return Err(Error::Io(e));
+                    // A client that connected and left already (`ERROR_NO_DATA`) is
+                    // ordinary; any other failure counts, so a broken pipe does not spin.
+                    if e.raw_os_error() != Some(ERROR_NO_DATA as i32) {
+                        failures += 1;
+                        if failures > MAX_ACCEPT_FAILURES {
+                            return Err(Error::Io(e));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     // SAFETY: `h` is a valid server pipe handle with no operation pending.
                     unsafe { DisconnectNamedPipe(h) };
@@ -483,8 +494,55 @@ impl Listener {
     /// The listening instance's security descriptor as SDDL (owner, DACL, label).
     #[cfg(test)]
     pub fn read_sddl(&self) -> io::Result<String> {
-        tests::read_sddl(raw(&self.next))
+        read_sddl(raw(&self.next))
     }
+}
+
+/// Reads a handle's owner, DACL and label back from the kernel, as SDDL.
+fn read_sddl(handle: HANDLE) -> io::Result<String> {
+    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `handle` is a valid kernel object handle with READ_CONTROL; the descriptor
+    // is a LocalAlloc block freed by `Local`.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            what,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if err != 0 {
+        return Err(os_error(err));
+    }
+    let sd = Local(sd);
+    let mut text = null_mut();
+    // SAFETY: `sd.0` is the descriptor just read; `text` receives a LocalAlloc string.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd.0,
+            SDDL_REVISION_1,
+            what,
+            &mut text,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = Local(text.cast());
+    // SAFETY: a NUL-terminated string returned by the call above, alive in `text`.
+    Ok(unsafe { read_wide(text.0.cast()) })
+}
+
+/// The security descriptor of the pipe a client end is connected to, as SDDL (the client
+/// opened it with GENERIC_READ, which includes READ_CONTROL).
+pub(crate) fn pipe_identity(pipe: &Pipe) -> io::Result<String> {
+    read_sddl(raw(&pipe.handle))
 }
 
 /// Fetches one token information class into an 8-byte aligned buffer.
@@ -623,8 +681,8 @@ pub(crate) fn connect(
             }
             ERROR_ACCESS_DENIED => {
                 return Err(Error::Refused(format!(
-                    "access to {name} is denied: the pipe was not created by this user's \
-                     daemon (another program may hold the name)"
+                    "access to {name} is denied: the daemon runs elevated (it serves \
+                     elevated commands only), or another program holds the name"
                 )));
             }
             err => return Err(Error::Io(os_error(err))),
@@ -649,54 +707,6 @@ pub(crate) fn connect(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use windows_sys::Win32::Security::{
-        Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
-        },
-        DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    };
-
-    /// Reads a handle's owner, DACL and label back from the kernel, as SDDL.
-    pub(crate) fn read_sddl(handle: HANDLE) -> io::Result<String> {
-        let what =
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: `handle` is a valid kernel object handle with READ_CONTROL; the
-        // descriptor is a LocalAlloc block freed by `Local`.
-        let err = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_KERNEL_OBJECT,
-                what,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut sd,
-            )
-        };
-        if err != 0 {
-            return Err(os_error(err));
-        }
-        let sd = Local(sd);
-        let mut text = null_mut();
-        // SAFETY: `sd.0` is the descriptor just read; `text` receives a LocalAlloc string.
-        if unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd.0,
-                SDDL_REVISION_1,
-                what,
-                &mut text,
-                null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let text = Local(text.cast());
-        // SAFETY: a NUL-terminated string returned by the call above, alive in `text`.
-        Ok(unsafe { read_wide(text.0.cast()) })
-    }
 
     /// Creates a bare pipe instance with any SDDL (a squatter, a foreign server).
     pub(crate) fn raw_instance(
@@ -731,7 +741,8 @@ pub(crate) mod tests {
         if started == 0 {
             // SAFETY: reads the calling thread's last error; no pointers.
             match unsafe { GetLastError() } {
-                ERROR_PIPE_CONNECTED => {}
+                // Connected (and perhaps gone already: reads see the end).
+                ERROR_PIPE_CONNECTED | ERROR_NO_DATA => {}
                 ERROR_IO_PENDING => {
                     let deadline = Instant::now() + std::time::Duration::from_secs(10);
                     wait(h, &mut ov, Some(deadline), None)?;

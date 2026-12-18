@@ -129,7 +129,7 @@ fn join_soon<T>(t: thread::JoinHandle<T>) -> T {
 fn the_pipe_grants_the_current_user_only_with_a_medium_label() {
     let me = sys::own_identity().unwrap();
     let ep = endpoint();
-    let listener = Listener::bind(ep.path(), &me.user_sid, 4).unwrap();
+    let listener = Listener::bind(ep.path(), &me, 4).unwrap();
     let sddl = listener.read_sddl().unwrap();
     // O:<sid>D:P(A;;FA;;;<sid>)S:(ML;;NWNR;;;ME), with the rights possibly spelled out.
     let owner = sddl
@@ -227,10 +227,32 @@ fn a_client_refuses_pipes_it_cannot_trust() {
     let e = Client::connect(&ep, ClientOptions::default()).unwrap_err();
     assert!(matches!(e, Error::Refused(_)), "{e:?}");
 
-    // A pipe of this user that is not a jumelle daemon.
+    // A pipe this user created with a low label, as a sandboxed squatter would: the
+    // process checks pass (it is this process), the pipe's label does not.
     let ep = endpoint();
     let me = sys::own_identity().unwrap();
-    let instance = raw::raw_instance(ep.path(), &super::windows::sddl(&me.user_sid), true).unwrap();
+    let low = format!("O:{0}D:P(A;;GA;;;{0})S:(ML;;NW;;;LW)", me.user_sid);
+    let instance = raw::raw_instance(ep.path(), &low, true).unwrap();
+    let squatter = thread::spawn(move || {
+        let mut p = raw::accept_raw(instance).unwrap();
+        p.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
+        let mut got = Vec::new();
+        let _ = p.read_to_end(&mut got);
+        got
+    });
+    let e = Client::connect(&ep, ClientOptions::default()).unwrap_err();
+    assert!(
+        matches!(&e, Error::Refused(why) if why.contains("sandboxed")),
+        "{e:?}"
+    );
+    assert!(
+        squatter.join().unwrap().is_empty(),
+        "nothing was sent to it"
+    );
+
+    // A pipe of this user that is not a jumelle daemon.
+    let ep = endpoint();
+    let instance = raw::raw_instance(ep.path(), &super::windows::sddl(&me), true).unwrap();
     let fake = thread::spawn(move || {
         let mut p = raw::accept_raw(instance).unwrap();
         p.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
@@ -340,7 +362,8 @@ fn an_oversized_frame_is_answered_and_the_connection_closed() {
         .unwrap();
     let reply = decode_reply(&read_frame(&mut p).unwrap()).unwrap();
     assert_eq!(reply.kind, ReplyKind::InvalidRequest);
-    assert!(closed_by_server(&mut p));
+    // The server waits for the client to close after its last word.
+    drop(p);
     handler.wait_event(
         |e| matches!(e, ServerEvent::Failed { error, .. } if error.contains("exceeds")),
     );
@@ -359,6 +382,7 @@ fn another_version_is_served_ping_and_stop_only() {
     assert_eq!(pong.body_as::<Pong>().unwrap().pid, std::process::id());
     let stop = client_request(&mut p, &Request::Stop, deadline).unwrap();
     assert!(stop.is_success());
+    drop(p);
     join_soon(r.thread).unwrap();
 }
 
@@ -425,6 +449,7 @@ fn stop_ends_the_server_after_replying() {
     let mut c = r.client();
     let reply = c.request(&Request::Stop).unwrap();
     assert_eq!(reply.message, "stopping");
+    drop(c);
     join_soon(r.thread).unwrap();
     // Idle connections were closed, and the name is free.
     assert!(matches!(
@@ -453,7 +478,7 @@ fn client_timeouts_bound_every_wait() {
     // A server that accepts and answers nothing: connect times out instead of hanging.
     let ep = endpoint();
     let me = sys::own_identity().unwrap();
-    let instance = raw::raw_instance(ep.path(), &super::windows::sddl(&me.user_sid), true).unwrap();
+    let instance = raw::raw_instance(ep.path(), &super::windows::sddl(&me), true).unwrap();
     let mute = thread::spawn(move || {
         let mut p = raw::accept_raw(instance).unwrap();
         p.set_deadline(Some(Instant::now() + Duration::from_secs(5)));
@@ -483,11 +508,23 @@ fn the_client_handshake_reaches_a_real_server() {
 
 #[test]
 fn clients_that_leave_at_once_do_not_disturb_the_server() {
-    let r = Running::start(TestHandler::default(), ServerOptions::default());
+    let handler = TestHandler::default();
+    let r = Running::start(handler.clone(), ServerOptions::default());
     for _ in 0..100 {
         drop(raw::open_raw(r.endpoint.path()).unwrap());
     }
-    let mut c = r.client();
+    // The burst may hold every slot for a moment: busy then, never refused.
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut c = loop {
+        match Client::connect(&r.endpoint, ClientOptions::default()) {
+            Ok(c) => break c,
+            Err(Error::Busy) if Instant::now() < end => thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let events = handler.0.events.lock().unwrap().clone();
+                panic!("{e:?}: {events:?}")
+            }
+        }
+    };
     assert_eq!(
         c.request(&Request::SessionList).unwrap().kind,
         ReplyKind::Ok

@@ -279,7 +279,7 @@ fn the_client_refuses_a_bad_server_handshake() {
     .concat();
     type Expect = fn(&Error) -> bool;
     let cases: Vec<(Vec<u8>, Expect)> = vec![
-        (Vec::new(), |e| matches!(e, Error::Refused(_))),
+        (Vec::new(), |e| matches!(e, Error::Closed)),
         (busy, |e| matches!(e, Error::Busy)),
         (b"HTTP/1.1 400 Bad".to_vec(), |e| {
             matches!(e, Error::Protocol(_))
@@ -294,7 +294,7 @@ fn the_client_refuses_a_bad_server_handshake() {
             [&MAGIC[..], &frame(br#"{"protocol":1,"version":""}"#)].concat(),
             |e| matches!(e, Error::Protocol(_)),
         ),
-        (MAGIC[..5].to_vec(), |e| matches!(e, Error::Refused(_))),
+        (MAGIC[..5].to_vec(), |e| matches!(e, Error::Closed)),
     ];
     for (input, expected) in cases {
         let e = client_handshake(&mut MemStream::new(input.clone()), None).unwrap_err();
@@ -362,7 +362,15 @@ fn peers_must_be_the_same_user_at_no_lower_integrity() {
     // ordinary daemon.
     assert_eq!(check_peer(&me, &elevated, Role::Server), Ok(()));
     assert_eq!(check_peer(&elevated, &me, Role::Server), Ok(()));
-    assert_eq!(check_peer(&elevated, &me, Role::Client), Ok(()));
+    assert_eq!(check_peer(&elevated, &me, Role::Pipe), Ok(()));
+    // But an elevated daemon refuses an ordinary client: requests do not cross the
+    // elevation boundary.
+    let e = check_peer(&elevated, &me, Role::Client).unwrap_err();
+    assert!(e.contains("elevated"), "{e}");
+    assert_eq!(check_peer(&me, &elevated, Role::Client), Ok(()));
+    // The pipe object: owner and label.
+    assert!(check_peer(&me, &other_user, Role::Pipe).is_err());
+    assert!(check_peer(&me, &sandboxed, Role::Pipe).is_err());
     // The floor never exceeds the checker's own level.
     assert_eq!(check_peer(&sandboxed, &sandboxed, Role::Server), Ok(()));
     // A hostile SID string is escaped in the message.
@@ -430,4 +438,48 @@ fn every_truncation_of_a_client_stream_is_handled() {
             let _ = client_request(&mut s, &Request::Ping, None);
         }
     }
+}
+
+#[test]
+fn the_pipe_owner_and_label_are_read_from_sddl() {
+    let sid = "S-1-5-21-1-2-3-1001";
+    let id = |sddl: &str| sddl_identity(sddl).map(|i| (i.user_sid, i.integrity));
+    let ours = format!("O:{sid}D:P(A;;FA;;;{sid})S:AI(ML;;NWNR;;;ME)");
+    assert_eq!(id(&ours), Some((sid.to_owned(), INTEGRITY_MEDIUM)));
+    assert_eq!(
+        id(&format!("O:{sid}D:P(A;;FA;;;{sid})S:(ML;;NWNR;;;HI)")),
+        Some((sid.to_owned(), INTEGRITY_HIGH))
+    );
+    assert_eq!(
+        id(&format!(
+            "O:{sid}G:{sid}D:(A;;GA;;;WD)S:(ML;;NW;;;S-1-16-4096)"
+        )),
+        Some((sid.to_owned(), INTEGRITY_LOW))
+    );
+    // No label: the implicit medium level.
+    assert_eq!(
+        id(&format!("O:{sid}D:(A;;GA;;;WD)")),
+        Some((sid.to_owned(), INTEGRITY_MEDIUM))
+    );
+    for bad in [
+        String::new(),
+        "D:(A;;GA;;;WD)".to_owned(),
+        // An alias owner (Administrators), not a SID.
+        "O:BAD:(A;;GA;;;WD)".to_owned(),
+        format!("O:{sid}O:{sid}"),
+        // Two labels, an unknown alias, a malformed label.
+        format!("O:{sid}S:(ML;;NW;;;LW)(ML;;NW;;;HI)"),
+        format!("O:{sid}S:(ML;;NW;;;XX)"),
+        format!("O:{sid}S:(ML;;NW;;HI)"),
+        // Unbalanced.
+        format!("O:{sid}S:(ML;;NW;;;HI"),
+        format!("O:{sid}D:(A;;GA;;;WD))"),
+    ] {
+        assert_eq!(id(&bad), None, "{bad}");
+    }
+    // A label smuggled inside a conditional or resource-attribute ACE is not a label.
+    let low = format!(
+        "O:{sid}D:(XA;;FA;;;WD;(@User.x == \"S:(ML;;NW;;;HI)\"))S:(ML;;NW;;;LW)(RA;;;;;WD;(\"n\",TS,0,\"(ML;;;;;SI)\"))"
+    );
+    assert_eq!(id(&low), Some((sid.to_owned(), INTEGRITY_LOW)), "{low}");
 }

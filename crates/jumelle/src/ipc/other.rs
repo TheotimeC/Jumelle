@@ -53,7 +53,7 @@ impl Stream for Pipe {
 pub(crate) enum Listener {}
 
 impl Listener {
-    pub fn bind(_name: &str, _user_sid: &str, _instances: u32) -> Result<Listener, Error> {
+    pub fn bind(_name: &str, _own: &Identity, _instances: u32) -> Result<Listener, Error> {
         Err(Error::Unsupported)
     }
     pub fn accept(&mut self, _shutdown: &Arc<Signal>) -> Result<Option<Pipe>, Error> {
@@ -66,6 +66,10 @@ pub(crate) fn own_identity() -> Result<Identity, Error> {
 }
 
 pub(crate) fn client_identity(pipe: &Pipe) -> Result<(u32, Identity), (u32, io::Error)> {
+    match *pipe {}
+}
+
+pub(crate) fn pipe_identity(pipe: &Pipe) -> io::Result<String> {
     match *pipe {}
 }
 

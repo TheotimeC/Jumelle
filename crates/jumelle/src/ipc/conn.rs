@@ -107,7 +107,26 @@ pub(crate) enum Ended {
     Stop,
 }
 
-/// Tells a verified client that the daemon serves too many connections already.
+/// Waits until the client closed its end, at most `timeout`, discarding what it sends:
+/// closing a pipe handle discards what the other end has not read yet, so the server
+/// lingers after a last message (busy, the reply to `Stop`, a refused frame).
+pub(crate) fn linger<S: Stream + ?Sized>(s: &mut S, timeout: Duration) {
+    s.set_deadline(after(timeout));
+    let mut sink = [0u8; 4096];
+    let mut total = 0;
+    while let Ok(n) = s.read(&mut sink) {
+        total += n;
+        if n == 0 || total > MAX_FRAME {
+            break;
+        }
+    }
+}
+
+/// Longest a server lingers for a busy client to read its refusal.
+const BUSY_LINGER: Duration = Duration::from_secs(1);
+
+/// Tells a verified client that the daemon serves too many connections already, and
+/// waits (briefly) for it to read that.
 pub(crate) fn refuse_busy<S: Stream + ?Sized>(s: &mut S, options: &ServerOptions) {
     s.set_deadline(after(options.write_timeout));
     let hello = ServerHello {
@@ -115,7 +134,12 @@ pub(crate) fn refuse_busy<S: Stream + ?Sized>(s: &mut S, options: &ServerOptions
         version: crate::VERSION.to_owned(),
         busy: true,
     };
-    let _ = s.write_all(MAGIC).and_then(|()| write_json(s, &hello));
+    if s.write_all(MAGIC)
+        .and_then(|()| write_json(s, &hello))
+        .is_ok()
+    {
+        linger(s, BUSY_LINGER.min(options.write_timeout));
+    }
 }
 
 fn restart_hint() -> &'static str {
@@ -176,11 +200,10 @@ pub(crate) fn serve<S: Stream + ?Sized, H: Handler + ?Sized>(
             Err(FrameError::TooLarge(n)) => {
                 let message =
                     format!("a request of {n} bytes exceeds the {MAX_FRAME} bytes allowed");
-                let _ = send(
-                    s,
-                    &Reply::error(ReplyKind::InvalidRequest, &message),
-                    options,
-                );
+                let refusal = Reply::error(ReplyKind::InvalidRequest, &message);
+                if send(s, &refusal, options).is_ok() {
+                    linger(s, options.write_timeout);
+                }
                 return Err(Error::Protocol(message));
             }
             Err(FrameError::Io(e)) => return Err(io_error(e, "waiting for a request")),
@@ -249,6 +272,7 @@ pub(crate) fn serve<S: Stream + ?Sized, H: Handler + ?Sized>(
         };
         send(s, &reply, options)?;
         if stop && reply.is_success() {
+            linger(s, options.write_timeout);
             return Ok(Ended::Stop);
         }
     }
@@ -282,34 +306,23 @@ pub(crate) struct Hello {
     pub version: String,
 }
 
-/// The client half of the handshake, all within `deadline`.
+/// The client half of the handshake, all within `deadline`. [`Error::Closed`] means the
+/// daemon closed the connection before its hello: it was overloaded, or did not accept
+/// this process.
 pub(crate) fn client_handshake<S: Stream + ?Sized>(
     s: &mut S,
     deadline: Option<Instant>,
 ) -> Result<Hello, Error> {
-    let refused = || {
-        Error::Refused(
-            "the daemon closed the connection before the handshake: it did not accept this \
-             process as its user's"
-                .into(),
-        )
-    };
     s.set_deadline(deadline);
     if let Err(e) = s
         .write_all(MAGIC)
         .and_then(|()| write_json(s, &ClientHello::ours()))
     {
-        return Err(match io_error(e, "sending the handshake") {
-            Error::Closed => refused(),
-            other => other,
-        });
+        return Err(io_error(e, "sending the handshake"));
     }
     let mut magic = [0u8; 8];
     if let Err(e) = s.read_exact(&mut magic) {
-        return Err(match io_error(e, "waiting for the daemon's handshake") {
-            Error::Closed => refused(),
-            other => other,
-        });
+        return Err(io_error(e, "waiting for the daemon's handshake"));
     }
     if &magic != MAGIC {
         return Err(Error::Protocol(format!(
