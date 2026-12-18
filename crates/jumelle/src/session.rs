@@ -867,10 +867,11 @@ impl Session {
                 recovery.open.len()
             );
             closes = recovery.closes;
-            if let Some(store) = &mut self.store
-                && let Err(e) = store.progress(recovery.last, &recovery.entries)
-            {
-                trace!("controller", "recovery not journaled: {e}");
+            if let Some(store) = &mut self.store {
+                if let Err(e) = store.progress(recovery.last, &recovery.entries) {
+                    trace!("controller", "recovery not journaled: {e}");
+                }
+                store.keep_open(&recovery.open);
             }
             self.open_lots = recovery.open;
         }

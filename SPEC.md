@@ -687,7 +687,8 @@ The path guard, used for every write, rename, trash and conflict placement:
 > per file. Restart: a lot without a commit is open; the next full round, after the
 > identity check (I7), records each of its targets that both scans show and leaves every
 > other path at its entry; a lot with a target at or below a path the scan could not read
-> stays open (with every later lot) until a full round can read it; so the reconciliation redoes or undoes what remains (a version
+> stays open until a full round can read it (only such lots: the round's commit closes
+> every other one, writing a snapshot when they come after a lot kept open); so the reconciliation redoes or undoes what remains (a version
 > moved aside whose replacement never landed is "modified against deleted" and is copied
 > again); nothing is ever moved or deleted by recovery itself (I1), and every deletion it
 > leads to passes the mass-deletion guard again (I6). Reading stops at the first torn,

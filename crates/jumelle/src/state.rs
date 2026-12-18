@@ -466,6 +466,9 @@ pub(crate) struct StateStore<D> {
     /// Lots without a commit, as the files hold them: a compaction writes them in the
     /// snapshot, until a full round recovers and closes them.
     open: Vec<OpenLot>,
+    /// The lots a full round's recovery keeps open (see [`keep_open`](Self::keep_open)),
+    /// until the round's commit.
+    keep: Option<Vec<u64>>,
     /// The journal is compacted into a new snapshot when a commit would make it larger
     /// than this, or than the snapshot.
     pub compact_at: u64,
@@ -524,6 +527,7 @@ impl<D: Disk> StateStore<D> {
             rebase: false,
             foreign: false,
             open: Vec::new(),
+            keep: None,
             compact_at: 1 << 20,
         };
         let Some(base) = base else {
@@ -640,6 +644,7 @@ impl<D: Disk> StateStore<D> {
             rebase: true,
             foreign,
             open: Vec::new(),
+            keep: None,
             compact_at: 1 << 20,
         })
     }
@@ -801,11 +806,19 @@ impl<D: Disk> StateStore<D> {
         .map(drop)
     }
 
+    /// After a full round's recovery: of the open lots after the ones its commit closes
+    /// (see [`journal::Recovery`]), only `open` stay open. The next commit closes the
+    /// others too, with a snapshot (a commit record closes the lots up to an id only).
+    pub(crate) fn keep_open(&mut self, open: &[OpenLot]) {
+        self.keep = Some(open.iter().map(|l| l.lot).collect());
+    }
+
     /// Ends a round: `entries` are what it settled, `next` the resulting state. Closes lot
-    /// `lot` (if the round wrote an intent) and the open lots up to `closes`. Compacts
-    /// into a new snapshot (which keeps the lots still open) after a first sync, after a
-    /// failed write, or when the journal grows past [`compact_at`](Self::compact_at) and
-    /// the snapshot's size.
+    /// `lot` (if the round wrote an intent), the open lots up to `closes`, and those its
+    /// recovery did not keep open (see [`keep_open`](Self::keep_open)). Compacts into a
+    /// new snapshot (which keeps the lots still open) after a first sync, after a failed
+    /// write, when lots after `closes` are closed, or when the journal grows past
+    /// [`compact_at`](Self::compact_at) and the snapshot's size.
     pub(crate) fn commit(
         &mut self,
         first: bool,
@@ -814,14 +827,21 @@ impl<D: Disk> StateStore<D> {
         entries: &[Change],
         next: &Saved,
     ) -> io::Result<()> {
-        if !first && !self.rebase && entries.is_empty() && lot.is_none() && closes == 0 {
-            return Ok(());
-        }
         // What the round's state no longer holds open, whether or not the files get to
         // say so (a failed write makes the next one a snapshot of this).
         self.open.retain(|l| Some(l.lot) != lot && l.lot > closes);
+        let mut trimmed = false;
+        if let Some(keep) = self.keep.take() {
+            let kept = self.open.len();
+            self.open.retain(|l| keep.contains(&l.lot));
+            trimmed = self.open.len() != kept;
+        }
+        if !first && !self.rebase && !trimmed && entries.is_empty() && lot.is_none() && closes == 0
+        {
+            return Ok(());
+        }
         let size = self.end + journal::COMMIT_OVERHEAD + journal::entries_len(entries);
-        if first || self.rebase || size > self.compact_at.max(self.snapshot_len) {
+        if first || self.rebase || trimmed || size > self.compact_at.max(self.snapshot_len) {
             return self.compact(next);
         }
         let record = Record::Commit {
@@ -1303,6 +1323,48 @@ mod tests {
         let disk = store.into_disk();
         assert_eq!(disk.journal.as_ref().unwrap()[7], journal::VERSION);
         assert_eq!(reopen(&disk).1.saved, Some(next));
+    }
+
+    #[test]
+    fn a_recovery_closes_the_lots_after_one_it_keeps_open() {
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        // Lots interrupted one after the other: the first targets a path a scan cannot
+        // read, the others do not.
+        let mut lots = Vec::new();
+        for path in ["held/x", "a", "b", "c"] {
+            let (mut again, _) = reopen(store.disk_mut());
+            lots.push(
+                again
+                    .begin(Some(&sample()), intent(&[dir_entry(path)]), &[])
+                    .unwrap(),
+            );
+            store = again;
+        }
+        let (mut store, loaded) = reopen(store.disk_mut());
+        assert_eq!(loaded.open.len(), 4);
+        // A full round's recovery keeps only the first open; its commit (here with nothing
+        // else to record) closes the others, though they come after it.
+        let recovery = journal::recover_lots(
+            loaded.open,
+            &mut sample().agreed,
+            &crate::settle::View::default(),
+            &crate::settle::View::default(),
+            &["held"],
+        );
+        assert_eq!(recovery.open.len(), 1);
+        store.keep_open(&recovery.open);
+        store
+            .commit(false, None, recovery.closes, &[], &sample())
+            .unwrap();
+        let (mut store, loaded) = reopen(store.disk_mut());
+        let open: Vec<u64> = loaded.open.iter().map(|l| l.lot).collect();
+        assert_eq!(open, [lots[0]]);
+        // The next commit keeps it open, without rewriting anything.
+        let writes = store.disk_mut().writes;
+        store.commit(false, None, 0, &[], &sample()).unwrap();
+        assert_eq!(store.disk_mut().writes, writes);
+        assert_eq!(reopen(store.disk_mut()).1.open.len(), 1);
     }
 
     #[test]

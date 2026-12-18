@@ -1071,6 +1071,7 @@ impl World {
                 recovery.open.iter().map(|l| l.lot).collect::<Vec<_>>()
             ));
             (recovered, closes, recovered_lot) = (recovery.entries, recovery.closes, recovery.last);
+            self.store.keep_open(&recovery.open);
             self.open = recovery.open;
         }
         let agreed = self.agreed.clone();
