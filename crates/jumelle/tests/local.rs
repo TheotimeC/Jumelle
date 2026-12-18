@@ -90,6 +90,30 @@ impl Drop for Connected {
     }
 }
 
+/// Renames like a user would, between two sync rounds. On Windows CI both "sides" are NTFS
+/// folders: a just-finished round (the in-process peer closing its handles) or the runner's
+/// antivirus scanning a file just written can hold it for a moment, which a user would
+/// simply retry. Real WSL roots are ext4, where open handles never block a rename.
+fn user_rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if tries < 40 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("test rename {} -> {}: {e}", from.display(), to.display()),
+                ));
+            }
+            Ok(()) => return Ok(()),
+        }
+    }
+}
+
 fn skipped(r: &SyncReport) -> Vec<(&str, Side, SkipReason)> {
     r.skipped
         .iter()
@@ -632,7 +656,7 @@ fn a_renamed_file_is_renamed_on_the_other_side_without_copying() -> io::Result<(
         p.write(side, "keep", b"keep");
         let mut c = p.connect(SyncOptions::default())?;
         assert!(c.sync()?.is_converged());
-        fs::rename(
+        user_rename(
             p.path(side, "dir/old name.txt"),
             p.path(side, "dir/new name.txt"),
         )?;
@@ -675,7 +699,7 @@ fn a_moved_folder_is_moved_on_the_other_side_without_copying() -> io::Result<()>
         let mut c = p.connect(SyncOptions::default())?;
         assert!(c.sync()?.is_converged());
         fs::create_dir_all(p.path(side, "src"))?;
-        fs::rename(p.path(side, "old"), p.path(side, "src/new"))?;
+        user_rename(p.path(side, "old"), p.path(side, "src/new"))?;
         let r = c.sync()?;
         only_moves(&p, &r);
         assert_eq!(r.moved.len(), 4, "{:?}", r.moved);
@@ -707,7 +731,7 @@ fn a_move_whose_source_changed_after_the_scan_is_not_done() -> io::Result<()> {
         p.write(Side::Windows, "a.txt", b"version 1");
         let mut c = p.connect(SyncOptions::default())?;
         assert!(c.sync()?.is_converged());
-        fs::rename(p.path(side, "a.txt"), p.path(side, "b.txt"))?;
+        user_rename(p.path(side, "a.txt"), p.path(side, "b.txt"))?;
         // The other side edits the source between the scan and the move.
         let source = p.path(other(side), "a.txt");
         let edit = SyncOptions::default().on_progress(move |e| {
@@ -748,11 +772,11 @@ fn a_case_only_rename_on_wsl_reaches_windows() -> io::Result<()> {
     p.write(Side::Windows, "Src/main.rs", b"code");
     let mut c = p.connect(SyncOptions::default())?;
     c.sync()?;
-    fs::rename(
+    user_rename(
         p.path(Side::Wsl, "Readme.md"),
         p.path(Side::Wsl, "README.md"),
     )?;
-    fs::rename(p.path(Side::Wsl, "Src"), p.path(Side::Wsl, "src"))?;
+    user_rename(p.path(Side::Wsl, "Src"), p.path(Side::Wsl, "src"))?;
     let r = c.sync()?;
     assert!(r.is_converged(), "{r:?}");
     assert_eq!(listing(&p.local), ["README.md", "src/main.rs"]);

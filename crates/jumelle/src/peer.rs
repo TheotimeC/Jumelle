@@ -389,6 +389,10 @@ fn round(
                 trace!("peer", "send done: {sent:?}");
                 sent.and(received)
             })?;
+            // Done with the tree: release folder handles before the last replies, so the
+            // controller never returns while we still hold a folder open (Windows refuses
+            // to rename or delete an open folder).
+            tree.reset();
             let displaced: Vec<DisplaceOutcome> = applied
                 .displaced
                 .into_iter()
