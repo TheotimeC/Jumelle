@@ -493,11 +493,9 @@ fn inherit_only_labels_do_not_label_the_pipe() {
         id(&format!("O:{sid}S:(ML;OICIIO;NW;;;HI)(ML;;NW;;;LW)")),
         Some((sid.to_owned(), INTEGRITY_LOW))
     );
-    // Only an inherit-only label: the object has none of its own (implicit medium).
-    assert_eq!(
-        id(&format!("O:{sid}S:(ML;CIIO;NW;;;SI)")),
-        Some((sid.to_owned(), INTEGRITY_MEDIUM))
-    );
+    // Only inherit-only labels: refused rather than read as the implicit medium level.
+    assert_eq!(id(&format!("O:{sid}S:(ML;CIIO;NW;;;SI)")), None);
+    assert_eq!(id(&format!("O:{sid}S:(ML;CIIO;NW;;;LW)")), None);
     // `IO` must be a whole flag, and the flags well-formed.
     assert_eq!(
         id(&format!("O:{sid}S:(ML;OI;NW;;;HI)")),

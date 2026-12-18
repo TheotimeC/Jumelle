@@ -423,8 +423,10 @@ pub fn check_peer(own: &Identity, peer: &Identity, role: Role) -> Result<(), Str
 /// Reads the owner and mandatory label of an object from its SDDL text (as
 /// `ConvertSecurityDescriptorToStringSecurityDescriptorW` writes it). The owner must be a
 /// SID string; the label, if any, one top-level `ML` ACE of the SACL whose trustee is an
-/// integrity alias or `S-1-16-<level>` (inherit-only `ML` ACEs do not label the object and
-/// are skipped); no label means the implicit medium level.
+/// integrity alias or `S-1-16-<level>`; no label means the implicit medium level. An
+/// inherit-only `ML` ACE does not label the object: it is skipped next to the object's own
+/// label, and a SACL with only such labels is refused (fail closed rather than read it as
+/// the implicit medium level).
 /// Components and ACEs are only recognised at the top level, outside quotes, so text
 /// inside a conditional or resource-attribute ACE cannot pose as either. `None` if the
 /// text is not read so.
@@ -464,7 +466,7 @@ pub(crate) fn sddl_identity(sddl: &str) -> Option<Identity> {
         return None;
     }
     let mut integrity = INTEGRITY_MEDIUM;
-    let mut labels = 0;
+    let (mut labels, mut inherit_only) = (0, 0);
     for ace in top_level_groups(body(b'S').unwrap_or(""))? {
         let fields: Vec<&str> = ace.split(';').collect();
         if fields.first() != Some(&"ML") {
@@ -480,6 +482,7 @@ pub(crate) fn sddl_identity(sddl: &str) -> Option<Identity> {
             return None;
         }
         if flags.chunks(2).any(|f| f == b"IO") {
+            inherit_only += 1;
             continue;
         }
         labels += 1;
@@ -492,7 +495,7 @@ pub(crate) fn sddl_identity(sddl: &str) -> Option<Identity> {
             sid => sid.strip_prefix("S-1-16-")?.parse().ok()?,
         };
     }
-    (labels <= 1).then(|| Identity {
+    (labels <= 1 && (labels == 1 || inherit_only == 0)).then(|| Identity {
         user_sid: owner.to_owned(),
         integrity,
     })
