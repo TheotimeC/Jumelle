@@ -275,3 +275,93 @@ fn daemon_lifecycle_and_routing() {
     assert!(log.contains("mode push-only -> two-way"), "{log}");
     assert!(log.contains("exited"), "{log}");
 }
+
+/// Runs `sh -c script` in the test distribution.
+fn wsl(distro: &str, script: &str) -> std::process::Output {
+    Command::new("wsl.exe")
+        .args(["--distribution", distro, "--exec", "/bin/sh", "-c", script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// Waits until the daemon says its session `web` is running.
+fn until_running(env: &Env) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let v = env.run(&["daemon", "status", "--json"]).json();
+        if v["sessions"][0]["host"] == "running" {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "not running: {v}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// The daemon and `run` against the real peer in WSL (`JUMELLE_TEST_PEER`,
+/// `JUMELLE_TEST_DISTRO`, as for the library's WSL suite). Run from PowerShell:
+/// `cargo test -p jumelle-cli --test daemon -- --ignored`.
+#[test]
+#[ignore = "needs WSL and an installed peer"]
+fn daemon_and_run_against_real_wsl() {
+    let peer = std::env::var("JUMELLE_TEST_PEER").expect("JUMELLE_TEST_PEER");
+    let distro = std::env::var("JUMELLE_TEST_DISTRO").unwrap_or_else(|_| "Ubuntu".into());
+    let mut env = Env::new();
+    let linux = format!(
+        "/tmp/jumelle-cli-daemon-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    );
+    assert!(
+        wsl(&distro, &format!("mkdir -p '{linux}'"))
+            .status
+            .success()
+    );
+    std::fs::write(
+        env.project().join("jumelle.toml"),
+        format!("windows = 'w'\nlinux = '{linux}'\ndistro = '{distro}'\npeer = '{peer}'\n"),
+    )
+    .unwrap();
+    let w = env.project().join("w");
+    assert_eq!(env.run(&["session", "add", "web"]).code, 0);
+    env.start_daemon();
+    until_running(&env);
+
+    // Two-way through the daemon.
+    std::fs::write(w.join("a.txt"), "from windows").unwrap();
+    let out = env.run(&["flush", "web"]);
+    assert_eq!(out.code, 0, "{} / {}", out.stdout, out.stderr);
+    let cat = wsl(&distro, &format!("cat '{linux}/a.txt'"));
+    assert_eq!(String::from_utf8_lossy(&cat.stdout), "from windows");
+
+    // Pull-only: WSL's change is queued, then a take-over run (two-way) brings it.
+    assert_eq!(env.run(&["mode", "pull-only", "web"]).code, 0);
+    assert!(
+        wsl(&distro, &format!("printf agent > '{linux}/b.txt'"))
+            .status
+            .success()
+    );
+    let out = env.run(&["flush", "web", "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.json()["queued"][0]["path"], "b.txt", "{}", out.stdout);
+    assert!(!w.join("b.txt").exists());
+    let v = env.run(&["status", "--json"]).json();
+    assert_eq!(v["mode"], "pull-only", "{v}");
+    assert_eq!(v["counts"]["queued_to_windows"], 1, "{v}");
+    assert_eq!(env.run(&["pull-now", "web"]).code, 0);
+    assert!(!w.join("b.txt").exists());
+
+    let out = env.run(&["run", "--take-over", "--stop-on-eof"]);
+    assert_eq!(out.code, 0, "{} / {}", out.stdout, out.stderr);
+    assert_eq!(std::fs::read(w.join("b.txt")).unwrap(), b"agent");
+    // The daemon takes the pair back once the run has ended.
+    until_running(&env);
+
+    std::fs::write(w.join("c.txt"), "last").unwrap();
+    let out = env.run(&["daemon", "stop", "--json"]);
+    assert_eq!(out.code, 0, "{} / {}", out.stdout, out.stderr);
+    env.daemon = None;
+    let cat = wsl(&distro, &format!("cat '{linux}/c.txt'"));
+    assert_eq!(String::from_utf8_lossy(&cat.stdout), "last");
+    wsl(&distro, &format!("rm -rf '{linux}'"));
+}

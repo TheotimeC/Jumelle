@@ -64,8 +64,13 @@ impl World {
     }
 
     fn host(&self, connector: Connector) -> Arc<Host> {
+        self.host_with(connector, Duration::ZERO)
+    }
+
+    /// With this take-over hold-off.
+    fn host_with(&self, connector: Connector, hold_off: Duration) -> Arc<Host> {
         let log = Arc::new(Log::open(Some(self.tmp.path().join("daemon.log"))));
-        Arc::new(Host::new(self.registry.clone(), connector, log).with_hold_off(Duration::ZERO))
+        Arc::new(Host::new(self.registry.clone(), connector, log).with_hold_off(hold_off))
     }
 
     fn log(&self) -> String {
@@ -181,6 +186,29 @@ impl Drop for Served {
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// The status of the sessions, between two rounds (they poll every 200 ms).
+fn settled(client: &mut ipc::Client, session: Option<&str>) -> StatusBody {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reply = client
+            .request(&Request::Status {
+                session: session.map(str::to_owned),
+            })
+            .unwrap();
+        let body: StatusBody = reply.body_as().unwrap();
+        let busy = body.sessions.iter().any(|s| {
+            s.status
+                .as_ref()
+                .is_none_or(|s| s.state.as_str() == "syncing")
+        });
+        if !busy {
+            return body;
+        }
+        assert!(Instant::now() < deadline, "always syncing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn report_of(reply: &Reply) -> SyncReport {
     let body: ReportBody = reply.body_as().unwrap();
     config::report_from_value(&body.report).unwrap()
@@ -223,8 +251,7 @@ fn hosts_two_sessions_and_serves_status_flush_and_mode() {
     assert_eq!(reply.kind, ReplyKind::UnknownSession, "{reply}");
 
     // Status: every session, then one, as status.json would say.
-    let reply = client.request(&Request::Status { session: None }).unwrap();
-    let body: StatusBody = reply.body_as().unwrap();
+    let body = settled(&mut client, None);
     assert_eq!(body.sessions.len(), 2);
     let status = body.sessions[0].status.as_ref().unwrap();
     assert_eq!(status.state.as_str(), "synced");
@@ -245,12 +272,7 @@ fn hosts_two_sessions_and_serves_status_flush_and_mode() {
     let report = report_of(&reply);
     assert_eq!(report.queued.len(), 1, "{report}");
     assert!(!world.wsl("a").join("held.txt").exists());
-    let reply = client
-        .request(&Request::Status {
-            session: Some("a".into()),
-        })
-        .unwrap();
-    let body: StatusBody = reply.body_as().unwrap();
+    let body = settled(&mut client, Some("a"));
     let status = body.sessions[0].status.as_ref().unwrap();
     assert_eq!(status.mode.as_deref(), Some("push-only"));
     assert_eq!(status.counts.queued_to_wsl, 1);
@@ -327,7 +349,8 @@ fn take_over_releases_the_pair_and_takes_it_back_afterwards() {
     let world = World::new();
     let a = world.config("a", "");
     world.register(&[("a", &a)]);
-    let host = world.host(connector(&world.state));
+    // Long enough for the foreground run below to take the pair first.
+    let host = world.host_with(connector(&world.state), Duration::from_secs(3));
     host.load().unwrap();
     running(&host, "a");
     fs::write(world.windows("a").join("before.txt"), "b").unwrap();

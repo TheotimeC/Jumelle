@@ -117,8 +117,10 @@ pub fn resolve(args: &ResolveArgs) -> io::Result<u8> {
         return Ok(code);
     }
     let r = args.pair.resolve()?;
-    let mut session = r.pair.connect(r.transport, r.options.clone())?;
-    let (report, code) = run_resolve(&mut session, &args.path, args.keep.into())?;
+    let (path, keep) = (args.path.as_str(), Side::from(args.keep));
+    let (report, code) = decide_here(&r, "resolve", &crate::engine::wsl, |s| {
+        run_resolve(s, path, keep)
+    })?;
     crate::print_report(&report, out);
     Ok(code)
 }
@@ -129,10 +131,38 @@ pub fn approve(args: &ApproveArgs) -> io::Result<u8> {
         return Ok(code);
     }
     let r = args.pair.resolve()?;
-    let mut session = r.pair.connect(r.transport, r.options.clone())?;
-    let (report, code) = run_approve(&mut session, args.lot)?;
+    let lot = args.lot;
+    let (report, code) = decide_here(&r, "approve", &crate::engine::wsl, |s| run_approve(s, lot))?;
     crate::print_report(&report, out);
     Ok(code)
+}
+
+/// Runs a decision here, in a session of its own, and records it in the pair's
+/// status.json as `sync` does (the daemon's sessions record theirs themselves).
+fn decide_here(
+    r: &Resolved,
+    command: &str,
+    open: crate::engine::Connect<'_>,
+    decide: impl FnOnce(&mut Session) -> io::Result<(SyncReport, u8)>,
+) -> io::Result<(SyncReport, u8)> {
+    let reporter = crate::engine::reporter(r, command);
+    if let Some(reporter) = &reporter {
+        reporter.set_mode(r.mode);
+    }
+    let options = crate::engine::options(&r.options, None, reporter.as_ref());
+    let mut session = crate::engine::connect(r, options, reporter.as_ref(), open)?;
+    let result = decide(&mut session);
+    if let Some(reporter) = &reporter {
+        let outcome = match &result {
+            Ok((report, _)) => Ok(report.clone()),
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        };
+        reporter.decision_result(&outcome, &session.pending_decisions());
+        // Before the session releases the pair lock.
+        reporter.finish();
+    }
+    drop(session);
+    result
 }
 
 /// Resolves `path` keeping `keep`'s version. Exit code 0 when resolved; every refusal is
@@ -153,7 +183,10 @@ fn run_approve(session: &mut Session, lot: u64) -> io::Result<(SyncReport, u8)> 
 fn show_pending(p: &PendingDecisions, json: bool) -> (String, u8) {
     let code = u8::from(!p.frozen.is_empty());
     if json {
-        return (format!("{}\n", pending_json(p)), code);
+        return (
+            format!("{}\n", jumelle::status::to_safe_json_line(&pending_json(p))),
+            code,
+        );
     }
     let mut out = String::new();
     if p.frozen.is_empty() {
@@ -373,6 +406,8 @@ mod tests {
         let (text, code) = show_pending(&pending, true);
         assert_eq!(code, 0, "held deletions are not conflicts");
         assert_eq!(json(&text)["held"][0]["id"], lot);
+        // Sides are lowercase, as everywhere else in Jumelle's JSON.
+        assert_eq!(json(&text)["held"][0]["side"], "windows");
         assert!(json(&text)["held"][0]["created"].as_u64().unwrap() > 0);
 
         // An unknown lot: refused, with the waiting one named.
@@ -438,5 +473,120 @@ mod tests {
             Cli::try_parse_from(["x", "a.txt"]).is_err(),
             "--keep is required"
         );
+    }
+
+    /// The pair as `jumelle` resolves it, and a connector that opens it in-process with
+    /// the test's state folder and policies (the reporter's hooks kept).
+    fn resolved(p: &Pair) -> Resolved {
+        let toml = p.tmp.path().join("jumelle.toml");
+        fs::write(
+            &toml,
+            format!(
+                "windows = '{}'\nlinux = '{}'\n",
+                p.root(Side::Windows).display(),
+                p.root(Side::Wsl).display()
+            ),
+        )
+        .unwrap();
+        config::resolve(&SyncArgs {
+            config: Some(toml),
+            ..SyncArgs::default()
+        })
+        .unwrap()
+    }
+
+    fn open(p: &Pair) -> impl Fn(&Resolved, SyncOptions) -> io::Result<Session> + '_ {
+        move |_, o| {
+            let o = o
+                .state_dir(Some(p.tmp.path().join("state")))
+                .hash_cache_dir(None)
+                .conflicts(ConflictPolicy::AlphaWins)
+                .conflict_rule("*.lock", ConflictPolicy::Freeze)
+                .mass_delete(2, 0.0);
+            let (from_peer, to_controller) = io::pipe()?;
+            let (from_controller, to_peer) = io::pipe()?;
+            let root = p.root(Side::Wsl);
+            std::thread::spawn(move || serve(&root, from_controller, to_controller));
+            Session::from_streams(p.root(Side::Windows), from_peer, to_peer, o)
+        }
+    }
+
+    fn status(p: &Pair) -> jumelle::status::Status {
+        let dir = p.tmp.path().join("state");
+        let file = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|f| f.to_string_lossy().ends_with(".status.json"))
+            .expect("a status.json");
+        jumelle::status::read_status(&file).unwrap()
+    }
+
+    #[test]
+    fn resolve_and_approve_update_status_json() {
+        let p = Pair::new();
+        for name in ["a.lock", "b.lock", "f1", "f2", "f3", "f4"] {
+            p.write(Side::Windows, name, "base");
+        }
+        p.sync();
+        for name in ["a.lock", "b.lock"] {
+            p.write(Side::Windows, name, "windows");
+            p.write(Side::Wsl, name, "wsl");
+        }
+        for name in ["f1", "f2", "f3"] {
+            fs::remove_file(p.root(Side::Wsl).join(name)).unwrap();
+        }
+        // A sync that writes status.json, as `jumelle sync` does.
+        let r = resolved(&p);
+        let open = open(&p);
+        let reporter = crate::engine::reporter(&r, "sync").unwrap();
+        let options = crate::engine::options(&r.options, None, Some(&reporter));
+        let mut session = crate::engine::connect(&r, options, Some(&reporter), &open).unwrap();
+        let result = session.sync();
+        reporter.sync_result(&result);
+        reporter.finish();
+        drop(session);
+        let lot = result.unwrap().held_lot.expect("held");
+        let s = status(&p);
+        assert_eq!(s.state.as_str(), "conflict");
+        assert_eq!(s.counts.conflicts, 2);
+        assert_eq!(s.held_lots.len(), 1);
+        assert_eq!(s.counts.windows_files, Some(6));
+
+        // Resolving one conflict leaves the other one and the held lot listed.
+        let (_, code) = decide_here(&r, "resolve", &open, |s| {
+            run_resolve(s, "a.lock", Side::Wsl)
+        })
+        .unwrap();
+        assert_eq!(code, 0);
+        let s = status(&p);
+        assert_eq!(s.command, "resolve");
+        assert_eq!(s.state.as_str(), "conflict");
+        let paths: Vec<&str> = s.conflicts.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["b.lock"]);
+        assert_eq!(s.held_lots.len(), 1);
+        assert_eq!(s.held_lots[0].id, Some(lot));
+        assert_eq!(s.counts.windows_files, Some(6), "kept from the sync");
+
+        decide_here(&r, "resolve", &open, |s| {
+            run_resolve(s, "b.lock", Side::Windows)
+        })
+        .unwrap();
+        let s = status(&p);
+        assert_eq!(s.state.as_str(), "pending", "the held lot still waits");
+        assert!(s.conflicts.is_empty());
+        assert_eq!(s.counts.held_deletions, 3);
+
+        // Approving the lot clears it: in sync.
+        let (_, code) = decide_here(&r, "approve", &open, |s| run_approve(s, lot)).unwrap();
+        assert_eq!(code, 0);
+        let s = status(&p);
+        assert_eq!(s.command, "approve");
+        assert_eq!(s.state.as_str(), "synced", "{s:?}");
+        assert!(s.held_lots.is_empty());
+        assert_eq!(s.counts.blocked, 0);
+
+        // A refused decision is reported as an error, the standing kept for the next.
+        let e = decide_here(&r, "approve", &open, |s| run_approve(s, lot)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 }

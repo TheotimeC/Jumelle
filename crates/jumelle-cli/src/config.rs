@@ -650,7 +650,7 @@ fn toml_string(text: &str) -> String {
 }
 
 pub fn report_json(r: &SyncReport) -> String {
-    report_value(r).to_string()
+    jumelle::status::to_safe_json_line(&report_value(r))
 }
 
 /// The report as `--json` prints it (and as the daemon's replies carry it).
