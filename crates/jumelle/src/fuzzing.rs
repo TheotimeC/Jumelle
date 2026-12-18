@@ -8,13 +8,17 @@
 
 use crate::{
     SyncOptions,
+    journal::{self, HEADER, Intent, OpenLot, Record, Summary},
     protocol::{DisplaceOutcome, Failure, MoveOutcome, Reply, RestoreReply, WireKept},
+    reconcile::{Agreed, Entry},
     reconcile::{Displace, Store},
     scan::HashCache,
     scope::Scope,
     session::{peer_kept, receive_manifest},
+    settle::View,
     settle::{peer_displaced, peer_failures, peer_moved},
-    state::Saved,
+    state::{Saved, decode_snapshot},
+    tree::Version,
     wire::{FrameReader, check_magic},
 };
 use std::io;
@@ -109,6 +113,83 @@ pub fn saved_files(data: &[u8]) {
         let _ = Saved::decode(bytes);
         let _ = HashCache::decode(bytes);
     }
+}
+
+/// The journal of the agreed state (and a snapshot). The first byte is the sequence
+/// number the snapshot is said to include; the rest is read as a journal, as is and after
+/// a journal header, then replayed on a small state and recovered against it, as the
+/// controller does when it opens a pair's state.
+pub fn journal_files(data: &[u8]) {
+    let _ = decode_snapshot(data);
+    let (seq, rest) = match data.split_first() {
+        Some((first, rest)) => (u64::from(*first), rest),
+        None => (0, data),
+    };
+    let mut headed = HEADER.to_vec();
+    headed.extend_from_slice(rest);
+    for bytes in [rest, &headed[..]] {
+        let Ok(decoded) = journal::decode(bytes, seq) else {
+            continue;
+        };
+        let base = Agreed {
+            files: [(
+                "a".to_owned(),
+                Version {
+                    len: 1,
+                    hash: [1; 32],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            dirs: ["d".to_owned()].into_iter().collect(),
+        };
+        let replayed = journal::replay(Some(base), decoded.records);
+        if let Some(mut agreed) = replayed.agreed {
+            let view = View {
+                files: agreed.files.clone(),
+                dirs: agreed.dirs.clone(),
+            };
+            let open: Vec<OpenLot> = replayed.open;
+            let _ = journal::recover(&open, &mut agreed, &view, &view);
+        }
+    }
+}
+
+/// A well-formed journal, without its header: a starting point for the fuzzer's corpus
+/// and for the mutation test below (its first byte is the snapshot sequence, 0).
+pub fn sample_journal() -> Vec<u8> {
+    let file = |n: u8| {
+        Some(Entry::File(Version {
+            len: 3,
+            hash: [n; 32],
+        }))
+    };
+    let records = [
+        Record::Intent(Intent {
+            first: false,
+            mass_approved: false,
+            summary: Summary::default(),
+            targets: vec![
+                ("a".into(), file(2)),
+                ("d".into(), None),
+                ("n/x".into(), file(3)),
+            ],
+        }),
+        Record::Progress {
+            lot: 1,
+            entries: vec![("a".into(), file(2))],
+        },
+        Record::Commit {
+            lot: 1,
+            closes: 0,
+            entries: vec![("d".into(), None), ("n".into(), Some(Entry::Dir))],
+        },
+    ];
+    let mut out = vec![0];
+    for (i, r) in records.iter().enumerate() {
+        out.extend_from_slice(&journal::encode(i as u64 + 1, r));
+    }
+    out
 }
 
 /// A well-formed round as a peer sends it, after its magic: a starting point for the
@@ -214,6 +295,7 @@ mod tests {
         for (sample, run) in [
             (sample_peer_round(), peer_round as fn(&[u8])),
             (sample_peer_restore(), peer_restore as fn(&[u8])),
+            (sample_journal(), journal_files as fn(&[u8])),
         ] {
             assert!(sample.len() > 64);
             for len in 0..=sample.len() {
@@ -245,6 +327,7 @@ mod tests {
             peer_restore(&data);
             peer_idle(&data);
             saved_files(&data);
+            journal_files(&data);
         }
     }
 }

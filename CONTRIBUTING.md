@@ -64,8 +64,9 @@ A failing seed is printed; replay it with `JUMELLE_RECONCILE_SEED=<seed>`. Any c
 
 Targets live in `fuzz/` (cargo-fuzz, nightly): `proto_decode`, `path_parse`, and through
 the `fuzzing` feature of `jumelle`, `peer_round` (a full or scoped round as the
-controller decodes it), `peer_restore`, `peer_idle` and `saved_files` (state and hash
-cache decoders).
+controller decodes it), `peer_restore`, `peer_idle`, `saved_files` (state and hash
+cache decoders) and `journal_decode` (the journal of the agreed state, replayed and
+recovered).
 
 ```sh
 cargo +nightly fuzz run peer_round                 # needs `cargo install cargo-fuzz`
