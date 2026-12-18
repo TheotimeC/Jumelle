@@ -447,6 +447,42 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
     })
 }
 
+/// A file of every kind of content: for tests and the fuzz seeds.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn sample() -> Decisions {
+    let v = |n: u8| Version {
+        len: u64::from(n),
+        hash: [n; 32],
+    };
+    let file = |n: u8| Some(Entry::File(v(n)));
+    let frozen = FrozenRecord {
+        path: "a/clash.txt".into(),
+        versions: [v(2), v(3)],
+        agreed: file(1),
+        rule: "default (freeze)".into(),
+    };
+    Decisions {
+        last_lot: 42,
+        held: Some(HeldLotRecord {
+            id: 42,
+            created: 1_800_000_000,
+            paths: vec![
+                HeldPath {
+                    side: Side::Windows,
+                    path: "x".into(),
+                    states: [file(4), None],
+                },
+                HeldPath {
+                    side: Side::Wsl,
+                    path: "d/y".into(),
+                    states: [Some(Entry::Dir), file(5)],
+                },
+            ],
+        }),
+        frozen: [(frozen.path.clone(), frozen)].into_iter().collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,35 +496,6 @@ mod tests {
 
     fn file(n: u8) -> State {
         Some(Entry::File(v(n)))
-    }
-
-    pub(crate) fn sample() -> Decisions {
-        let frozen = FrozenRecord {
-            path: "a/clash.txt".into(),
-            versions: [v(2), v(3)],
-            agreed: file(1),
-            rule: "default (freeze)".into(),
-        };
-        Decisions {
-            last_lot: 42,
-            held: Some(HeldLotRecord {
-                id: 42,
-                created: 1_800_000_000,
-                paths: vec![
-                    HeldPath {
-                        side: Side::Windows,
-                        path: "x".into(),
-                        states: [file(4), None],
-                    },
-                    HeldPath {
-                        side: Side::Wsl,
-                        path: "d/y".into(),
-                        states: [None, file(5)],
-                    },
-                ],
-            }),
-            frozen: [(frozen.path.clone(), frozen)].into_iter().collect(),
-        }
     }
 
     #[test]

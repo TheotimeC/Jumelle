@@ -59,6 +59,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decisions_decode"
+path = "fuzz_targets/decisions_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "journal_decode"
 path = "fuzz_targets/journal_decode.rs"
 test = false

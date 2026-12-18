@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [journal_decode, path_parse, peer_idle, peer_restore, peer_round, proto_decode, saved_files]
+        target: [decisions_decode, journal_decode, path_parse, peer_idle, peer_restore, peer_round, proto_decode, saved_files]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

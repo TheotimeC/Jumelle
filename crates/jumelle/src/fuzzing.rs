@@ -7,7 +7,8 @@
 //! allocate without bound, whatever the input.
 
 use crate::{
-    SyncOptions,
+    PendingDecisions, SyncOptions,
+    decisions::{self, Decisions},
     journal::{self, HEADER, Intent, OpenLot, Record, Summary},
     protocol::{DisplaceOutcome, Failure, MoveOutcome, Reply, RestoreReply, WireKept},
     reconcile::{Agreed, Entry},
@@ -113,6 +114,33 @@ pub fn saved_files(data: &[u8]) {
         let _ = Saved::decode(bytes);
         let _ = HashCache::decode(bytes);
     }
+}
+
+/// What waits for the user (`<pair>.decisions`, ADR 0017). The input is used as is, and
+/// also with its checksum appended, so the fuzzer reaches the parser behind it; what
+/// decodes must encode back to the same bytes, and is used as the controller uses it.
+pub fn decisions_files(data: &[u8]) {
+    let mut sealed = data.to_vec();
+    sealed.extend_from_slice(blake3::hash(data).as_bytes());
+    for bytes in [data, &sealed[..]] {
+        let Ok(Some(found)) = Decisions::decode(bytes) else {
+            continue;
+        };
+        assert_eq!(found.encode(), bytes, "decisions decode is not canonical");
+        let _ = PendingDecisions::from(&found);
+        if let Some(lot) = &found.held {
+            let _ = lot.approved();
+        }
+        for f in found.frozen.values() {
+            let _ = f.id();
+        }
+    }
+}
+
+/// A well-formed decisions file without its checksum (see [`decisions_files`]).
+pub fn sample_decisions() -> Vec<u8> {
+    let bytes = decisions::sample().encode();
+    bytes[..bytes.len() - 32].to_vec()
 }
 
 /// The journal of the agreed state (and a snapshot). The first byte is the sequence
@@ -356,6 +384,7 @@ mod tests {
             (sample_peer_round(), peer_round as fn(&[u8])),
             (sample_peer_restore(), peer_restore as fn(&[u8])),
             (sample_journal(), journal_files as fn(&[u8])),
+            (sample_decisions(), decisions_files as fn(&[u8])),
         ] {
             assert!(sample.len() > 64);
             for len in 0..=sample.len() {
@@ -387,6 +416,10 @@ mod tests {
         let saved = Saved::decode(&seal(&state)).expect("state sample decodes");
         assert_eq!(saved.agreed.files.len(), 2);
         assert!(HashCache::decode(&seal(&cache)).is_some());
+        assert_eq!(
+            Decisions::decode(&seal(&sample_decisions())),
+            Ok(Some(decisions::sample()))
+        );
     }
 
     /// Writes the samples as seed files, one folder per target:
@@ -409,6 +442,7 @@ mod tests {
             ("peer_idle", "hints", sample_peer_idle()),
             ("saved_files", "state", state),
             ("saved_files", "cache", cache),
+            ("decisions_decode", "held-and-frozen", sample_decisions()),
         ] {
             let dir = root.join(target);
             std::fs::create_dir_all(&dir)?;
@@ -434,6 +468,7 @@ mod tests {
             peer_idle(&data);
             saved_files(&data);
             journal_files(&data);
+            decisions_files(&data);
         }
     }
 }
