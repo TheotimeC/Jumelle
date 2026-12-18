@@ -1868,8 +1868,15 @@ mod tests {
         );
         assert_eq!(v["rule"], "default (alpha-wins)");
         assert!(first.starts_with("{\"version\":1,\"time\":\"t\",\"path\":"));
+    }
 
-        // 50 000 conflicts decided in one round: a quadratic lookup would take minutes.
+    /// 50 000 conflicts decided in one round: a quadratic lookup would take minutes. A
+    /// wall-clock bound fails on a loaded machine, so this runs on demand
+    /// (`cargo test -p jumelle --lib conflict_lines_scale -- --ignored`).
+    #[test]
+    #[ignore = "timing: run on an idle machine"]
+    fn conflict_lines_scale() {
+        let rules = Rules::new::<&str>(Policy::AlphaWins, &[]).unwrap();
         let (actions, report, view) = decided(50_000);
         let started = std::time::Instant::now();
         let lines = conflict_lines("t", &rules, &actions, &report, [&view, &View::default()]);
