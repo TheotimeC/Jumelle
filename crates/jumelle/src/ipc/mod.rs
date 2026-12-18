@@ -65,6 +65,9 @@
 
 mod conn;
 mod protocol;
+/// The decoders and an in-memory stream, for `crate::fuzzing`.
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzz;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, windows))]

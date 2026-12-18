@@ -322,6 +322,48 @@ pub fn sample_saved_files() -> [Vec<u8>; 2] {
     [state, cache]
 }
 
+/// The daemon IPC (ADR 0019), both ends: the input is served as what a client sends (magic,
+/// hello, requests) to a handler that echoes each request in its reply, and read as what a
+/// daemon sends (magic, hello, replies) by a client making three requests. The frames
+/// decoders also get the raw input.
+pub fn ipc_decode(data: &[u8]) {
+    use crate::ipc::{
+        Request, ServerOptions,
+        fuzz::{
+            Echo, MemStream, client_handshake, client_request, decode_reply, decode_request, serve,
+        },
+    };
+
+    let _ = decode_request(data).map(|r| r.validate());
+    let _ = decode_reply(data);
+    let mut server_side = MemStream::new(data.to_vec());
+    let _ = serve(
+        &mut server_side,
+        &Echo,
+        1,
+        "S-1-5-21-1",
+        &ServerOptions::default(),
+    );
+    let mut client_side = MemStream::new(data.to_vec());
+    if client_handshake(&mut client_side, None).is_ok() {
+        for request in [Request::Ping, Request::SessionList, Request::Stop] {
+            if client_request(&mut client_side, &request, None).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// What a client sends: magic, hello and one request of each kind.
+pub fn sample_ipc_client() -> Vec<u8> {
+    crate::ipc::fuzz::sample_client()
+}
+
+/// What a daemon sends: magic, hello and a few replies, one with a body.
+pub fn sample_ipc_server() -> Vec<u8> {
+    crate::ipc::fuzz::sample_server()
+}
+
 /// A writer whose bytes can be taken back.
 #[derive(Clone, Default)]
 struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -356,6 +398,8 @@ mod tests {
             (sample_peer_round(), peer_round as fn(&[u8])),
             (sample_peer_restore(), peer_restore as fn(&[u8])),
             (sample_journal(), journal_files as fn(&[u8])),
+            (sample_ipc_client(), ipc_decode as fn(&[u8])),
+            (sample_ipc_server(), ipc_decode as fn(&[u8])),
         ] {
             assert!(sample.len() > 64);
             for len in 0..=sample.len() {
@@ -381,6 +425,22 @@ mod tests {
         assert!(matches!(r.idle(), Ok(crate::wire::Idle::Hint)));
         assert!(matches!(r.idle(), Ok(crate::wire::Idle::Hint)));
         assert!(matches!(r.idle(), Ok(crate::wire::Idle::Pong)));
+
+        {
+            use crate::ipc::{Request, ServerOptions, fuzz::*};
+            let mut s = MemStream::new(sample_ipc_client());
+            serve(&mut s, &Echo, 1, "S-1-5-21-1", &ServerOptions::default())
+                .expect("the client sample is served to the end");
+            let mut c = MemStream::new(sample_ipc_server());
+            client_handshake(&mut c, None).expect("server sample handshake");
+            for r in [
+                Request::Ping,
+                Request::Status { session: None },
+                Request::Stop,
+            ] {
+                client_request(&mut c, &r, None).expect("server sample reply");
+            }
+        }
 
         let [state, cache] = sample_saved_files();
         let seal = |b: &[u8]| [b, blake3::hash(b).as_bytes()].concat();
@@ -409,6 +469,8 @@ mod tests {
             ("peer_idle", "hints", sample_peer_idle()),
             ("saved_files", "state", state),
             ("saved_files", "cache", cache),
+            ("ipc_decode", "client", sample_ipc_client()),
+            ("ipc_decode", "server", sample_ipc_server()),
         ] {
             let dir = root.join(target);
             std::fs::create_dir_all(&dir)?;
@@ -434,6 +496,7 @@ mod tests {
             peer_idle(&data);
             saved_files(&data);
             journal_files(&data);
+            ipc_decode(&data);
         }
     }
 }
