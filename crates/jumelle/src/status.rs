@@ -827,6 +827,12 @@ pub fn to_safe_json<T: Serialize>(value: &T) -> String {
     String::from_utf8(to_json(value, serde_json::ser::PrettyFormatter::new())).unwrap_or_default()
 }
 
+/// `value` as one line of JSON (no newline), with the same escaping as
+/// [`to_safe_json`]: for `--json` outputs printed on one line.
+pub fn to_safe_json_line<T: Serialize>(value: &T) -> String {
+    String::from_utf8(to_json(value, serde_json::ser::CompactFormatter)).unwrap_or_default()
+}
+
 /// One `events.jsonl` line, newline-terminated.
 pub fn encode_event(time: Timestamp, pid: u32, seq: u64, event: &Event) -> Vec<u8> {
     let line = EventLine {
@@ -1129,6 +1135,8 @@ struct Inner {
     queued: (u64, u64),
     /// Held lots of the previous writer, to keep their `created` at the first round.
     held_seed: Vec<HeldLot>,
+    /// The previous writer's status, for what a decision round does not look at.
+    previous: Option<Status>,
     since: HashMap<String, Timestamp>,
     known_conflicts: HashSet<String>,
     known_blocked: HashSet<(String, Side, SkipReason)>,
@@ -1565,6 +1573,7 @@ impl Reporter {
             mode: None,
             queued: (0, 0),
             held_seed: Vec::new(),
+            previous: None,
             since: HashMap::new(),
             known_conflicts: HashSet::new(),
             known_blocked: HashSet::new(),
@@ -1611,6 +1620,7 @@ impl Reporter {
                 }
                 inner.held_seed = p.held_lots.clone();
             }
+            inner.previous = previous;
             inner.attached = true;
             let event = Event::SessionStart {
                 command: inner.info.command.clone(),
@@ -1682,6 +1692,86 @@ impl Reporter {
             Ok(report) => self.round_finished(report, Standing::of(report), None),
             Err(e) => self.failed(e),
         }
+    }
+
+    /// The outcome of [`Session::resolve`](crate::Session::resolve) or
+    /// [`Session::approve`](crate::Session::approve) in a process of its own (`jumelle
+    /// resolve`, `jumelle approve`). Such a round looks only at the decided paths, so the
+    /// rest stands as the previous writer of status.json left it: its blocked paths,
+    /// queued changes and file counts. `pending` is what still waits after the decision
+    /// ([`Session::pending_decisions`](crate::Session::pending_decisions)): every frozen
+    /// conflict and held lot, from the saved state.
+    pub fn decision_result(
+        &self,
+        result: &io::Result<SyncReport>,
+        pending: &crate::PendingDecisions,
+    ) {
+        let report = match result {
+            Ok(report) => report,
+            Err(e) => return self.failed(e),
+        };
+        let frozen: Vec<String> = pending.frozen.iter().map(|f| f.path.clone()).collect();
+        let standing = Standing {
+            conflicts: &frozen,
+            skipped: &report.skipped,
+            queued: &report.queued,
+        };
+        self.shared.round_finished(report, standing, None);
+        let mut inner = self.shared.lock();
+        let now = Timestamp::now();
+        let previous = inner.previous.clone();
+        let earlier = |id: u64, side: Side| {
+            previous
+                .iter()
+                .flat_map(|p| &p.held_lots)
+                .find(|l| l.id == Some(id) && l.side == side)
+                .map(|l| l.created)
+        };
+        inner.held = pending
+            .held
+            .iter()
+            .map(|h| HeldLot {
+                id: Some(h.id),
+                side: h.side,
+                count: h.count as u64,
+                created: earlier(h.id, h.side).unwrap_or(now),
+            })
+            .collect();
+        if let Some(p) = previous {
+            let held_before: u64 = p.held_lots.iter().map(|l| l.count).sum();
+            let held_now: u64 = inner.held.iter().map(|l| l.count).sum();
+            // The blocked paths the decision did not look at; held deletions only while
+            // their lot still waits.
+            let kept: Vec<Blocked> = p
+                .blocked
+                .iter()
+                .filter(|b| {
+                    b.reason != reason_name(SkipReason::MassDeletion)
+                        || inner.held.iter().any(|l| l.side == b.side)
+                })
+                .filter(|b| {
+                    !inner
+                        .blocked
+                        .iter()
+                        .any(|n| (&n.path, n.side, &n.reason) == (&b.path, b.side, &b.reason))
+                })
+                .cloned()
+                .collect();
+            let fresh = inner.blocked.len() as u64;
+            inner.blocked.extend(kept);
+            inner.blocked.sort_by(|a, b| a.path.cmp(&b.path));
+            inner.blocked.truncate(MAX_LISTED);
+            inner.blocked_total = (p.counts.blocked.saturating_sub(held_before) + held_now + fresh)
+                .max(inner.blocked.len() as u64);
+            inner.queued = (
+                inner.queued.0.max(p.counts.queued_to_windows),
+                inner.queued.1.max(p.counts.queued_to_wsl),
+            );
+            if inner.files == (None, None) {
+                inner.files = (p.counts.windows_files, p.counts.wsl_files);
+            }
+        }
+        inner.write_by(Instant::now());
     }
 
     /// What [`watch`](crate::watch) reports: rounds and lost connections.

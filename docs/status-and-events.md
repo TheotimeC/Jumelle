@@ -189,7 +189,7 @@ Conflicts the policy decided are not listed: they are settled (see the `conflict
 |---|---|---|---|
 | `path` | string | Tree-relative path. | 1 |
 | `truncated` | boolean, optional | Present and true if `path` was cut. | 1 |
-| `side` | string | Where the problem was found: `Windows` or `Wsl`. | 1 |
+| `side` | string | Where the problem was found: `windows` or `wsl`. | 1 |
 | `reason` | string | A skip reason, as `jumelle sync --json` writes it (ADR 0004): `Symlink`, `Special`, `HardLink`, `InvalidName`, `NonUtf8Name`, `TooLarge`, `Placeholder`, `CaseCollision`, `TypeConflict`, `Changed`, `Exists`, `Io`, `Protected`, `MassDeletion`, `Identity`. New reasons may appear: treat an unknown one as "blocked". | 1 |
 | `detail` | string | Human-readable detail (capped, may be empty). | 1 |
 
@@ -304,7 +304,7 @@ Each line is one compact JSON object with these common fields, then the event's 
 | `error` | `kind`, `message` | A round or connection failed otherwise. |
 | `cycle-start` | `cycle` | A round starts. |
 | `cycle-end` | `cycle`, `outcome`, `state` (after the round), `duration_ms`, `cause`, `targeted`, `lot`, `changes` (as in `last_cycle`), `conflicts`, `blocked` (totals) | A round ends. |
-| `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`Windows`, `Wsl` or `null`), `kept` (path of the loser in the conflicts store, relative to the losing side's folder, or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
+| `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`windows`, `wsl` or `null`), `kept` (path of the loser in the conflicts store, relative to the losing side's folder, or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
 | `blocked` | `path`, `truncated` (optional), `side`, `reason`, `detail` | A path becomes blocked (once per writer while it stays blocked). Held deletions are not listed one by one. |
 | `mass-deletion-held` | `id`, `side`, `count` | The guard holds deletions back (new, or a different lot or count). |
 | `events-omitted` | `kind` (`conflict`, `blocked` or `queue`), `count` | More than 100 `conflict` or `blocked` events in one round (the rest are counted here), or events dropped because the writer fell behind. |
@@ -395,8 +395,8 @@ Every event type:
 [`events-v1.jsonl`](../crates/jumelle/tests/golden/events-v1.jsonl), for example:
 
 ```json
-{"schema":1,"time":"2026-12-18T09:30:05.250Z","pid":4242,"seq":6,"event":"blocked","path":"evil\u001b[2J\u202e","side":"Wsl","reason":"InvalidName","detail":"name not allowed on Windows"}
-{"schema":1,"time":"2026-12-18T09:30:06.250Z","pid":4242,"seq":7,"event":"mass-deletion-held","id":18,"side":"Windows","count":1500}
+{"schema":1,"time":"2026-12-18T09:30:05.250Z","pid":4242,"seq":6,"event":"blocked","path":"evil\u001b[2J\u202e","side":"wsl","reason":"InvalidName","detail":"name not allowed on Windows"}
+{"schema":1,"time":"2026-12-18T09:30:06.250Z","pid":4242,"seq":7,"event":"mass-deletion-held","id":18,"side":"windows","count":1500}
 ```
 
 A shell check:

@@ -3,12 +3,17 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc, time::Duration};
 
-/// One side of a folder pair.
+/// One side of a folder pair. In every JSON output (`--json`, status.json,
+/// events.jsonl, conflicts.jsonl, the daemon's replies) it is `"windows"` or `"wsl"`;
+/// the capitalised names of earlier 0.3 builds are still read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Side {
     /// The controller's folder (the Windows folder for [`FolderPair`](crate::FolderPair)).
+    #[serde(alias = "Windows")]
     Windows,
     /// The peer's folder (the WSL / Linux folder).
+    #[serde(alias = "Wsl")]
     Wsl,
 }
 

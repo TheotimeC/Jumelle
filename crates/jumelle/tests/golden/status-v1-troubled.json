@@ -70,19 +70,19 @@
   "blocked": [
     {
       "path": "a:b",
-      "side": "Wsl",
+      "side": "wsl",
       "reason": "InvalidName",
       "detail": "name not allowed on Windows"
     },
     {
       "path": "evil\u001b]0;pwned\u0007\u202etxt.exe\u0085",
-      "side": "Wsl",
+      "side": "wsl",
       "reason": "InvalidName",
       "detail": "detail\r\nwith \"quotes\""
     },
     {
       "path": "old/gone.txt",
-      "side": "Windows",
+      "side": "windows",
       "reason": "MassDeletion",
       "detail": "1 deletions in one sync, more than the limit of 0"
     }
@@ -90,7 +90,7 @@
   "held_lots": [
     {
       "id": null,
-      "side": "Windows",
+      "side": "windows",
       "count": 1,
       "created": "2026-12-18T09:30:30.250Z"
     }

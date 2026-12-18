@@ -738,5 +738,29 @@ fn per_path_events_are_capped_per_round() {
         .find(|e| e["event"] == "mass-deletion-held")
         .unwrap();
     assert_eq!(held["count"], 2000);
-    assert_eq!(held["side"], "Windows");
+    assert_eq!(held["side"], "windows");
+}
+
+#[test]
+fn sides_are_lowercase_in_json_and_old_names_still_read() {
+    assert_eq!(
+        serde_json::to_string(&Side::Windows).unwrap(),
+        "\"windows\""
+    );
+    assert_eq!(serde_json::to_string(&Side::Wsl).unwrap(), "\"wsl\"");
+    for (text, side) in [
+        ("\"windows\"", Side::Windows),
+        ("\"Windows\"", Side::Windows),
+        ("\"wsl\"", Side::Wsl),
+        ("\"Wsl\"", Side::Wsl),
+    ] {
+        assert_eq!(serde_json::from_str::<Side>(text).unwrap(), side);
+    }
+}
+
+#[test]
+fn one_line_json_escapes_like_status_json() {
+    let line = to_safe_json_line(&serde_json::json!({"path": "a\u{202e}b\u{2028}c"}));
+    let escaped = ["a", "u202eb", "u2028c"].join("\\");
+    assert_eq!(line, format!("{{\"path\":\"{escaped}\"}}"));
 }
