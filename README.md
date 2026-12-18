@@ -281,9 +281,13 @@ previous state (never a Windows time with a Linux time). Then, for each path:
 
 ### Agreed state, trash and conflicts
 
-The agreed state is saved on Windows in `%LOCALAPPDATA%\jumelle\state\` (one checksummed
-file per folder pair), only after a sync completes; a dry run never saves it. Deleting it
-is safe: the next sync behaves like a first sync.
+The agreed state is saved on Windows in `%LOCALAPPDATA%\jumelle\state\`: per folder pair,
+a checksummed snapshot (`.state`) and a journal of what each sync changed (`.journal`). A
+sync writes its intent there before changing anything and records the changes as they
+land, so a sync that is killed or loses power part-way is picked up by the next one,
+which checks both folders again; a dry run writes nothing. Deleting both files is safe:
+the next sync behaves like a first sync. A state written by a newer Jumelle is refused
+(exit code `2`) rather than misread.
 
 Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gitignore`):
 
