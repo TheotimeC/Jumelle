@@ -619,7 +619,7 @@ impl<D: Disk> StateStore<D> {
     }
 
     /// Sequence number of the next record: every lot id seen so far is below it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -675,7 +675,7 @@ impl<D: Disk> StateStore<D> {
         &mut self.disk
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn into_disk(self) -> D {
         self.disk
     }
@@ -683,6 +683,14 @@ impl<D: Disk> StateStore<D> {
     /// Appends `records` (encoded) at the end of the journal, starting it if needed.
     fn append(&mut self, records: &[Record], sync: bool) -> io::Result<u64> {
         let first_seq = self.next_seq;
+        // A record numbered past `MAX_SEQ` would read back as damage, and its number could
+        // be handed out again. Out of reach in practice (one number per round).
+        if first_seq.saturating_add(records.len() as u64) > journal::MAX_SEQ + 1 {
+            return Err(io::Error::other(
+                "the journal of the agreed state has used every sequence number (damaged state \
+                 files?); remove them to start over",
+            ));
+        }
         let (offset, mut bytes) = if self.end == 0 {
             (0, journal::header(&self.snapshot_id).to_vec())
         } else {
@@ -837,7 +845,7 @@ fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
 /// An in-memory [`Disk`] for tests and the simulation, with crash injection: after
 /// `crash_in` more operations, the next one fails as a crash would leave it (a journal
 /// write cut after a seeded number of bytes, a snapshot left as it was).
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemDisk {
     pub snapshot: Option<Vec<u8>>,
@@ -852,7 +860,7 @@ pub(crate) struct MemDisk {
     pub syncs: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl MemDisk {
     /// True if this operation is the crash.
     pub(crate) fn tick(&mut self) -> bool {
@@ -870,12 +878,12 @@ impl MemDisk {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn crashed() -> io::Error {
     io::Error::other("simulated crash")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl Disk for MemDisk {
     fn read(&mut self) -> io::Result<(Contents, Contents)> {
         Ok((self.snapshot.clone(), self.journal.clone()))
@@ -1581,9 +1589,16 @@ mod tests {
             snapshot: Some(encode_snapshot(&sample(), journal::MAX_SEQ, &[])),
             ..MemDisk::default()
         };
-        let (store, loaded) = reopen(&disk);
+        let (mut store, loaded) = reopen(&disk);
         assert_eq!(loaded.saved, Some(sample()));
         assert_eq!(store.next_seq(), journal::MAX_SEQ + 1);
+        // No record may take a number the decoder would read as damage: the round is
+        // refused, and the state on disk is untouched.
+        let err = store.begin(Some(&sample()), intent(&[]), &[]).unwrap_err();
+        assert!(err.to_string().contains("every sequence number"), "{err}");
+        let (again, loaded) = reopen(&store.into_disk());
+        assert_eq!(loaded.saved, Some(sample()));
+        assert_eq!(again.next_seq(), journal::MAX_SEQ + 1);
     }
 
     #[test]

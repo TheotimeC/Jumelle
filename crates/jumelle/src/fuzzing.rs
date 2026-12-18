@@ -18,7 +18,7 @@ use crate::{
     session::{peer_kept, receive_manifest},
     settle::View,
     settle::{peer_displaced, peer_failures, peer_moved},
-    state::{Saved, decode_snapshot},
+    state::{MemDisk, Saved, StateStore, decode_snapshot, encode_snapshot, snapshot_id},
     tree::Version,
     wire::{FrameReader, check_magic},
 };
@@ -181,6 +181,187 @@ pub fn journal_files(data: &[u8]) {
             let _ = journal::recover(&open, &mut agreed, &view, &view);
         }
     }
+}
+
+/// A pair's snapshot and journal opened as the controller opens them ([`StateStore`] on
+/// an in-memory disk), then one round written and the state read back again: it must
+/// read back exactly as written. The first byte chooses the files:
+///
+/// * bit 0 clear: raw files. Two bytes give the snapshot's length; the snapshot (sealed
+///   with its checksum if bit 1 is set, so that the parser behind it is reached) and the
+///   journal follow as they are.
+/// * bit 0 set: a valid snapshot that includes sequence number `byte 1 × 2^(byte 2 % 64)`
+///   (at most a little past `MAX_SEQ`), holding an open lot (bit 1), in format 2 (bit 2),
+///   with the decisions file of [`sample_decisions`] (bit 3). Its journal names it (or has
+///   a format-1 header, bit 4); its records are the rest of the input read as `u16 length
+///   | body` chunks, each sealed with its checksum so that the record parser is reached,
+///   and a raw tail (bit 5) for a torn or damaged end.
+pub fn state_files(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let disk = if mode & 1 == 0 {
+        let Some((len, rest)) = rest.split_first_chunk::<2>() else {
+            return;
+        };
+        let (snapshot, journal) =
+            rest.split_at(usize::from(u16::from_le_bytes(*len)).min(rest.len()));
+        let mut snapshot = snapshot.to_vec();
+        if mode & 2 != 0 {
+            let checksum = *blake3::hash(&snapshot).as_bytes();
+            snapshot.extend_from_slice(&checksum);
+        }
+        MemDisk {
+            snapshot: Some(snapshot),
+            journal: (!journal.is_empty()).then(|| journal.to_vec()),
+            ..MemDisk::default()
+        }
+    } else {
+        let Some((&[count, shift], mut rest)) = rest.split_first_chunk::<2>() else {
+            return;
+        };
+        let seq = u64::from(count)
+            .checked_shl(u32::from(shift % 64))
+            .unwrap_or(u64::MAX);
+        let seq = seq.min(journal::MAX_SEQ + 2);
+        let open: Vec<OpenLot> = (mode & 2 != 0 && seq > 0)
+            .then(|| OpenLot {
+                lot: seq,
+                summary: Summary::default(),
+                targets: vec![("a".into(), None), ("n/x".into(), Some(Entry::Dir))],
+            })
+            .into_iter()
+            .collect();
+        let mut snapshot = encode_snapshot(&sample_saved(), seq, &open);
+        if mode & 4 != 0 {
+            // Format 2: no open lots.
+            snapshot = encode_snapshot(&sample_saved(), seq, &[]);
+            snapshot.truncate(snapshot.len() - 32 - 8);
+            snapshot[7] = 2;
+            let checksum = *blake3::hash(&snapshot).as_bytes();
+            snapshot.extend_from_slice(&checksum);
+        }
+        let mut journal = if mode & 16 != 0 {
+            b"JUMLJN\x00\x01".to_vec()
+        } else {
+            journal::header(&snapshot_id(Some(&snapshot))).to_vec()
+        };
+        while let Some((len, tail)) = rest.split_first_chunk::<2>() {
+            let (body, tail) = tail.split_at(usize::from(u16::from_le_bytes(*len)).min(tail.len()));
+            let len = (body.len() as u32).to_le_bytes();
+            journal.extend_from_slice(&len);
+            let mut h = blake3::Hasher::new();
+            h.update(&len);
+            h.update(body);
+            journal.extend_from_slice(h.finalize().as_bytes());
+            journal.extend_from_slice(body);
+            rest = tail;
+            if mode & 32 != 0 && rest.len() < 8 {
+                journal.extend_from_slice(rest);
+                break;
+            }
+        }
+        let decisions = (mode & 8 != 0).then(|| {
+            let mut d = sample_decisions();
+            let checksum = *blake3::hash(&d).as_bytes();
+            d.extend_from_slice(&checksum);
+            d
+        });
+        MemDisk {
+            snapshot: Some(snapshot),
+            journal: Some(journal),
+            decisions,
+            ..MemDisk::default()
+        }
+    };
+    round_trip(disk);
+}
+
+/// The state of the `state_files` snapshots.
+fn sample_saved() -> Saved {
+    Saved {
+        agreed: Agreed {
+            files: [(
+                "a".to_owned(),
+                Version {
+                    len: 1,
+                    hash: [1; 32],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            dirs: ["d".to_owned(), "n".to_owned()].into_iter().collect(),
+        },
+        windows_id: [1; 16],
+        wsl_id: [2; 16],
+    }
+}
+
+/// Opens `disk`, writes a round (a first sync without state), and reads it back.
+fn round_trip(disk: MemDisk) {
+    let Ok((mut store, loaded)) = StateStore::open(disk) else {
+        return;
+    };
+    let Ok(_) = store.load_decisions(loaded.saved.is_some()) else {
+        return;
+    };
+    let floor = store.next_seq();
+    for lot in &loaded.open {
+        assert!(lot.lot < floor, "open lot {} not below {floor}", lot.lot);
+    }
+    let (first, base, next, entries) = match loaded.saved {
+        Some(saved) => {
+            let entries = vec![("fz".to_owned(), Some(Entry::Dir)), ("a".to_owned(), None)];
+            let mut next = saved.clone();
+            journal::apply(&mut next.agreed, &entries);
+            (false, Some(saved), next, entries)
+        }
+        None => (true, None, sample_saved(), Vec::new()),
+    };
+    let intent = Intent {
+        first,
+        targets: entries.clone(),
+        ..Intent::default()
+    };
+    // Refused only when the numbers are exhausted.
+    let Ok(lot) = store.begin(base.as_ref(), intent, &[]) else {
+        assert!(floor > journal::MAX_SEQ, "intent refused at {floor}");
+        return;
+    };
+    assert!(lot >= floor, "lot {lot} reuses a number below {floor}");
+    let closes = loaded.open.last().map_or(0, |l| l.lot);
+    store
+        .commit(first, Some(lot), closes, &entries, &next)
+        .expect("an in-memory commit");
+    let (again, back) = StateStore::open(store.into_disk()).expect("readable again");
+    assert_eq!(back.saved, Some(next), "read back differs");
+    assert!(back.open.is_empty(), "lots left open: {:?}", back.open);
+    assert!(again.next_seq() > lot);
+}
+
+/// A seed for `state_files`: a paired snapshot (sequence 3, an open lot) and a journal of
+/// a progress and a commit record.
+pub fn sample_state_files() -> Vec<u8> {
+    let mut out = vec![1 | 2, 3, 0];
+    let records = [
+        Record::Progress {
+            lot: 3,
+            entries: vec![("a".into(), None)],
+        },
+        Record::Commit {
+            lot: 0,
+            closes: 3,
+            entries: vec![("n/x".into(), Some(Entry::Dir))],
+        },
+    ];
+    for (i, r) in records.iter().enumerate() {
+        let encoded = journal::encode(4 + i as u64, r);
+        // Without the length and checksum, which `state_files` adds back.
+        let body = &encoded[36..];
+        out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        out.extend_from_slice(body);
+    }
+    out
 }
 
 /// A well-formed journal, without its header: a starting point for the fuzzer's corpus
@@ -384,6 +565,7 @@ mod tests {
             (sample_peer_round(), peer_round as fn(&[u8])),
             (sample_peer_restore(), peer_restore as fn(&[u8])),
             (sample_journal(), journal_files as fn(&[u8])),
+            (sample_state_files(), state_files as fn(&[u8])),
             (sample_decisions(), decisions_files as fn(&[u8])),
         ] {
             assert!(sample.len() > 64);
@@ -420,6 +602,25 @@ mod tests {
             Decisions::decode(&seal(&sample_decisions())),
             Ok(Some(decisions::sample()))
         );
+        // The paired state sample is read with its records (none ignored).
+        let sample = sample_state_files();
+        let mut journal = journal::header(&[0; 32]).to_vec();
+        let mut rest = &sample[3..];
+        let mut records = 0;
+        while let Some((len, tail)) = rest.split_first_chunk::<2>() {
+            let (body, tail) = tail.split_at(usize::from(u16::from_le_bytes(*len)));
+            let len = (body.len() as u32).to_le_bytes();
+            journal.extend_from_slice(&len);
+            let mut h = blake3::Hasher::new();
+            h.update(&len);
+            h.update(body);
+            journal.extend_from_slice(h.finalize().as_bytes());
+            journal.extend_from_slice(body);
+            rest = tail;
+            records += 1;
+        }
+        let decoded = journal::decode(&journal, 3).expect("current format");
+        assert_eq!((decoded.records.len(), decoded.stop), (records, None));
     }
 
     /// Writes the samples as seed files, one folder per target:
@@ -443,6 +644,8 @@ mod tests {
             ("saved_files", "state", state),
             ("saved_files", "cache", cache),
             ("decisions_decode", "held-and-frozen", sample_decisions()),
+            ("journal_decode", "journal", sample_journal()),
+            ("journal_decode", "paired-state", sample_state_files()),
         ] {
             let dir = root.join(target);
             std::fs::create_dir_all(&dir)?;
@@ -468,6 +671,7 @@ mod tests {
             peer_idle(&data);
             saved_files(&data);
             journal_files(&data);
+            state_files(&data);
             decisions_files(&data);
         }
     }
