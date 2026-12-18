@@ -66,11 +66,12 @@ Targets live in `fuzz/` (cargo-fuzz, nightly): `proto_decode`, `path_parse`, and
 the `fuzzing` feature of `jumelle`, `peer_round` (a full or scoped round as the
 controller decodes it), `peer_restore`, `peer_idle`, `saved_files` (state and hash
 cache decoders), `journal_decode` (the journal of the agreed state, replayed and
-recovered) and `decisions_decode` (held deletions and frozen conflicts).
+recovered), `decisions_decode` (held deletions and frozen conflicts) and `ipc_decode`
+(the daemon's named-pipe frames, as the server and the client decode them).
 
 ```sh
 cargo +nightly fuzz run peer_round                 # needs `cargo install cargo-fuzz`
-cargo check --manifest-path fuzz/Cargo.toml --bins # builds the targets on stable
+cargo check --locked --manifest-path fuzz/Cargo.toml --bins # builds the targets on stable
 cargo test -p jumelle --features fuzzing --lib fuzzing   # sanity run of the entry points
 ```
 
@@ -171,3 +172,20 @@ stdout, or to a Markdown file with `--out`.
 Changing the wire format requires bumping `wire::MAGIC`/`PROTOCOL` (currently
 `JUMELLE4`, protocol 4) so mismatched peers are detected, and a CHANGELOG line telling
 users to run `jumelle install-peer`.
+
+## Releasing
+
+The shipped crates (`jumelle`, `jumelle-cli`, `jumelle-path`) share one version,
+`[workspace.package] version` in the root `Cargo.toml`; every crate is `publish = false`.
+Versions follow SemVer for the CLI (exit codes, `--json`), `jumelle.toml`, `status.json`
+and `events.jsonl`: a breaking change to one of them bumps the minor version while we are
+below 1.0, and gets an "Upgrading from" section in the CHANGELOG.
+
+1. Set the version, then `cargo update -w` and
+   `cargo update -p jumelle -p jumelle-path --manifest-path fuzz/Cargo.toml`, so both
+   lock files follow (CI builds with `--locked`).
+2. Move the CHANGELOG's `[Unreleased]` entries under the new version and date; update the
+   README badge and `SECURITY.md`'s supported versions.
+3. Tag `vX.Y.Z` on `main` and push the tag. `.github/workflows/release.yml` refuses a tag
+   that differs from `jumelle-cli`'s or `jumelle`'s version, runs the tests and publishes
+   `jumelle.exe`, the Linux peers and `SHA256SUMS`.
