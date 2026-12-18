@@ -157,6 +157,106 @@ impl Checks {
     }
 }
 
+/// Separates `/etc/wsl.conf` from the interop registration in the probe's output.
+const BINFMT_MARK: &str = "@@jumelle-binfmt@@";
+
+/// Reads, inside the distribution, `/etc/wsl.conf` and the first line of each `WSLInterop`
+/// registration (`enabled` or `disabled`). Only `cat` and `head` on system files: nothing
+/// from the synced tree runs.
+const INTEROP_PROBE: &str = r#"cat /etc/wsl.conf 2>/dev/null; echo; echo '@@jumelle-binfmt@@'; for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ -r "$f" ] && head -n 1 "$f"; done; true"#;
+
+/// Whether processes in the distribution can start Windows programs (WSL interop).
+#[derive(Debug, PartialEq, Eq)]
+enum Interop {
+    /// Disabled in `/etc/wsl.conf` and not registered now.
+    Disabled,
+    /// Registered now (`/etc/wsl.conf` disables it but the distribution did not restart
+    /// since, when `pending_restart`).
+    Enabled { pending_restart: bool },
+    /// Not registered now, but `/etc/wsl.conf` does not disable it: back at the next start.
+    Temporarily,
+}
+
+/// `[interop] enabled` of a `wsl.conf` (`None` when not set: enabled by default). The last
+/// setting wins; keys and section names are case-insensitive; `#` and `;` start comments.
+fn wsl_conf_interop(conf: &str) -> Option<bool> {
+    let mut section = String::new();
+    let mut enabled = None;
+    for line in conf.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or("").trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_ascii_lowercase();
+        } else if section == "interop"
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("enabled")
+        {
+            match value.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+                "false" | "0" | "no" | "off" => enabled = Some(false),
+                "true" | "1" | "yes" | "on" => enabled = Some(true),
+                _ => {}
+            }
+        }
+    }
+    enabled
+}
+
+/// What [`INTEROP_PROBE`] printed, judged. The output comes from the (untrusted)
+/// distribution: an agent with root there can lie, so this is advice, not a guarantee.
+fn interop(probe: &str) -> Interop {
+    let (conf, binfmt) = probe.split_once(BINFMT_MARK).unwrap_or((probe, ""));
+    let registered = binfmt.lines().any(|l| l.trim() == "enabled");
+    let configured_off = wsl_conf_interop(conf) == Some(false);
+    match (registered, configured_off) {
+        (true, off) => Interop::Enabled {
+            pending_restart: off,
+        },
+        (false, true) => Interop::Disabled,
+        (false, false) => Interop::Temporarily,
+    }
+}
+
+/// The doctor's line about WSL interop: Windows programs started from WSL run as this
+/// Windows user, outside every guard of the pair (SPEC §9.1).
+fn check_interop(c: &mut Checks, distro: &str, label: &str) {
+    let restart = if distro.is_empty() {
+        "`wsl --shutdown`".to_owned()
+    } else {
+        format!("`wsl --terminate {distro}`")
+    };
+    let out = match wsl(distro).args(["/bin/sh", "-c", INTEROP_PROBE]).output() {
+        Ok(out) if out.status.success() => text(&out.stdout),
+        _ => {
+            c.warn(&format!(
+                "cannot tell whether WSL interop is enabled in {label}"
+            ));
+            return;
+        }
+    };
+    match interop(&out) {
+        Interop::Disabled => c.ok(&format!(
+            "WSL interop is disabled in {label}: programs in WSL cannot start Windows programs"
+        )),
+        Interop::Enabled {
+            pending_restart: true,
+        } => c.warn(&format!(
+            "WSL interop is still enabled in {label}: /etc/wsl.conf disables it from the next \
+             start; restart the distribution with {restart}"
+        )),
+        Interop::Enabled {
+            pending_restart: false,
+        } => c.warn(&format!(
+            "WSL interop is enabled in {label}: any process there can start Windows programs \
+             (jumelle.exe, cmd.exe) as you, outside every guard of Jumelle. If an untrusted \
+             agent writes in WSL, disable it: `[interop]` `enabled=false` in /etc/wsl.conf, \
+             then {restart} (or run the agent in a container); see SECURITY in the README"
+        )),
+        Interop::Temporarily => c.warn(&format!(
+            "WSL interop is off in {label} for now, but /etc/wsl.conf does not disable it: it \
+             comes back when the distribution restarts; set `[interop]` `enabled=false` there"
+        )),
+    }
+}
+
 pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
     let mut c = Checks { failed: false };
     println!("jumelle {} (protocol {PROTOCOL_VERSION})", jumelle::VERSION);
@@ -189,6 +289,7 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
             if c.failed {
                 return Ok(2);
             }
+            check_interop(&mut c, &distro, &label);
         }
         Ok(out) => {
             c.fail(&format!("WSL cannot start {label}: {}", text(&out.stderr)));
@@ -214,11 +315,13 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
             match peer_check(&version) {
                 PeerCheck::Same => c.ok(&format!("peer {peer}: {version}")),
                 PeerCheck::OtherRelease => c.warn(&format!(
-                    "peer {peer} is {version}, built from another release than this jumelle                      ({}): run `jumelle install-peer` to install the matching one",
+                    "peer {peer} is {version}, built from another release than this jumelle \
+                     ({}): run `jumelle install-peer` to install the matching one",
                     jumelle::VERSION
                 )),
                 PeerCheck::OtherProtocol => c.fail(&format!(
-                    "peer {peer} is {version}, this jumelle needs protocol {PROTOCOL_VERSION}:                      run `jumelle install-peer`"
+                    "peer {peer} is {version}, this jumelle needs protocol {PROTOCOL_VERSION}: \
+                     run `jumelle install-peer`"
                 )),
             }
         }
@@ -314,6 +417,55 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_conf_interop_settings_are_read() {
+        assert_eq!(wsl_conf_interop(""), None);
+        assert_eq!(
+            wsl_conf_interop("[boot]\nsystemd=true\n\n[user]\ndefault=me\n"),
+            None
+        );
+        assert_eq!(wsl_conf_interop("[interop]\nenabled=false\n"), Some(false));
+        assert_eq!(
+            wsl_conf_interop("[Interop]\n  Enabled = \"False\"  # off\n"),
+            Some(false)
+        );
+        assert_eq!(
+            wsl_conf_interop("[interop]\nappendWindowsPath=false\nenabled=true\n"),
+            Some(true)
+        );
+        // Another section's `enabled`, a commented-out line, the last value wins.
+        assert_eq!(wsl_conf_interop("[automount]\nenabled=false\n"), None);
+        assert_eq!(wsl_conf_interop("[interop]\n# enabled=false\n"), None);
+        assert_eq!(
+            wsl_conf_interop("[interop]\nenabled=false\n[interop]\nenabled=true\n"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn interop_is_judged_from_the_config_and_the_registration() {
+        let probe = |conf: &str, binfmt: &str| format!("{conf}\n{BINFMT_MARK}\n{binfmt}");
+        let off = "[interop]\nenabled=false\n";
+        assert_eq!(interop(&probe(off, "")), Interop::Disabled);
+        assert_eq!(interop(&probe(off, "disabled\n")), Interop::Disabled);
+        assert_eq!(
+            interop(&probe(off, "enabled\n")),
+            Interop::Enabled {
+                pending_restart: true
+            }
+        );
+        assert_eq!(
+            interop(&probe("[boot]\nsystemd=true\n", "enabled\n")),
+            Interop::Enabled {
+                pending_restart: false
+            }
+        );
+        assert_eq!(interop(&probe("", "")), Interop::Temporarily);
+        // `enabled` inside wsl.conf is not a registration.
+        assert_eq!(interop(&probe("enabled", "")), Interop::Temporarily);
+        assert!(INTEROP_PROBE.contains(BINFMT_MARK));
+    }
 
     #[test]
     fn old_peers_are_told_to_reinstall() {
