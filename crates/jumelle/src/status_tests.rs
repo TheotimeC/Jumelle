@@ -764,3 +764,36 @@ fn one_line_json_escapes_like_status_json() {
     let escaped = ["a", "u202eb", "u2028c"].join("\\");
     assert_eq!(line, format!("{{\"path\":\"{escaped}\"}}"));
 }
+
+#[test]
+fn damaged_status_errors_cannot_drive_the_terminal() {
+    // serde quotes the bad value in its message: a crafted enum value must not reach the
+    // terminal raw, whichever field carries it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.status.json");
+    let evil = r"\u001b]0;pwned\u0007\u001b[2J\u202e\u200b";
+    for doc in [
+        format!(r#"{{"schema":1,"state":"{evil}"}}"#),
+        format!(
+            r#"{{"schema":1,"state":"error","blocked":[{{"path":"a","side":"{evil}","reason":"x"}}]}}"#
+        ),
+        format!(r#"{{"schema":1,"state":"error","last_cycle":{{"outcome":"{evil}"}}}}"#),
+    ] {
+        std::fs::write(&path, doc.as_bytes()).unwrap();
+        let e = read_status(&path).unwrap_err();
+        assert!(matches!(e, ReadError::Invalid(_)), "{e:?}");
+        let shown = e.to_string();
+        assert!(!shown.chars().any(escaped), "{shown:?}");
+        assert!(shown.contains(r"\u{1b}"), "{shown:?}");
+    }
+}
+
+#[test]
+fn safe_json_escapes_format_characters_outside_the_bmp() {
+    let line = to_safe_json_line(&serde_json::json!({"p": "a\u{200b}\u{feff}\u{e0041}b"}));
+    assert!(!line.chars().any(escaped), "{line}");
+    let escaped_text = ["a", "u200b", "ufeff", "udb40", "udc41b"].join("\\");
+    assert_eq!(line, format!("{{\"p\":\"{escaped_text}\"}}"));
+    let back: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(back["p"], "a\u{200b}\u{feff}\u{e0041}b");
+}

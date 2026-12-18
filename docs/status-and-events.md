@@ -88,12 +88,16 @@ untrusted. Both files:
   entries (the totals are in `counts`), and the whole `status.json` at 256 KiB (lists are
   halved further until it fits);
 - escape, besides what JSON requires (C0 controls, `"`, `\`), DEL, the C1 controls
-  (U+0080–U+009F), the bidirectional formatting characters (U+061C, U+200E, U+200F,
-  U+202A–U+202E, U+2066–U+2069) and U+2028/U+2029 as `\uXXXX`. Printing either file raw on
-  a terminal (`cat`, `tail -f`) cannot inject escape sequences or reorder text.
+  (U+0080–U+009F), the format characters of Unicode category Cf (among them the
+  bidirectional controls U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069; the
+  zero-width and invisible characters U+200B–U+200D, U+2060–U+2064, U+180E, U+00AD;
+  the byte-order mark U+FEFF; the tag characters U+E0001, U+E0020–U+E007F) and
+  U+2028/U+2029 as `\uXXXX` (a surrogate pair above U+FFFF). Printing either file raw on
+  a terminal (`cat`, `tail -f`) cannot inject escape sequences, reorder text or hide it.
 
 A program that shows these strings after parsing them must neutralise them again (Jumelle
-uses its `printable` function: control and bidirectional characters shown as `\u{..}`).
+uses its `printable` function: the same characters shown as `\u{..}`, and a backslash
+that starts `\u{` shown as `\u{5c}`, so a name cannot spell a fake escape).
 Never use a path from these files to build a command line or open a file without
 validating it.
 

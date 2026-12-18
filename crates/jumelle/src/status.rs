@@ -657,12 +657,19 @@ pub enum ReadError {
     Unsupported(u64),
 }
 
+/// Terminal-safe: the file is written by whoever can write the state folder, and serde
+/// error messages quote the offending value, so the details are escaped.
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::printable;
         match self {
             Self::Missing => f.write_str("no status file"),
-            Self::Io(e) => write!(f, "cannot read the status file: {e}"),
-            Self::Invalid(why) => write!(f, "the status file is damaged: {why}"),
+            Self::Io(e) => write!(
+                f,
+                "cannot read the status file: {}",
+                printable(&e.to_string())
+            ),
+            Self::Invalid(why) => write!(f, "the status file is damaged: {}", printable(why)),
             Self::Unsupported(v) => write!(
                 f,
                 "the status file has schema {v}, newer than this version of jumelle reads ({STATUS_SCHEMA})"
@@ -737,12 +744,14 @@ fn cap_text(text: &str) -> String {
 }
 
 /// Wraps a JSON formatter to also escape what JSON allows raw but a terminal would
-/// interpret or reorder: DEL, C1 controls, bidirectional formatting characters, and the
-/// line and paragraph separators. JSON already escapes C0 controls, `"` and `\`.
+/// interpret, reorder or hide: every character [`printable`](crate::printable) replaces
+/// (DEL, C1 controls, format characters such as bidirectional controls, zero-width and
+/// tag characters, and the line and paragraph separators). JSON already escapes C0
+/// controls, `"` and `\`, so a literal `\u` in a string cannot imitate an escape either.
 struct Safe<F>(F);
 
 fn escaped(c: char) -> bool {
-    crate::report::hostile(c) || matches!(c, '\u{2028}' | '\u{2029}')
+    crate::report::hostile(c)
 }
 
 impl<F: serde_json::ser::Formatter> serde_json::ser::Formatter for Safe<F> {
@@ -755,8 +764,12 @@ impl<F: serde_json::ser::Formatter> serde_json::ser::Formatter for Safe<F> {
         for (i, c) in fragment.char_indices() {
             if escaped(c) {
                 w.write_all(&fragment.as_bytes()[start..i])?;
-                // Every escaped character is in the Basic Multilingual Plane.
-                write!(w, "\\u{:04x}", c as u32)?;
+                // Outside the Basic Multilingual Plane (tag characters...), JSON spells
+                // the character as a UTF-16 surrogate pair.
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    write!(w, "\\u{unit:04x}")?;
+                }
                 start = i + c.len_utf8();
             }
         }

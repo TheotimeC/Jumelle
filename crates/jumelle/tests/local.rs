@@ -2160,6 +2160,8 @@ mod reported {
         let p = Pair::new();
         p.write(Side::Wsl, "evil\x1b]0;pwned\x07\u{202e}", b"x");
         p.write(Side::Wsl, "a:b", b"x");
+        // Invisible, separator and tag characters, in a name Windows refuses (`:`).
+        p.write(Side::Wsl, "zw\u{200b}\u{2028}\u{feff}\u{e0041}:x", b"x");
         let (s, events, _) = reported(&p, SyncOptions::default(), 1)?;
         assert_eq!(s.state, State::Pending);
         assert!(
@@ -2174,16 +2176,22 @@ mod reported {
             if name.ends_with(".status.json") || name.ends_with(".events.jsonl") {
                 let text = fs::read_to_string(&path)?;
                 assert!(
-                    !text
-                        .chars()
-                        .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+                    !text.chars().any(|c| (c.is_control() && c != '\n')
+                        || matches!(
+                            c,
+                            '\u{202e}' | '\u{200b}' | '\u{2028}' | '\u{feff}' | '\u{e0041}'
+                        )),
                     "{name}: {text:?}"
                 );
                 assert!(text.contains(r"evil\u001b]0;pwned\u0007\u202e"), "{name}");
+                assert!(
+                    text.contains(r"zw\u200b\u2028\ufeff\udb40\udc41:x"),
+                    "{name}"
+                );
             }
         }
         let blocked = of_kind(&events, "blocked");
-        assert_eq!(blocked.len(), 2);
+        assert_eq!(blocked.len(), 3);
         assert!(blocked.iter().all(|e| e["reason"] == "InvalidName"));
         Ok(())
     }
