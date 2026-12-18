@@ -348,7 +348,8 @@ mod tests {
         assert_eq!(f["wsl"]["size"], 3);
         assert_eq!(f["windows"]["hash"].as_str().unwrap().len(), 64);
         assert_ne!(f["windows"]["hash"], f["wsl"]["hash"]);
-        assert_eq!(f["id"].as_str().unwrap().len(), 16);
+        // The same id as status.json and events.jsonl give this conflict.
+        assert_eq!(f["id"], jumelle::status::conflict_id("Cargo.lock"));
         assert_eq!(v["held"], serde_json::json!([]));
         let (text, _) = show_pending(&pending, false);
         assert!(

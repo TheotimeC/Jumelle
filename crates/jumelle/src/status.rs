@@ -892,12 +892,11 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------
-// Filling the lists. The coordinator of W2-A (held lots and conflicts stores) switches
-// these two functions to the persisted lots and conflicts; nothing else depends on how
-// they are found.
+// Filling the lists.
 
 /// Stable id of the conflict at `path`: 16 hex digits of a keyed BLAKE3 hash of the full
-/// path.
+/// path. The one conflict id of every output: `status.json`, `events.jsonl` and
+/// `jumelle conflicts --json`.
 pub fn conflict_id(path: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"jumelle-conflict\0");

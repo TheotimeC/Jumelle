@@ -186,7 +186,7 @@ Conflicts the policy decided are not listed: they are settled (see the `conflict
 
 | Field | Type | Meaning | Since |
 |---|---|---|---|
-| `id` | string | Stable id: 16 hex digits of a keyed BLAKE3 hash of the full path, so it names the conflict even when `path` is truncated. It names the path, not the versions: the `id` of `jumelle conflicts --json` (which also changes when either version changes) is a different value. `jumelle resolve` takes the path. | 1 |
+| `id` | string | Stable id: 16 hex digits of a keyed BLAKE3 hash of the full path, so it names the conflict even when `path` is truncated. The same id as in `events.jsonl` and `jumelle conflicts --json`. It names the path, not the versions (`jumelle conflicts --json` lists the sizes and hashes of both). `jumelle resolve` takes the path. | 1 |
 | `path` | string | Tree-relative path, `/`-separated. | 1 |
 | `truncated` | boolean, optional | Present and true if `path` was cut. | 1 |
 | `since` | timestamp | When it was first seen (kept across writers while it stands). | 1 |

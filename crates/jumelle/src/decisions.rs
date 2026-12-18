@@ -77,17 +77,11 @@ pub(crate) struct FrozenRecord {
 }
 
 impl FrozenRecord {
-    /// A short id that names this conflict and both of its versions: it changes when
-    /// either side changes.
+    /// The conflict's id: the same per-path id as in `status.json` and `events.jsonl`
+    /// ([`crate::status::conflict_id`]), so one id names a conflict everywhere. Whether a
+    /// version changed is told by the sizes and hashes listed beside it.
     pub(crate) fn id(&self) -> String {
-        let mut h = blake3::Hasher::new();
-        h.update(&(self.path.len() as u64).to_le_bytes());
-        h.update(self.path.as_bytes());
-        for v in &self.versions {
-            h.update(&v.len.to_le_bytes());
-            h.update(&v.hash);
-        }
-        h.finalize().to_hex()[..16].to_owned()
+        crate::status::conflict_id(&self.path)
     }
 
     /// Whether the conflict is still as reported, so that a resolve may apply: both sides
@@ -140,7 +134,8 @@ pub struct HeldLot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrozenConflict {
-    /// Names the path and both versions: it changes when either side changes.
+    /// The per-path conflict id, the same as in `status.json` and `events.jsonl`
+    /// (16 hex digits; see [`crate::status::conflict_id`]).
     pub id: String,
     /// Tree-relative path, `/`-separated.
     pub path: String,
@@ -782,14 +777,15 @@ mod tests {
     }
 
     #[test]
-    fn the_frozen_id_names_both_versions() {
+    fn the_frozen_id_is_the_status_conflict_id() {
         let d = sample();
         let f = &d.frozen["a/clash.txt"];
-        let mut other = f.clone();
-        assert_eq!(other.id(), f.id());
-        other.versions[1] = v(9);
-        assert_ne!(other.id(), f.id());
+        assert_eq!(f.id(), crate::status::conflict_id("a/clash.txt"));
         assert_eq!(f.id().len(), 16);
+        // It names the path: a new version keeps the id, so every output agrees on it.
+        let mut other = f.clone();
+        other.versions[1] = v(9);
+        assert_eq!(other.id(), f.id());
     }
 
     #[test]

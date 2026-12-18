@@ -53,6 +53,7 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - `jumelle conflicts [--json]`: lists conflicts frozen by their policy (id, both sizes and
   hashes, the deciding rule) and deletions held by the mass-deletion guard (lot id,
   side, count), from the saved state, without WSL; exit code 1 if a conflict is frozen.
+  A conflict has one id everywhere: `conflicts --json`, `status.json` and `events.jsonl`.
 - `jumelle resolve <path> --keep alpha|beta`: resolves a frozen conflict in a round
   limited to that file; the other version goes to `.jumelle/conflicts/` first. Refused
   (exit code 2) if either side changed the file since it was reported.
