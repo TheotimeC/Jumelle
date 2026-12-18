@@ -129,6 +129,7 @@ struct Stats {
     lots_kept_open: AtomicUsize,
     unreadable: AtomicUsize,
     partial_applied: AtomicUsize,
+    timer_records: AtomicUsize,
     raced: AtomicUsize,
     checked_true: AtomicUsize,
     entries_recovered: AtomicUsize,
@@ -164,6 +165,7 @@ static STATS: Stats = Stats {
     lots_kept_open: AtomicUsize::new(0),
     unreadable: AtomicUsize::new(0),
     partial_applied: AtomicUsize::new(0),
+    timer_records: AtomicUsize::new(0),
     raced: AtomicUsize::new(0),
     checked_true: AtomicUsize::new(0),
     entries_recovered: AtomicUsize::new(0),
@@ -1488,20 +1490,16 @@ impl World {
         Ok(actions)
     }
 
-    /// Sometimes, the paths a full scan could not read: the whole tree, or entries (and
-    /// what is below them) where both trees hold exactly the agreed state, so that no
+    /// Sometimes, the paths a full scan could not read: the whole tree or some entries
+    /// (and what is below them), where both trees hold exactly the agreed state, so that no
     /// action the round plans meets content the scans missed (the controller reports
     /// that case as a failure the model does not reproduce).
     fn unreadable(&self, rng: &mut Rng, views: [(&Manifest, &BTreeSet<String>); 2]) -> Vec<String> {
         let Some(agreed) = &self.agreed else {
             return Vec::new();
         };
-        if rng.chance(20) {
-            return vec![String::new()];
-        }
-        let paths: Vec<&String> = agreed.files.keys().chain(&agreed.dirs).collect();
         let quiet = |p: &str| {
-            let below = |q: &str| q == p || under(q, p);
+            let below = |q: &str| p.is_empty() || q == p || under(q, p);
             let all = (agreed.files.keys().chain(&agreed.dirs))
                 .chain(views.iter().flat_map(|(f, d)| f.keys().chain(d.iter())))
                 .filter(|q| below(q));
@@ -1510,6 +1508,14 @@ impl World {
                 views.iter().all(|(f, d)| scanned(f, d, q) == want)
             })
         };
+        if rng.chance(20) {
+            return if quiet("") {
+                vec![String::new()]
+            } else {
+                Vec::new()
+            };
+        }
+        let paths: Vec<&String> = agreed.files.keys().chain(&agreed.dirs).collect();
         let mut out = Vec::new();
         for _ in 0..1 + rng.below(2) {
             if let Some(p) = rng.pick(&paths).filter(|p| quiet(p)) {
@@ -1945,12 +1951,17 @@ impl World {
                     }
                 }
             }
-            if windows
-                && matches!(op, Op::Publish(..))
-                && (pending.len() >= self.progress_batch
-                    || (pulls_left == 0 && !pending.is_empty()))
+            // A batch is full, the copies to Windows are done, or the controller's timer
+            // (`PROGRESS_INTERVAL`) fires, at any step of either side.
+            let timer = !pending.is_empty() && rng.chance(15);
+            if timer
+                || (windows
+                    && matches!(op, Op::Publish(..))
+                    && (pending.len() >= self.progress_batch
+                        || (pulls_left == 0 && !pending.is_empty())))
             {
                 count(&STATS.progress_records, 1);
+                count(&STATS.timer_records, usize::from(timer));
                 if self
                     .store
                     .progress(lot, &std::mem::take(&mut pending))
@@ -2430,7 +2441,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          {} crashes ({} before the actions, {} during the apply, {} after them), \
          {} torn or damaged journals read back, {} lots recovered ({} entries), {} kept open \
          by {} rounds with unreadable paths, \
-         {} progress records, {} actions refused under concurrent changes, \
+         {} progress records ({} by the timer), {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
          ({} deletions approved), {} frozen conflicts, {} resolves ({} refused as changed), \
          {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
@@ -2454,6 +2465,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.lots_kept_open),
         n(&s.unreadable),
         n(&s.progress_records),
+        n(&s.timer_records),
         n(&s.refused_concurrent),
         n(&s.one_sided_checked),
         n(&s.released),

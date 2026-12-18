@@ -43,7 +43,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -974,6 +974,9 @@ impl Session {
                 lot,
                 early: Mutex::new(early),
                 pending: Mutex::new(Vec::new()),
+                copying: Mutex::new(true),
+                wake: Condvar::new(),
+                interval: PROGRESS_INTERVAL,
             }),
             _ => None,
         };
@@ -1224,6 +1227,13 @@ fn execute(
             Duplex::Full => send_files(tree, &outgoing, writer, options.workers),
             Duplex::Half => Ok(()),
         });
+        // Copies to Windows are journaled at least every `PROGRESS_INTERVAL` too, so that
+        // a long copy does not hold back the entries of the files published before it.
+        // Stopped however this closure ends (an error, a panic), before the scope joins.
+        let _ticker = recorder.filter(|_| !incoming.is_empty()).map(|r| {
+            s.spawn(move || r.tick());
+            StopTicker(r)
+        });
         // The Windows steps come before the files from WSL, which may land where a
         // file was just moved aside or a folder removed.
         let stamp = |path: &str| cache.stamp(path);
@@ -1261,6 +1271,7 @@ fn execute(
                 },
             );
             if let Some(r) = recorder {
+                r.stop();
                 r.flush();
             }
             trace!(
@@ -1311,18 +1322,57 @@ fn execute(
     })
 }
 
+/// How often, at least, the entries of files published on Windows are journaled while
+/// some wait (besides every [`PROGRESS_BATCH`] files).
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Journals the targets of a round that become true on the Windows side while it runs
-/// (ADR 0016): after the Windows steps, then per copy to Windows, in batches. Not flushed
-/// to disk, and a failure only leaves the next round less informed.
+/// (ADR 0016): after the Windows steps, then per copy to Windows, in batches of
+/// [`PROGRESS_BATCH`] or every [`PROGRESS_INTERVAL`]. Not flushed to disk, and a failure
+/// only leaves the next round less informed.
 struct Recorder<'a> {
     store: Mutex<&'a mut StateStore<FileDisk>>,
     lot: u64,
     early: Mutex<Early>,
     /// Entries of published copies, not written yet.
     pending: Mutex<Vec<Change>>,
+    /// The copies to Windows are still running: [`tick`](Self::tick) goes on.
+    copying: Mutex<bool>,
+    wake: Condvar,
+    interval: Duration,
+}
+
+/// Stops a recorder's [`tick`](Recorder::tick) when dropped.
+struct StopTicker<'r, 'a>(&'r Recorder<'a>);
+
+impl Drop for StopTicker<'_, '_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 impl Recorder<'_> {
+    /// Writes what waits every `interval` until [`stop`](Self::stop).
+    fn tick(&self) {
+        let mut copying = self.copying.lock().unwrap_or_else(|e| e.into_inner());
+        while *copying {
+            copying = match self.wake.wait_timeout(copying, self.interval) {
+                Ok((guard, _)) => guard,
+                Err(e) => e.into_inner().0,
+            };
+            if *copying {
+                drop(copying);
+                self.flush();
+                copying = self.copying.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    fn stop(&self) {
+        *self.copying.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.wake.notify_all();
+    }
+
     fn record(&self, entries: &[Change]) {
         if entries.is_empty() {
             return;
@@ -1351,6 +1401,78 @@ impl Recorder<'_> {
     fn flush(&self) {
         let batch = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         self.record(&batch);
+    }
+}
+
+#[cfg(test)]
+mod recorder_tests {
+    use super::*;
+    use crate::{
+        journal::Intent,
+        reconcile::{Actions, Entry},
+        tree::Version,
+    };
+
+    /// A pending entry is written by the timer, without waiting for a batch or the end
+    /// of the copies.
+    #[test]
+    fn published_copies_are_journaled_on_a_timer() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = state_file(tmp.path(), b"pair");
+        let (mut store, _) = StateStore::open(FileDisk::new(&file))?;
+        let base = Saved {
+            agreed: Default::default(),
+            windows_id: [1; 16],
+            wsl_id: [2; 16],
+        };
+        store.commit(true, None, 0, &[], &base)?;
+        let v = Version {
+            len: 1,
+            hash: [7; 32],
+        };
+        let mut actions = Actions::default();
+        actions.pull = vec![("a".to_owned(), v), ("b".to_owned(), v)];
+        let targets = vec![
+            ("a".to_owned(), Some(Entry::File(v))),
+            ("b".to_owned(), Some(Entry::File(v))),
+        ];
+        let (early, _) = Early::new(&actions, &targets);
+        let intent = Intent {
+            targets,
+            ..Intent::default()
+        };
+        let lot = store.begin(Some(&base), intent, &[])?;
+        let recorder = Recorder {
+            store: Mutex::new(&mut store),
+            lot,
+            early: Mutex::new(early),
+            pending: Mutex::new(Vec::new()),
+            copying: Mutex::new(true),
+            wake: Condvar::new(),
+            interval: Duration::from_millis(5),
+        };
+        let read = || -> io::Result<_> {
+            let (_, loaded) = StateStore::open(FileDisk::new(&file))?;
+            Ok(loaded.saved.map(|s| s.agreed.files.len()))
+        };
+        std::thread::scope(|s| -> io::Result<()> {
+            s.spawn(|| recorder.tick());
+            recorder.pulled("a");
+            let started = Instant::now();
+            while read()? != Some(1) {
+                assert!(started.elapsed() < Duration::from_secs(10), "never written");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            recorder.stop();
+            Ok(())
+        })?;
+        // After `stop` the timer writes nothing more; `flush` writes the rest.
+        recorder.pulled("b");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(read()?, Some(1));
+        recorder.flush();
+        assert_eq!(read()?, Some(2));
+        Ok(())
     }
 }
 
