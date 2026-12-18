@@ -3,6 +3,7 @@
   "state": "synced",
   "running": true,
   "command": "watch",
+  "mode": "two-way",
   "version": "0.3.0",
   "pid": 4242,
   "roots": {
@@ -25,7 +26,9 @@
     "wsl_files": 1250,
     "conflicts": 0,
     "blocked": 0,
-    "held_deletions": 0
+    "held_deletions": 0,
+    "queued_to_windows": 0,
+    "queued_to_wsl": 0
   },
   "current_cycle": null,
   "last_cycle": {

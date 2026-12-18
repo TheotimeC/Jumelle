@@ -53,7 +53,11 @@ impl Env {
             .args(["--wsl", "~/app"])
             .current_dir(self.project())
             .env("LOCALAPPDATA", self.local_app_data())
-            .env("XDG_CACHE_HOME", self.local_app_data());
+            .env("XDG_CACHE_HOME", self.local_app_data())
+            .env(
+                "JUMELLE_DAEMON_ENDPOINT",
+                format!("statustest-{}", std::process::id()),
+            );
         if json {
             cmd.arg("--json");
         }

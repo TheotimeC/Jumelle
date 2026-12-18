@@ -145,6 +145,15 @@ impl FolderPair {
             Some(relative) => command.args(["/bin/sh", "-c", r#"exec "$HOME/$0" "$@""#, relative]),
             None => command.arg(&self.peer),
         };
+        // A console of its own, hidden: Ctrl+C in the user's console must reach only the
+        // controller, which then runs its final flush over this peer (SPEC §5.4), and a
+        // daemon (no console) must not flash a window for each peer it starts.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = command
             .arg(mode)
             .arg(&self.linux_root)

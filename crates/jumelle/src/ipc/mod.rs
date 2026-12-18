@@ -733,6 +733,15 @@ impl fmt::Debug for Client {
     }
 }
 
+/// Stops this process's standard handles from being inherited by the processes it starts
+/// from now on. Call it in the process that starts the daemon, before starting it: the
+/// daemon would otherwise hold the caller's output pipe open for as long as it runs, and
+/// a caller reading `jumelle daemon start`'s output to its end would wait for the daemon
+/// to exit. A no-op off Windows.
+pub fn keep_std_handles() {
+    sys::keep_std_handles();
+}
+
 /// Connects to the current user's daemon ([`Endpoint::current_user`]).
 pub fn connect(options: ClientOptions) -> Result<Client, Error> {
     Client::connect(&Endpoint::current_user()?, options)

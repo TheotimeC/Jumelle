@@ -1,0 +1,760 @@
+//! Commands that work identically with and without the daemon (SPEC §16, M4): when a
+//! daemon runs and hosts the session, `status`, `flush`, `checkpoint`, `pull-now`,
+//! `mode`, `resolve` and `approve` go through its pipe; otherwise they run here, taking
+//! the pair lock, with the same output and exit codes. Also `session` and `repair`.
+
+use crate::{
+    Output,
+    config::{self, Resolved, SyncArgs},
+    daemon::{self, ListBody, ListEntry, ModeBody, ReportBody, StatusBody, StopBody},
+    decide::PairArgs,
+    engine,
+    registry::{self, Registry},
+};
+use clap::{Args, Subcommand};
+use jumelle::{
+    Direction, Mode, Side, SyncReport,
+    ipc::{self, ExitClass, Keep, Reply, ReplyKind, Request},
+    printable,
+    status::{Timestamp, observe, process_alive, read_status},
+};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
+
+/// Where a command runs.
+pub enum Route {
+    /// The daemon hosts the session under this name.
+    Daemon(ipc::Client, String),
+    /// Here; the pair, resolved.
+    Local(Box<Resolved>),
+}
+
+/// Paths compared as Windows does: letter case ignored.
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// True while the daemon leaves the pair to another process (a foreground run that took
+/// it over): the pair is then that process's, and commands run here as without a daemon.
+pub fn is_waiting(e: &ListEntry) -> bool {
+    e.host.starts_with(WAITING)
+}
+
+/// The prefix of [`ListEntry::host`] while another process owns the pair.
+pub const WAITING: &str = "waiting";
+
+/// The registered session the daemon runs for the pair of `r`, if any.
+pub fn hosted_name(list: &[ListEntry], r: &Resolved) -> Option<String> {
+    let file = r.pair.status_file(r.state_dir.as_ref()?).ok()?;
+    list.iter()
+        .find(|e| {
+            !is_waiting(e)
+                && e.status_file
+                    .as_deref()
+                    .is_some_and(|f| same_path(f, &file))
+        })
+        .map(|e| e.name.clone())
+}
+
+fn list(client: &mut ipc::Client) -> io::Result<Vec<ListEntry>> {
+    let reply = daemon::request(client, &Request::SessionList)?;
+    failure(&reply)?;
+    let body: ListBody = reply
+        .body_as()
+        .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
+    Ok(body.sessions)
+}
+
+/// Decides where a command on `session` (or on the pair of `pair`) runs.
+pub fn route(
+    session: Option<&str>,
+    pair: impl FnOnce() -> io::Result<Resolved>,
+    reply_timeout: Duration,
+) -> io::Result<Route> {
+    let Some(mut client) = daemon::client(reply_timeout, false)? else {
+        return pair().map(|r| Route::Local(Box::new(r)));
+    };
+    let sessions = list(&mut client)?;
+    if let Some(name) = session {
+        if let Some(e) = sessions
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name) && !is_waiting(e))
+        {
+            return Ok(Route::Daemon(client, e.name.clone()));
+        }
+        return pair().map(|r| Route::Local(Box::new(r)));
+    }
+    let r = pair()?;
+    match hosted_name(&sessions, &r) {
+        Some(name) => Ok(Route::Daemon(client, name)),
+        None => Ok(Route::Local(Box::new(r))),
+    }
+}
+
+/// A failure reply as an error (exit code 2, message on stderr).
+fn failure(reply: &Reply) -> io::Result<()> {
+    if reply.exit == ExitClass::Failure {
+        let kind = match reply.kind {
+            ReplyKind::UnknownSession => io::ErrorKind::NotFound,
+            ReplyKind::Refused => io::ErrorKind::PermissionDenied,
+            ReplyKind::Timeout => io::ErrorKind::TimedOut,
+            _ => io::ErrorKind::Other,
+        };
+        return Err(io::Error::new(kind, reply.message.clone()));
+    }
+    Ok(())
+}
+
+/// Prints a reply that carries a report as the local command would, and returns its exit
+/// code.
+fn report_reply(reply: &Reply, out: Output) -> io::Result<u8> {
+    failure(reply)?;
+    if reply.kind == ReplyKind::Timeout {
+        eprintln!("{reply}");
+        return Ok(reply.exit.code());
+    }
+    let body: ReportBody = reply
+        .body_as()
+        .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
+    let report = config::report_from_value(&body.report)?;
+    crate::print_report(&report, out);
+    Ok(reply.exit.code())
+}
+
+/// The session (positional), and the folder pair when it runs here.
+#[derive(Args, Clone, Default)]
+pub struct TargetArgs {
+    /// A session registered with `jumelle session add` [default: the folder pair of the
+    /// flags, or of ./jumelle.toml].
+    #[arg(value_name = "SESSION", id = "session_name")]
+    pub name: Option<String>,
+    #[command(flatten)]
+    pub pair: PairArgs,
+    /// List every file and path.
+    #[arg(short, long)]
+    pub verbose: bool,
+    /// Print nothing when everything is in sync.
+    #[arg(short, long)]
+    pub quiet: bool,
+}
+
+impl TargetArgs {
+    fn session(&self) -> Option<String> {
+        self.name.clone().or_else(|| self.pair.session.clone())
+    }
+
+    fn resolve(&self) -> io::Result<Resolved> {
+        let mut pair = self.pair.clone();
+        pair.session = self.session();
+        pair.resolve()
+    }
+
+    fn output(&self) -> Output {
+        Output {
+            json: self.pair.json,
+            verbose: self.verbose,
+            quiet: self.quiet,
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct TriggerArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Longest wait, e.g. 15s, 2m [default: 15s for pull-now, 10m otherwise].
+    #[arg(long, value_parser = config::parse_duration)]
+    pub timeout: Option<Duration>,
+}
+
+/// `flush`, `checkpoint`, `pull-now`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Flush,
+    Checkpoint,
+    PullNow,
+}
+
+impl Trigger {
+    fn name(self) -> &'static str {
+        match self {
+            Trigger::Flush => "flush",
+            Trigger::Checkpoint => "checkpoint",
+            Trigger::PullNow => "pull-now",
+        }
+    }
+
+    fn timeout(self, given: Option<Duration>) -> Duration {
+        given
+            .unwrap_or(match self {
+                Trigger::PullNow => Duration::from_millis(ipc::DEFAULT_TIMEOUT_MS),
+                _ => daemon::FINAL_FLUSH_WAIT,
+            })
+            .min(Duration::from_millis(ipc::MAX_TIMEOUT_MS))
+    }
+}
+
+/// Runs a trigger through the daemon or here.
+pub fn trigger(which: Trigger, args: &TriggerArgs) -> io::Result<u8> {
+    let timeout = which.timeout(args.timeout);
+    let out = args.target.output();
+    match route(
+        args.target.session().as_deref(),
+        || args.target.resolve(),
+        Duration::from_secs(30),
+    )? {
+        Route::Daemon(mut client, name) => {
+            let session = Some(name);
+            let timeout_ms = timeout.as_millis() as u64;
+            let request = match which {
+                Trigger::Flush => Request::Flush {
+                    session,
+                    timeout_ms,
+                },
+                Trigger::Checkpoint => Request::Checkpoint {
+                    session,
+                    timeout_ms,
+                },
+                Trigger::PullNow => Request::PullNow {
+                    session,
+                    timeout_ms,
+                },
+            };
+            let reply = daemon::request(&mut client, &request)?;
+            report_reply(&reply, out)
+        }
+        Route::Local(r) => {
+            let direction = match which {
+                Trigger::Flush => r.mode.direction(),
+                Trigger::Checkpoint => Direction::Both,
+                Trigger::PullNow => Direction::ToWsl,
+            };
+            local_round(*r, which.name(), direction, timeout, out)
+        }
+    }
+}
+
+/// One full round here, in `direction`, bounded by `timeout`: an unfinished round is
+/// abandoned when the process exits (the journal recovers it, I8).
+fn local_round(
+    r: Resolved,
+    command: &'static str,
+    direction: Direction,
+    timeout: Duration,
+    out: Output,
+) -> io::Result<u8> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(one_round(&r, command, direction, out));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => {
+            let report = result?;
+            crate::print_report(&report, out);
+            Ok(if report.is_converged() { 0 } else { 1 })
+        }
+        Err(_) => {
+            eprintln!(
+                "{command}: no answer within {timeout:?}; the round is abandoned (the next \
+                 sync recovers it)"
+            );
+            Ok(1)
+        }
+    }
+}
+
+fn one_round(
+    r: &Resolved,
+    command: &str,
+    direction: Direction,
+    out: Output,
+) -> io::Result<SyncReport> {
+    let reporter = engine::reporter(r, command);
+    if let Some(reporter) = &reporter {
+        reporter.set_mode(r.mode);
+    }
+    let show: engine::Show = Arc::new(crate::progress(out.quiet, out.verbose));
+    let options = r.options.clone().direction(direction);
+    let mut session = engine::connect(
+        r,
+        engine::options(&options, Some(&show), reporter.as_ref()),
+        reporter.as_ref(),
+        &engine::wsl,
+    )?;
+    let result = session.sync();
+    if let Some(reporter) = &reporter {
+        reporter.sync_result(&result);
+        reporter.finish();
+    }
+    drop(session);
+    crate::clear_progress(out);
+    result
+}
+
+#[derive(Args)]
+pub struct ModeArgs {
+    /// The new mode; without it, show the current one.
+    #[arg(value_name = "MODE")]
+    pub mode: Option<String>,
+    #[command(flatten)]
+    pub target: TargetArgs,
+}
+
+impl ModeArgs {
+    /// The mode and the session, in either order (`jumelle mode SESSION [MODE]` works
+    /// too): a word that names no mode is the session.
+    fn split(&self) -> io::Result<(Option<Mode>, TargetArgs)> {
+        let parse = |s: &str| s.parse::<Mode>().ok();
+        let mut target = self.target.clone();
+        let mode = match (self.mode.as_deref(), self.target.name.as_deref()) {
+            (None, _) => None,
+            (Some(a), _) if parse(a).is_some() => parse(a),
+            (Some(a), None) => {
+                target.name = Some(a.to_owned());
+                None
+            }
+            (Some(a), Some(b)) if parse(b).is_some() => {
+                target.name = Some(a.to_owned());
+                parse(b)
+            }
+            (Some(a), Some(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "`{}` is not a mode: use two-way, push-only, pull-only or paused",
+                        printable(a)
+                    ),
+                ));
+            }
+        };
+        Ok((mode, target))
+    }
+}
+
+/// `jumelle mode [MODE] [SESSION]`: through the daemon, sets the mode of a running
+/// session; here, shows the configured mode (a mode is changed at runtime only in a
+/// session the daemon hosts).
+pub fn mode(args: &ModeArgs) -> io::Result<u8> {
+    let json = args.target.pair.json;
+    let (wanted, target) = args.split()?;
+    match route(
+        target.session().as_deref(),
+        || target.resolve(),
+        Duration::from_secs(30),
+    )? {
+        Route::Daemon(mut client, name) => match wanted {
+            Some(mode) => {
+                let wire = match mode {
+                    Mode::TwoWay => ipc::Mode::TwoWay,
+                    Mode::PushOnly => ipc::Mode::PushOnly,
+                    Mode::PullOnly => ipc::Mode::PullOnly,
+                    Mode::Paused => ipc::Mode::Paused,
+                };
+                let reply = daemon::request(
+                    &mut client,
+                    &Request::SetMode {
+                        session: Some(name),
+                        mode: wire,
+                    },
+                )?;
+                failure(&reply)?;
+                let body: ModeBody = reply
+                    .body_as()
+                    .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
+                show_mode(json, &body.session, body.mode, Some(body.previous), true);
+                Ok(0)
+            }
+            None => {
+                let entry = list(&mut client)?
+                    .into_iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session gone"))?;
+                show_mode(json, &entry.name, entry.mode, None, true);
+                Ok(0)
+            }
+        },
+        Route::Local(r) => match wanted {
+            None => {
+                let name = target.session().unwrap_or_default();
+                show_mode(json, &name, r.mode, None, false);
+                Ok(0)
+            }
+            Some(m) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "no daemon runs this session, so there is no running mode to change: set \
+                     `mode = \"{m}\"` in jumelle.toml, or pass `--mode {m}` to `jumelle run`"
+                ),
+            )),
+        },
+    }
+}
+
+fn show_mode(json: bool, session: &str, mode: Mode, previous: Option<Mode>, running: bool) {
+    if json {
+        println!(
+            "{}",
+            jumelle::status::to_safe_json(&serde_json::json!({
+                "session": (!session.is_empty()).then_some(session),
+                "mode": mode, "previous": previous, "running": running,
+            }))
+        );
+        return;
+    }
+    let who = if session.is_empty() {
+        String::new()
+    } else {
+        format!("{}: ", printable(session))
+    };
+    match previous {
+        Some(p) => println!("{who}mode {mode} (was {p})"),
+        None if running => println!("{who}mode {mode}"),
+        None => println!("{who}mode {mode} (configured; no daemon runs this session)"),
+    }
+}
+
+/// `jumelle status` through the daemon, when it hosts the pair: the live status, shown
+/// exactly as the file would be. `None`: no daemon hosts it, read the file.
+pub fn status_via_daemon(
+    session: Option<&str>,
+    pair: impl FnOnce() -> io::Result<Resolved>,
+    json: bool,
+) -> io::Result<Option<u8>> {
+    let Route::Daemon(mut client, name) = route(session, pair, Duration::from_secs(10))? else {
+        return Ok(None);
+    };
+    let reply = daemon::request(
+        &mut client,
+        &Request::Status {
+            session: Some(name),
+        },
+    )?;
+    failure(&reply)?;
+    let body: StatusBody = reply
+        .body_as()
+        .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
+    let Some(s) = body.sessions.into_iter().next() else {
+        return Ok(None);
+    };
+    let path = s.status_file.unwrap_or_default();
+    let Some(status) = s.status else {
+        return Ok(None);
+    };
+    let alive = status.running.then(|| process_alive(status.pid)).flatten();
+    let seen = observe(&status, Timestamp::now(), alive);
+    if json {
+        println!("{}", crate::status::json(&status, &seen, &path));
+    } else {
+        print!("{}", crate::status::human(&status, &seen, &path));
+    }
+    Ok(Some(crate::status::exit_code(seen.state)))
+}
+
+/// `jumelle resolve` through the daemon; `None`: run it here.
+pub fn resolve_via_daemon(
+    pair: &PairArgs,
+    path: &str,
+    keep: Side,
+    out: Output,
+) -> io::Result<Option<u8>> {
+    let Route::Daemon(mut client, name) = route(
+        pair.session.as_deref(),
+        || pair.resolve(),
+        daemon::FINAL_FLUSH_WAIT,
+    )?
+    else {
+        return Ok(None);
+    };
+    let keep = match keep {
+        Side::Windows => Keep::Alpha,
+        Side::Wsl => Keep::Beta,
+    };
+    let reply = daemon::request(
+        &mut client,
+        &Request::Resolve {
+            session: Some(name),
+            path: path.to_owned(),
+            keep,
+        },
+    )?;
+    // As here: 0 once resolved, whatever else the round left.
+    report_reply(&reply, out).map(|_| Some(0))
+}
+
+/// `jumelle approve` through the daemon; `None`: run it here.
+pub fn approve_via_daemon(pair: &PairArgs, lot: u64, out: Output) -> io::Result<Option<u8>> {
+    let Route::Daemon(mut client, name) = route(
+        pair.session.as_deref(),
+        || pair.resolve(),
+        daemon::FINAL_FLUSH_WAIT,
+    )?
+    else {
+        return Ok(None);
+    };
+    let reply = daemon::request(
+        &mut client,
+        &Request::Approve {
+            session: Some(name),
+            lot,
+        },
+    )?;
+    report_reply(&reply, out).map(Some)
+}
+
+// ---------------------------------------------------------------------------------------
+// `jumelle session add|remove|list`.
+
+#[derive(Subcommand)]
+pub enum SessionCommand {
+    /// Register a session: a name for a jumelle.toml that names both folders (`windows`
+    /// and `linux`). The daemon, if it runs, starts syncing it at once.
+    Add {
+        /// Letters, digits, `.`, `_`, `-`.
+        name: String,
+        /// The config file [default: ./jumelle.toml].
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unregister a session; the daemon stops it after a final flush (exit code 1 if
+    /// paths remain unpublished).
+    Remove {
+        name: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the registered sessions, with their state.
+    List {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn session(command: &SessionCommand) -> io::Result<u8> {
+    match command {
+        SessionCommand::Add { name, config, json } => session_add(name, config.as_ref(), *json),
+        SessionCommand::Remove { name, json } => session_remove(name, *json),
+        SessionCommand::List { json } => session_list(*json),
+    }
+}
+
+fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u8> {
+    registry::check_name(name)?;
+    let path = std::path::absolute(
+        config
+            .cloned()
+            .unwrap_or_else(|| config::CONFIG_FILE.into()),
+    )?;
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}: no such config file", path.display()),
+        ));
+    }
+    // It must describe the whole pair: the daemon has no flags and no current folder.
+    let r = config::resolve(&SyncArgs {
+        config: Some(path.clone()),
+        ..SyncArgs::default()
+    })
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{e} (a session's jumelle.toml must set windows and linux)"),
+        )
+    })?;
+    let text = format!(
+        "session {name}: {} <-> {} ({})",
+        r.pair.windows_root.display(),
+        r.pair.linux_root,
+        path.display()
+    );
+    let path_text = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path is not UTF-8"))?;
+    if let Some(mut client) = daemon::client(Duration::from_secs(30), false)? {
+        let reply = daemon::request(
+            &mut client,
+            &Request::SessionAdd {
+                name: name.to_owned(),
+                config_path: path_text.to_owned(),
+            },
+        )?;
+        failure(&reply)?;
+        print_line(
+            json,
+            &serde_json::json!({"name": name, "config": path, "hosted": true}),
+            &format!("{text}; the daemon runs it"),
+        );
+        return Ok(0);
+    }
+    let mut registry = Registry::load_default()?;
+    registry.add(name, path.clone())?;
+    registry.save_default()?;
+    print_line(
+        json,
+        &serde_json::json!({"name": name, "config": path, "hosted": false}),
+        &format!("{text}; `jumelle daemon start` runs it in the background"),
+    );
+    Ok(0)
+}
+
+fn session_remove(name: &str, json: bool) -> io::Result<u8> {
+    registry::check_name(name)?;
+    if let Some(mut client) = daemon::client(daemon::FINAL_FLUSH_WAIT, false)? {
+        let reply = daemon::request(
+            &mut client,
+            &Request::SessionRemove {
+                name: name.to_owned(),
+            },
+        )?;
+        failure(&reply)?;
+        let body: StopBody = reply
+            .body_as()
+            .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
+        let stopped = body.sessions.into_iter().next();
+        let removed = stopped.as_ref().map_or(name, |s| s.name.as_str());
+        print_line(
+            json,
+            &serde_json::json!({"name": removed, "removed": true, "final_flush": stopped}),
+            &reply.to_string(),
+        );
+        return Ok(reply.exit.code());
+    }
+    let mut registry = Registry::load_default()?;
+    let entry = registry.remove(name)?;
+    registry.save_default()?;
+    print_line(
+        json,
+        &serde_json::json!({"name": entry.name, "removed": true, "final_flush": null}),
+        &format!("session {} removed", entry.name),
+    );
+    Ok(0)
+}
+
+fn session_list(json: bool) -> io::Result<u8> {
+    let (entries, hosted) = match daemon::client(Duration::from_secs(10), false)? {
+        Some(mut client) => (list(&mut client)?, true),
+        None => {
+            let registry = Registry::load_default()?;
+            let entries = registry
+                .sessions
+                .into_iter()
+                .map(|e| {
+                    let r = config::resolve(&SyncArgs {
+                        config: Some(e.config.clone()),
+                        ..SyncArgs::default()
+                    });
+                    let (mode, status_file, state, host) = match &r {
+                        Ok(r) => {
+                            let file = r
+                                .state_dir
+                                .as_ref()
+                                .and_then(|d| r.pair.status_file(d).ok());
+                            let state = file.as_ref().and_then(|f| read_status(f).ok()).map(|s| {
+                                let alive = s.running.then(|| process_alive(s.pid)).flatten();
+                                observe(&s, Timestamp::now(), alive)
+                                    .state
+                                    .as_str()
+                                    .to_owned()
+                            });
+                            (r.mode, file, state, "not running (no daemon)".to_owned())
+                        }
+                        Err(err) => (Mode::TwoWay, None, None, format!("error: {err}")),
+                    };
+                    ListEntry {
+                        name: e.name,
+                        config: e.config,
+                        mode,
+                        status_file,
+                        state,
+                        host,
+                    }
+                })
+                .collect();
+            (entries, false)
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            jumelle::status::to_safe_json(&serde_json::json!({
+                "daemon": hosted, "sessions": entries,
+            }))
+        );
+        return Ok(0);
+    }
+    if entries.is_empty() {
+        println!("no sessions (add one with `jumelle session add <name>`)");
+    }
+    for e in &entries {
+        println!(
+            "{}: {} [{}{}] {}",
+            printable(&e.name),
+            e.config.display(),
+            e.mode,
+            e.state
+                .as_deref()
+                .map(|s| format!(", {}", printable(s)))
+                .unwrap_or_default(),
+            printable(&e.host)
+        );
+    }
+    Ok(0)
+}
+
+fn print_line(json: bool, value: &serde_json::Value, text: &str) {
+    if json {
+        println!("{}", jumelle::status::to_safe_json(value));
+    } else {
+        println!("{text}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// `jumelle repair`.
+
+/// `jumelle repair`: one full round in both directions that hashes every file again
+/// (the saved Windows hash cache is ignored and replaced) and deletes nothing: every
+/// deletion it finds is held back as a lot to approve (`jumelle approve <lot-id>`).
+/// Renames still apply (nothing is lost by a rename). Runs here only: a session the
+/// daemon hosts must be stopped or taken over first.
+pub fn repair(args: &SyncArgs) -> io::Result<u8> {
+    let r = config::resolve(args)?;
+    if let Some(mut client) = daemon::client(Duration::from_secs(10), false)?
+        && let Some(name) = hosted_name(&list(&mut client)?, &r)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "the daemon runs this pair as session `{}`: stop it first (`jumelle daemon \
+                 stop`, or `jumelle session remove {}`), then repair",
+                printable(&name),
+                printable(&name)
+            ),
+        ));
+    }
+    let out = Output {
+        json: r.json,
+        verbose: r.verbose,
+        quiet: r.quiet,
+    };
+    let mut r = r;
+    r.options = r
+        .options
+        .clone()
+        .rehash(true)
+        .mass_delete(0, 0.0)
+        .allow_mass_delete(false);
+    let report = one_round(&r, "repair", Direction::Both, out)?;
+    crate::print_report(&report, out);
+    if let (Some(lot), false) = (report.held_lot, out.json) {
+        println!(
+            "repair deleted nothing: the deletions it found are held as lot {lot}; apply them \
+             with `jumelle approve {lot}`"
+        );
+    }
+    Ok(if report.is_converged() { 0 } else { 1 })
+}

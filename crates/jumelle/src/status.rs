@@ -128,8 +128,13 @@ pub struct Status {
     pub state: State,
     /// True while the writing process runs its session; false once it stopped cleanly.
     pub running: bool,
-    /// The command or host that owns the session: `sync`, `watch`, later `run`, `daemon`.
+    /// The command or host that owns the session: `sync`, `watch`, `run`, `daemon`,
+    /// `repair`, `flush`, `checkpoint`, `pull-now`, `resolve`, `approve`.
     pub command: String,
+    /// The session's mode (`two-way`, `push-only`, `pull-only`, `paused`, SPEC §4.1):
+    /// what its rounds apply; the rest stays queued (`counts.queued_*`). `null` when the
+    /// writer has no mode (a one-off `sync` with `--direction`).
+    pub mode: Option<String>,
     /// Version of Jumelle that wrote the file.
     pub version: String,
     /// Process id of the writer.
@@ -208,6 +213,10 @@ pub struct Counts {
     pub blocked: u64,
     /// Deletions held back by the mass-deletion guard.
     pub held_deletions: u64,
+    /// Changes the mode (or direction) keeps queued for Windows: detected, not applied.
+    pub queued_to_windows: u64,
+    /// Changes the mode (or direction) keeps queued for WSL.
+    pub queued_to_wsl: u64,
 }
 
 /// A round in progress.
@@ -380,6 +389,11 @@ pub enum Event {
         /// The folder pair.
         roots: Roots,
     },
+    /// The session's mode changed (`jumelle mode`).
+    ModeChanged {
+        /// See [`Status::mode`].
+        mode: String,
+    },
     /// The writer stopped cleanly.
     SessionStop {
         /// The state at the end.
@@ -515,6 +529,8 @@ pub struct Facts {
     pub conflicts: u64,
     /// Blocked paths after the last successful round (held deletions included).
     pub blocked: u64,
+    /// Changes the mode or direction keeps queued after the last successful round.
+    pub queued: u64,
 }
 
 /// The state written in `status.json`. The first rule that applies wins:
@@ -526,6 +542,7 @@ pub struct Facts {
 /// | last failure is another error | `error` |
 /// | unresolved conflicts | `conflict` |
 /// | blocked paths (held deletions included) | `pending` |
+/// | changes queued by the mode or direction | `pending` |
 /// | otherwise | `synced` |
 pub fn derive_state(f: &Facts) -> State {
     match f {
@@ -539,7 +556,7 @@ pub fn derive_state(f: &Facts) -> State {
             ..
         } => State::Error,
         Facts { conflicts: 1.., .. } => State::Conflict,
-        Facts { blocked: 1.., .. } => State::Pending,
+        Facts { blocked: 1.., .. } | Facts { queued: 1.., .. } => State::Pending,
         _ => State::Synced,
     }
 }
@@ -810,6 +827,12 @@ pub fn to_safe_json<T: Serialize>(value: &T) -> String {
     String::from_utf8(to_json(value, serde_json::ser::PrettyFormatter::new())).unwrap_or_default()
 }
 
+/// `value` as one line of JSON (no newline), with the same escaping as
+/// [`to_safe_json`]: for `--json` outputs printed on one line.
+pub fn to_safe_json_line<T: Serialize>(value: &T) -> String {
+    String::from_utf8(to_json(value, serde_json::ser::CompactFormatter)).unwrap_or_default()
+}
+
 /// One `events.jsonl` line, newline-terminated.
 pub fn encode_event(time: Timestamp, pid: u32, seq: u64, event: &Event) -> Vec<u8> {
     let line = EventLine {
@@ -1041,6 +1064,8 @@ pub struct Standing<'a> {
     pub conflicts: &'a [String],
     /// Blocked paths.
     pub skipped: &'a [Skipped],
+    /// Changes queued by the mode or direction.
+    pub queued: &'a [crate::Queued],
 }
 
 impl<'a> Standing<'a> {
@@ -1049,6 +1074,7 @@ impl<'a> Standing<'a> {
         Self {
             conflicts: &report.conflicts,
             skipped: &report.skipped,
+            queued: &report.queued,
         }
     }
 }
@@ -1104,8 +1130,13 @@ struct Inner {
     blocked: Vec<Blocked>,
     blocked_total: u64,
     held: Vec<HeldLot>,
+    mode: Option<crate::Mode>,
+    /// Queued changes, to Windows and to WSL.
+    queued: (u64, u64),
     /// Held lots of the previous writer, to keep their `created` at the first round.
     held_seed: Vec<HeldLot>,
+    /// The previous writer's status, for what a decision round does not look at.
+    previous: Option<Status>,
     since: HashMap<String, Timestamp>,
     known_conflicts: HashSet<String>,
     known_blocked: HashSet<(String, Side, SkipReason)>,
@@ -1125,6 +1156,7 @@ impl Inner {
             failure: self.failure,
             conflicts: self.conflicts_total,
             blocked: self.blocked_total,
+            queued: self.queued.0 + self.queued.1,
         }
     }
 
@@ -1167,6 +1199,7 @@ impl Inner {
             state: self.state(),
             running: self.running,
             command: self.info.command.clone(),
+            mode: self.mode.map(|m| m.name().to_owned()),
             version: crate::VERSION.to_owned(),
             pid: self.pid,
             roots: self.info.roots.clone(),
@@ -1186,6 +1219,8 @@ impl Inner {
                 conflicts: self.conflicts_total,
                 blocked: self.blocked_total,
                 held_deletions: self.held.iter().map(|l| l.count).sum(),
+                queued_to_windows: self.queued.0,
+                queued_to_wsl: self.queued.1,
             },
             current_cycle: match (self.syncing, self.cycle_started) {
                 (true, Some((started, _))) => Some(CurrentCycle {
@@ -1385,6 +1420,12 @@ impl Shared {
             });
         }
         inner.known_blocked = known;
+        let to_windows = standing
+            .queued
+            .iter()
+            .filter(|q| q.to == Side::Windows)
+            .count() as u64;
+        inner.queued = (to_windows, standing.queued.len() as u64 - to_windows);
 
         let seed = std::mem::take(&mut inner.held_seed);
         let previous = if inner.held.is_empty() {
@@ -1529,7 +1570,10 @@ impl Reporter {
             blocked: Vec::new(),
             blocked_total: 0,
             held: Vec::new(),
+            mode: None,
+            queued: (0, 0),
             held_seed: Vec::new(),
+            previous: None,
             since: HashMap::new(),
             known_conflicts: HashSet::new(),
             known_blocked: HashSet::new(),
@@ -1576,6 +1620,7 @@ impl Reporter {
                 }
                 inner.held_seed = p.held_lots.clone();
             }
+            inner.previous = previous;
             inner.attached = true;
             let event = Event::SessionStart {
                 command: inner.info.command.clone(),
@@ -1649,6 +1694,86 @@ impl Reporter {
         }
     }
 
+    /// The outcome of [`Session::resolve`](crate::Session::resolve) or
+    /// [`Session::approve`](crate::Session::approve) in a process of its own (`jumelle
+    /// resolve`, `jumelle approve`). Such a round looks only at the decided paths, so the
+    /// rest stands as the previous writer of status.json left it: its blocked paths,
+    /// queued changes and file counts. `pending` is what still waits after the decision
+    /// ([`Session::pending_decisions`](crate::Session::pending_decisions)): every frozen
+    /// conflict and held lot, from the saved state.
+    pub fn decision_result(
+        &self,
+        result: &io::Result<SyncReport>,
+        pending: &crate::PendingDecisions,
+    ) {
+        let report = match result {
+            Ok(report) => report,
+            Err(e) => return self.failed(e),
+        };
+        let frozen: Vec<String> = pending.frozen.iter().map(|f| f.path.clone()).collect();
+        let standing = Standing {
+            conflicts: &frozen,
+            skipped: &report.skipped,
+            queued: &report.queued,
+        };
+        self.shared.round_finished(report, standing, None);
+        let mut inner = self.shared.lock();
+        let now = Timestamp::now();
+        let previous = inner.previous.clone();
+        let earlier = |id: u64, side: Side| {
+            previous
+                .iter()
+                .flat_map(|p| &p.held_lots)
+                .find(|l| l.id == Some(id) && l.side == side)
+                .map(|l| l.created)
+        };
+        inner.held = pending
+            .held
+            .iter()
+            .map(|h| HeldLot {
+                id: Some(h.id),
+                side: h.side,
+                count: h.count as u64,
+                created: earlier(h.id, h.side).unwrap_or(now),
+            })
+            .collect();
+        if let Some(p) = previous {
+            let held_before: u64 = p.held_lots.iter().map(|l| l.count).sum();
+            let held_now: u64 = inner.held.iter().map(|l| l.count).sum();
+            // The blocked paths the decision did not look at; held deletions only while
+            // their lot still waits.
+            let kept: Vec<Blocked> = p
+                .blocked
+                .iter()
+                .filter(|b| {
+                    b.reason != reason_name(SkipReason::MassDeletion)
+                        || inner.held.iter().any(|l| l.side == b.side)
+                })
+                .filter(|b| {
+                    !inner
+                        .blocked
+                        .iter()
+                        .any(|n| (&n.path, n.side, &n.reason) == (&b.path, b.side, &b.reason))
+                })
+                .cloned()
+                .collect();
+            let fresh = inner.blocked.len() as u64;
+            inner.blocked.extend(kept);
+            inner.blocked.sort_by(|a, b| a.path.cmp(&b.path));
+            inner.blocked.truncate(MAX_LISTED);
+            inner.blocked_total = (p.counts.blocked.saturating_sub(held_before) + held_now + fresh)
+                .max(inner.blocked.len() as u64);
+            inner.queued = (
+                inner.queued.0.max(p.counts.queued_to_windows),
+                inner.queued.1.max(p.counts.queued_to_wsl),
+            );
+            if inner.files == (None, None) {
+                inner.files = (p.counts.windows_files, p.counts.wsl_files);
+            }
+        }
+        inner.write_by(Instant::now());
+    }
+
     /// What [`watch`](crate::watch) reports: rounds and lost connections.
     pub fn watch_event(&self, event: &WatchEvent<'_>) {
         match event {
@@ -1657,12 +1782,28 @@ impl Reporter {
                 Standing {
                     conflicts: &round.conflicts,
                     skipped: &round.skipped,
+                    queued: &round.queued,
                 },
                 Some(round.cause.name()),
             ),
             WatchEvent::Disconnected { error, .. } => self.failed(error),
             _ => {}
         }
+    }
+
+    /// The session's mode, written in `status.json`; a change after the first call is
+    /// also an `events.jsonl` event (`mode-changed`).
+    pub fn set_mode(&self, mode: crate::Mode) {
+        let mut inner = self.shared.lock();
+        let before = inner.mode.replace(mode);
+        if before.is_some_and(|b| b != mode) {
+            inner.emit(Event::ModeChanged {
+                mode: mode.name().to_owned(),
+            });
+        }
+        inner.write_by(Instant::now());
+        drop(inner);
+        self.shared.wake.notify_all();
     }
 
     /// The status as it would be written now.

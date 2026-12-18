@@ -30,7 +30,8 @@ the Windows folder (its real path), the Linux folder as configured and the distr
 `FolderPair::status_file(state_dir)` or `Session::status_file()`.
 
 Who writes them: the process that owns the pair (it holds the pair lock), i.e. a running
-`jumelle sync` or `jumelle watch` (later `jumelle run` and the daemon). Writing starts once the session is
+`jumelle sync`, `jumelle run` (or `watch`), a session of the daemon, or a one-off `flush`,
+`checkpoint`, `pull-now`, `resolve`, `approve` or `repair` run without the daemon. Writing starts once the session is
 connected and holds the lock, and ends (`"running": false`) before the lock is released.
 A process that cannot take the lock never touches them, a `sync` that cannot connect at
 all leaves them as they were, and a dry run (`--dry-run`) writes nothing.
@@ -111,7 +112,8 @@ schema version that added the field.
 | `schema` | integer | Major schema version: `1`. | 1 |
 | `state` | string | `synced`, `syncing`, `pending`, `conflict`, `error` or `offline`, as the writer derived it ([table](#how-state-is-derived)). A reader adds liveness on top. | 1 |
 | `running` | boolean | True while the writer runs its session; false once it stopped cleanly (`jumelle sync` ended, `watch` was stopped). | 1 |
-| `command` | string | Who owns the session: `sync`, `watch` (later `run`, `daemon`). | 1 |
+| `command` | string | Who owns the session: `sync`, `watch`, `run`, `daemon`, or a one-off command (`flush`, `checkpoint`, `pull-now`, `resolve`, `approve`, `repair`). New values may appear. | 1 |
+| `mode` | string \| null | The session's direction mode (ADR 0020): `two-way`, `push-only` (WSL → Windows only), `pull-only` (Windows → WSL only) or `paused`. `null` from writers that predate modes. | 1 |
 | `version` | string | Jumelle version of the writer. | 1 |
 | `pid` | integer | Process id of the writer. | 1 |
 | `roots.windows` | string | The Windows folder, absolute. | 1 |
@@ -128,6 +130,8 @@ schema version that added the field.
 | `counts.conflicts` | integer | Unresolved conflicts, all of them. | 1 |
 | `counts.blocked` | integer | Blocked paths, all of them (held deletions included). | 1 |
 | `counts.held_deletions` | integer | Deletions held back by the mass-deletion guard. | 1 |
+| `counts.queued_to_windows` | integer | Changes detected on the WSL side that the mode keeps from Windows for now (`pull-only`, `paused`). Absent from older writers: read as 0. | 1 |
+| `counts.queued_to_wsl` | integer | Changes detected on the Windows side that the mode keeps from WSL for now (`push-only`, `paused`). | 1 |
 | `current_cycle` | object \| null | The round running now (see below); `null` between rounds. | 1 |
 | `last_cycle` | object \| null | The last round that ended (see below); `null` before the first. | 1 |
 | `error` | object \| null | Why the state is `error` or `offline` (see below); `null` after a successful round. | 1 |
@@ -153,7 +157,7 @@ schema version that added the field.
 | `number` | integer | Round number within this writer's session. | 1 |
 | `started`, `ended` | timestamp | When it started and ended. | 1 |
 | `duration_ms` | integer | Its duration. | 1 |
-| `cause` | string \| null | Why it ran (`watch`): `startup`, `changes`, `retry`, `rescan`, `lost-events`, `settings`, `poll`. `null` for a `sync` round. New causes may appear. | 1 |
+| `cause` | string \| null | Why it ran (continuous sessions): `startup`, `changes`, `retry`, `rescan`, `lost-events`, `settings`, `poll`; `mode` (the mode was widened: queued changes now apply), `flush`, `checkpoint`, `pull-now` (asked for), `resolve`, `approve` (a decision), `final-flush` (the session is stopping). `null` for a one-off command's round. New causes may appear. | 1 |
 | `targeted` | boolean | It scanned only the folders that changed; its counts concern them. | 1 |
 | `outcome` | string | `ok` (it may have left conflicts or blocked paths) or `error`. | 1 |
 | `lot` | integer \| null | Its journal lot (ADR 0016): set when the agreed state is saved and the round had actions. | 1 |
@@ -189,7 +193,7 @@ Conflicts the policy decided are not listed: they are settled (see the `conflict
 |---|---|---|---|
 | `path` | string | Tree-relative path. | 1 |
 | `truncated` | boolean, optional | Present and true if `path` was cut. | 1 |
-| `side` | string | Where the problem was found: `Windows` or `Wsl`. | 1 |
+| `side` | string | Where the problem was found: `windows` or `wsl`. | 1 |
 | `reason` | string | A skip reason, as `jumelle sync --json` writes it (ADR 0004): `Symlink`, `Special`, `HardLink`, `InvalidName`, `NonUtf8Name`, `TooLarge`, `Placeholder`, `CaseCollision`, `TypeConflict`, `Changed`, `Exists`, `Io`, `Protected`, `MassDeletion`, `Identity`. New reasons may appear: treat an unknown one as "blocked". | 1 |
 | `detail` | string | Human-readable detail (capped, may be empty). | 1 |
 
@@ -214,12 +218,14 @@ rule lives in the writer). The first rule that applies wins:
 | 2 | the last round or connection attempt failed with a lost connection (`BrokenPipe`, `ConnectionReset`, `ConnectionAborted`, `ConnectionRefused`, `UnexpectedEof`, `NotConnected`, `TimedOut`) | `offline` |
 | 3 | the last round or connection attempt failed otherwise (tree identity, configuration, peer missing...) | `error` |
 | 4 | the last round left unresolved conflicts | `conflict` |
-| 5 | the last round left blocked paths (held deletions included) | `pending` |
+| 5 | the last round left blocked paths (held deletions included), or changes the mode keeps queued | `pending` |
 | 6 | otherwise | `synced` |
 
 A failure is forgotten when a round succeeds; a lost connection also when the peer
-connects again. For `watch`, "left" means across rounds: a targeted round only updates
-the paths it looked at.
+connects again. For a continuous session, "left" means across rounds: a targeted round
+only updates the paths it looked at. `jumelle resolve` and `jumelle approve` run alone
+update the conflicts and held lots from the saved decisions and keep the rest as the
+previous writer left it.
 
 A **reader** then decides what to show, first rule first:
 
@@ -304,12 +310,17 @@ Each line is one compact JSON object with these common fields, then the event's 
 | `error` | `kind`, `message` | A round or connection failed otherwise. |
 | `cycle-start` | `cycle` | A round starts. |
 | `cycle-end` | `cycle`, `outcome`, `state` (after the round), `duration_ms`, `cause`, `targeted`, `lot`, `changes` (as in `last_cycle`), `conflicts`, `blocked` (totals) | A round ends. |
-| `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`Windows`, `Wsl` or `null`), `kept` (path of the loser in the conflicts store, relative to the losing side's folder, or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
+| `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`windows`, `wsl` or `null`), `kept` (path of the loser in the conflicts store, relative to the losing side's folder, or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
 | `blocked` | `path`, `truncated` (optional), `side`, `reason`, `detail` | A path becomes blocked (once per writer while it stays blocked). Held deletions are not listed one by one. |
 | `mass-deletion-held` | `id`, `side`, `count` | The guard holds deletions back (new, or a different lot or count). |
+| `mode-changed` | `mode` | The session's mode changed (`jumelle mode`, ADR 0020). |
 | `events-omitted` | `kind` (`conflict`, `blocked` or `queue`), `count` | More than 100 `conflict` or `blocked` events in one round (the rest are counted here), or events dropped because the writer fell behind. |
 
 ## Evolution
+
+Before the first release of schema 1, sides (`blocked[].side`, `held_lots[].side`, the
+`winner` and `side` of events) changed from `Windows`/`Wsl` to `windows`/`wsl`, the
+spelling of every other JSON output of Jumelle; readers in this repository accept both.
 
 - Within a major `schema` version, changes are **additive only**: new fields, new
   `event` types, new values of the open sets (`blocked[].reason`, `last_cycle.cause`,
@@ -335,6 +346,7 @@ checked by the tests):
   "state": "synced",
   "running": true,
   "command": "watch",
+  "mode": "two-way",
   "version": "0.3.0",
   "pid": 4242,
   "roots": {
@@ -357,7 +369,9 @@ checked by the tests):
     "wsl_files": 1250,
     "conflicts": 0,
     "blocked": 0,
-    "held_deletions": 0
+    "held_deletions": 0,
+    "queued_to_windows": 0,
+    "queued_to_wsl": 0
   },
   "current_cycle": null,
   "last_cycle": {
@@ -395,8 +409,8 @@ Every event type:
 [`events-v1.jsonl`](../crates/jumelle/tests/golden/events-v1.jsonl), for example:
 
 ```json
-{"schema":1,"time":"2026-12-18T09:30:05.250Z","pid":4242,"seq":6,"event":"blocked","path":"evil\u001b[2J\u202e","side":"Wsl","reason":"InvalidName","detail":"name not allowed on Windows"}
-{"schema":1,"time":"2026-12-18T09:30:06.250Z","pid":4242,"seq":7,"event":"mass-deletion-held","id":18,"side":"Windows","count":1500}
+{"schema":1,"time":"2026-12-18T09:30:05.250Z","pid":4242,"seq":6,"event":"blocked","path":"evil\u001b[2J\u202e","side":"wsl","reason":"InvalidName","detail":"name not allowed on Windows"}
+{"schema":1,"time":"2026-12-18T09:30:06.250Z","pid":4242,"seq":7,"event":"mass-deletion-held","id":18,"side":"windows","count":1500}
 ```
 
 A shell check:

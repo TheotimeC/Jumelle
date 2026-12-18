@@ -260,6 +260,10 @@ pub(crate) struct Actions {
     pub held: Vec<HeldPath>,
     /// Deletions exempt from the guard because they were approved.
     pub approved: usize,
+    /// Decided changes the [`Direction`] kept back: the side that would be written and
+    /// the path, sorted by side then path. They stay queued (their agreed entries are
+    /// kept), so a later round whose direction allows them applies them.
+    pub queued: Vec<(Side, String)>,
     /// The round deletes more files on one side than the mass-deletion threshold, and
     /// does so because of an approval (`allow_mass_delete`, or approved deletions without
     /// which it would have held them).
@@ -376,10 +380,15 @@ pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
             let s = ix(side);
             row.target[s] = match row.decision {
                 Some(d) if row.scoped && inputs.direction.allows(side) => d,
+                Some(d) if row.scoped && d != row.current[s] => {
+                    out.queued.push((side, row.path.to_owned()));
+                    row.current[s]
+                }
                 _ => row.current[s],
             };
         }
     }
+    out.queued.sort();
     protect(inputs, first, &mut rows, &mut out.skipped, &mut dir_skips);
     for side in SIDES {
         check_destination(side, &mut rows, &mut out.skipped, &mut dir_skips);
@@ -1937,6 +1946,48 @@ mod tests {
         let next = case.next(&a);
         assert_eq!(next.files["a"], v(1), "queued edit keeps its entry");
         assert!(!next.files.contains_key("b"));
+    }
+
+    #[test]
+    fn queued_changes_are_listed_and_neither_writes_nothing() {
+        let base = tree(&[("a", 1), ("b", 1)], &[]);
+        // Windows edited a and created d/c; WSL deleted b.
+        let mut case = Case::new(
+            Some(&base),
+            tree(&[("a", 2), ("b", 1), ("d/c", 3)], &["d"]),
+            tree(&[("a", 1)], &[]),
+        );
+        fn queued(a: &Actions) -> Vec<(Side, &str)> {
+            a.queued.iter().map(|(s, p)| (*s, p.as_str())).collect()
+        }
+        assert!(case.run().queued.is_empty(), "two-way queues nothing");
+        case.direction = Direction::ToWsl;
+        assert_eq!(queued(&case.run()), [(Side::Windows, "b")]);
+        case.direction = Direction::ToWindows;
+        assert_eq!(
+            queued(&case.run()),
+            [(Side::Wsl, "a"), (Side::Wsl, "d"), (Side::Wsl, "d/c")]
+        );
+        case.direction = Direction::Neither;
+        let a = case.run();
+        assert!(a.is_empty(), "paused writes nothing: {a:?}");
+        assert_eq!(
+            queued(&a),
+            [
+                (Side::Windows, "b"),
+                (Side::Wsl, "a"),
+                (Side::Wsl, "d"),
+                (Side::Wsl, "d/c")
+            ]
+        );
+        assert_eq!(case.next(&a), agreed_of(&base), "everything stays queued");
+    }
+
+    #[test]
+    fn direction_within() {
+        use Direction::*;
+        assert!(Neither.within(ToWsl) && ToWsl.within(Both) && Both.within(Both));
+        assert!(!ToWsl.within(ToWindows) && !Both.within(ToWsl) && !ToWindows.within(Neither));
     }
 
     #[test]

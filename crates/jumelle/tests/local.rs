@@ -2090,7 +2090,7 @@ mod reported {
         let conflicts = of_kind(&events, "conflict");
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0]["resolution"], "resolved");
-        assert_eq!(conflicts[0]["winner"], "Windows");
+        assert_eq!(conflicts[0]["winner"], "windows");
         assert!(
             conflicts[0]["kept"]
                 .as_str()

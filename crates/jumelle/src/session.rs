@@ -154,6 +154,7 @@ impl Session {
             .map(|dir| cache_file(dir, &root));
         let cache = cache_file
             .as_deref()
+            .filter(|_| !options.rehash)
             .map(HashCache::load)
             .unwrap_or_default();
         let state_file = options
@@ -225,6 +226,17 @@ impl Session {
     /// The options used by the next [`sync`](Session::sync).
     pub fn options(&self) -> &SyncOptions {
         &self.options
+    }
+
+    /// Sets the direction of the next rounds (a mode or a trigger of a continuous
+    /// session), keeping every other option.
+    pub(crate) fn set_direction(&mut self, direction: crate::Direction) {
+        self.options.direction = direction;
+    }
+
+    /// True once a round failed: the connection must be opened again.
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// Replaces the options for the next rounds. The agreed state stays as it is (a new
@@ -312,6 +324,12 @@ impl Session {
     /// approval (unknown, already applied, or superseded by a newer one); the session
     /// stays usable.
     pub fn approve(&mut self, lot: u64) -> io::Result<SyncReport> {
+        if self.options.direction == crate::Direction::Neither {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the session is paused: nothing is applied, so no deletion can be approved (choose another mode first)",
+            ));
+        }
         let Some(held) = self.decisions.held.clone().filter(|h| h.id == lot) else {
             let waiting = match &self.decisions.held {
                 Some(h) => format!(
@@ -911,6 +929,14 @@ impl Session {
             approved: approved.as_ref(),
         };
         let actions = reconcile(&inputs);
+        report.queued = actions
+            .queued
+            .iter()
+            .map(|(to, path)| crate::Queued {
+                path: path.clone(),
+                to: *to,
+            })
+            .collect();
         let bytes = actions
             .pull
             .iter()

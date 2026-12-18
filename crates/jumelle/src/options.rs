@@ -3,12 +3,17 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc, time::Duration};
 
-/// One side of a folder pair.
+/// One side of a folder pair. In every JSON output (`--json`, status.json,
+/// events.jsonl, conflicts.jsonl, the daemon's replies) it is `"windows"` or `"wsl"`;
+/// the capitalised names of earlier 0.3 builds are still read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Side {
     /// The controller's folder (the Windows folder for [`FolderPair`](crate::FolderPair)).
+    #[serde(alias = "Windows")]
     Windows,
     /// The peer's folder (the WSL / Linux folder).
+    #[serde(alias = "Wsl")]
     Wsl,
 }
 
@@ -33,6 +38,10 @@ pub enum Direction {
     /// Only write the Windows side: WSL changes go to Windows; Windows changes stay
     /// queued.
     ToWindows,
+    /// Write neither side: rounds still scan and decide, and report what waits
+    /// ([`SyncReport::queued`](crate::SyncReport::queued)), but every change stays
+    /// queued ([`Mode::Paused`]).
+    Neither,
 }
 
 impl Direction {
@@ -41,7 +50,93 @@ impl Direction {
             Self::Both => true,
             Self::ToWsl => destination == Side::Wsl,
             Self::ToWindows => destination == Side::Windows,
+            Self::Neither => false,
         }
+    }
+
+    /// True if every side this direction writes, `other` writes too: switching from
+    /// `self` to `other` never lets a queued change through.
+    pub(crate) fn within(self, other: Direction) -> bool {
+        [Side::Windows, Side::Wsl]
+            .into_iter()
+            .all(|side| !self.allows(side) || other.allows(side))
+    }
+}
+
+/// How a continuous session applies changes (SPEC §4.1): detection always continues, and
+/// what a mode does not apply stays queued until a round that allows it. The names are
+/// the ones of `jumelle mode` and `mode` in `jumelle.toml` (a stable interface).
+///
+/// Push and pull are seen from the WSL side, where an agent works: *push* brings WSL's
+/// changes to Windows, *pull* brings Windows' changes to WSL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Both directions (default).
+    #[default]
+    TwoWay,
+    /// Only WSL → Windows is applied; Windows changes are detected and queued.
+    PushOnly,
+    /// Only Windows → WSL is applied; WSL changes are detected and queued.
+    PullOnly,
+    /// Nothing is applied; changes on both sides are detected and queued.
+    Paused,
+}
+
+impl Mode {
+    /// Every mode, in the order of the documentation.
+    pub const ALL: [Mode; 4] = [Mode::TwoWay, Mode::PushOnly, Mode::PullOnly, Mode::Paused];
+
+    /// The sides this mode writes.
+    pub fn direction(self) -> Direction {
+        match self {
+            Self::TwoWay => Direction::Both,
+            Self::PushOnly => Direction::ToWindows,
+            Self::PullOnly => Direction::ToWsl,
+            Self::Paused => Direction::Neither,
+        }
+    }
+
+    /// The mode that writes exactly what `direction` writes.
+    pub fn of(direction: Direction) -> Mode {
+        match direction {
+            Direction::Both => Self::TwoWay,
+            Direction::ToWindows => Self::PushOnly,
+            Direction::ToWsl => Self::PullOnly,
+            Direction::Neither => Self::Paused,
+        }
+    }
+
+    /// The stable name: `two-way`, `push-only`, `pull-only`, `paused`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TwoWay => "two-way",
+            Self::PushOnly => "push-only",
+            Self::PullOnly => "pull-only",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.name() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown mode `{}` (expected two-way, push-only, pull-only or paused)",
+                    crate::printable(s)
+                )
+            })
     }
 }
 
@@ -159,6 +254,7 @@ pub struct SyncOptions {
     pub(crate) dry_run: bool,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) hash_cache_dir: Option<std::path::PathBuf>,
+    pub(crate) rehash: bool,
     pub(crate) state_dir: Option<std::path::PathBuf>,
     pub(crate) reset_state: bool,
     pub(crate) conflicts: ConflictPolicy,
@@ -191,6 +287,7 @@ impl Default for SyncOptions {
             dry_run: false,
             idle_timeout: Some(Duration::from_secs(120)),
             hash_cache_dir: None,
+            rehash: false,
             state_dir: None,
             reset_state: false,
             conflicts: ConflictPolicy::AlphaWins,
@@ -303,6 +400,15 @@ impl SyncOptions {
     /// for the life of the session.
     pub fn hash_cache_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.hash_cache_dir = dir;
+        self
+    }
+
+    /// Ignores the saved Windows hash cache ([`hash_cache_dir`](Self::hash_cache_dir))
+    /// when the session opens: every Windows file is hashed again, and the cache saved
+    /// after the next round replaces the old one. (The WSL side always starts with an empty
+    /// cache in a new connection.) Used by `jumelle repair`. Default false.
+    pub fn rehash(mut self, rehash: bool) -> Self {
+        self.rehash = rehash;
         self
     }
 
@@ -422,6 +528,7 @@ impl fmt::Debug for SyncOptions {
             .field("dry_run", &self.dry_run)
             .field("idle_timeout", &self.idle_timeout)
             .field("hash_cache_dir", &self.hash_cache_dir)
+            .field("rehash", &self.rehash)
             .field("state_dir", &self.state_dir)
             .field("reset_state", &self.reset_state)
             .field("conflicts", &self.conflicts)

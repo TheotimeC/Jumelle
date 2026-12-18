@@ -18,7 +18,7 @@
 //! at most once per `max_delay` (and fully at most once per five seconds).
 
 use crate::{
-    Session, SkipReason, Skipped, SyncReport,
+    Direction, Mode, Session, Side, SkipReason, Skipped, SyncReport,
     events::EventSource,
     protocol::WatchStatus,
     scan::matcher,
@@ -108,11 +108,27 @@ pub enum RoundCause {
     Settings,
     /// Timed round (events off or unavailable).
     Poll,
+    /// The mode changed to one that applies more ([`Control::set_mode`]): queued
+    /// changes are looked for everywhere.
+    Mode,
+    /// [`Command::Flush`].
+    Flush,
+    /// [`Command::Checkpoint`].
+    Checkpoint,
+    /// [`Command::PullNow`].
+    PullNow,
+    /// [`Command::Resolve`].
+    Resolve,
+    /// [`Command::Approve`].
+    Approve,
+    /// The last round before stopping ([`Control::shutdown`]).
+    FinalFlush,
 }
 
 impl RoundCause {
     /// A stable machine-readable name (`startup`, `changes`, `retry`, `rescan`,
-    /// `lost-events`, `settings`, `poll`), as written in `status.json` and
+    /// `lost-events`, `settings`, `poll`, `mode`, `flush`, `checkpoint`, `pull-now`,
+    /// `resolve`, `approve`, `final-flush`), as written in `status.json` and
     /// `events.jsonl`.
     pub fn name(self) -> &'static str {
         match self {
@@ -123,6 +139,13 @@ impl RoundCause {
             Self::Lost => "lost-events",
             Self::Settings => "settings",
             Self::Poll => "poll",
+            Self::Mode => "mode",
+            Self::Flush => "flush",
+            Self::Checkpoint => "checkpoint",
+            Self::PullNow => "pull-now",
+            Self::Resolve => "resolve",
+            Self::Approve => "approve",
+            Self::FinalFlush => "final-flush",
         }
     }
 }
@@ -137,6 +160,13 @@ impl std::fmt::Display for RoundCause {
             Self::Lost => "lost events",
             Self::Settings => "exclusions changed",
             Self::Poll => "poll",
+            Self::Mode => "mode changed",
+            Self::Flush => "flush",
+            Self::Checkpoint => "checkpoint",
+            Self::PullNow => "pull-now",
+            Self::Resolve => "resolve",
+            Self::Approve => "approve",
+            Self::FinalFlush => "final flush",
         })
     }
 }
@@ -155,6 +185,9 @@ pub struct Round {
     pub conflicts: Vec<String>,
     /// Paths that could not be synced right now, across all rounds so far.
     pub skipped: Vec<Skipped>,
+    /// Changes the direction or the mode keeps queued right now, across all rounds so
+    /// far, sorted by side then path.
+    pub queued: Vec<crate::Queued>,
     /// True if `conflicts` or `skipped` differ from after the previous round: the moment
     /// to tell the user.
     pub issues_changed: bool,
@@ -184,7 +217,11 @@ pub struct StopToken(Arc<StopInner>);
 #[derive(Default)]
 struct StopInner {
     stopped: AtomicBool,
+    /// A last full round is wanted before stopping ([`Control::shutdown`]).
+    flush_on_stop: AtomicBool,
     waiters: Mutex<Vec<Sender<Msg>>>,
+    /// The mode of a [`Control`]led session; `None`: the session's own direction.
+    mode: Mutex<Option<Mode>>,
 }
 
 impl StopToken {
@@ -221,10 +258,198 @@ impl StopToken {
         }
     }
 
+    /// Hands `msg` to the running loop; gives it back if no loop listens.
+    fn send(&self, msg: Msg) -> Result<(), Msg> {
+        let waiters = self.0.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut msg = msg;
+        for waiter in waiters.iter() {
+            match waiter.send(msg) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(back)) => msg = back,
+            }
+        }
+        Err(msg)
+    }
+
+    fn mode(&self) -> Option<Mode> {
+        *self.0.mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn flush_on_stop(&self) -> bool {
+        self.0.flush_on_stop.load(Ordering::SeqCst)
+    }
+
+    /// Waits `duration` (between connections): commands are answered as offline.
     fn sleep(&self, duration: Duration) {
         let (tx, rx) = mpsc::channel();
         self.register(tx);
-        let _ = rx.recv_timeout(duration);
+        let until = Instant::now() + duration;
+        loop {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Msg::Command(_, reply)) => {
+                    let _ = reply.send(Err(CommandError::Offline));
+                }
+                Ok(Msg::Stop) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+}
+
+/// An explicit request to a [`Control`]led session (SPEC §4.1, §12.1). Each one runs on
+/// the session's own thread, between rounds, and its answer is that round's report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Command {
+    /// A full round now, in the current mode.
+    Flush,
+    /// A full round now in both directions, whatever the mode.
+    Checkpoint,
+    /// A full round now that only writes WSL (Windows → WSL), whatever the mode.
+    PullNow,
+    /// [`Session::resolve`] in the current mode.
+    Resolve {
+        /// The frozen path.
+        path: String,
+        /// The side whose version is kept.
+        keep: Side,
+    },
+    /// [`Session::approve`] in the current mode (refused while paused).
+    Approve {
+        /// The held lot.
+        lot: u64,
+    },
+}
+
+/// Why a [`Command`] has no report.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CommandError {
+    /// The session is not connected right now (connecting, or waiting to reconnect after
+    /// a failure); nothing was done.
+    Offline,
+    /// The session stopped.
+    Stopped,
+    /// No answer within the time given; the command may still run.
+    TimedOut,
+    /// It ran and failed (a refused resolve, a lost connection...).
+    Failed(io::Error),
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Offline => f.write_str("the session is not connected to its peer right now"),
+            Self::Stopped => f.write_str("the session stopped"),
+            Self::TimedOut => f.write_str("no answer in time; the request may still run"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+impl From<CommandError> for io::Error {
+    fn from(e: CommandError) -> Self {
+        match e {
+            CommandError::Offline => io::Error::new(io::ErrorKind::NotConnected, e.to_string()),
+            CommandError::Stopped => io::Error::new(io::ErrorKind::Interrupted, e.to_string()),
+            CommandError::TimedOut => io::Error::new(io::ErrorKind::TimedOut, e.to_string()),
+            CommandError::Failed(e) => e,
+        }
+    }
+}
+
+type Reply = Sender<Result<SyncReport, CommandError>>;
+
+/// Drives a session run by [`run`]: its mode, explicit commands, and stopping with or
+/// without a final round. Cheap to clone and usable from any thread; the same handle
+/// serves `jumelle run` (Ctrl+C) and the daemon (IPC requests).
+#[derive(Clone)]
+pub struct Control {
+    stop: StopToken,
+}
+
+impl std::fmt::Debug for Control {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Control")
+            .field("mode", &self.mode())
+            .field("stopped", &self.stop.is_stopped())
+            .finish()
+    }
+}
+
+impl Control {
+    /// A handle for a session that starts in `mode`.
+    pub fn new(mode: Mode) -> Self {
+        let stop = StopToken::new();
+        *stop.0.mode.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode);
+        Self { stop }
+    }
+
+    /// The current mode.
+    pub fn mode(&self) -> Mode {
+        self.stop.mode().unwrap_or_default()
+    }
+
+    /// Switches the mode for the next rounds and returns the previous one. A mode that
+    /// applies something the previous one did not makes the next round a full one, so
+    /// queued changes are applied without waiting for new events. Works while
+    /// disconnected too (the next connection starts with a full round anyway).
+    pub fn set_mode(&self, mode: Mode) -> Mode {
+        let previous = self
+            .stop
+            .0
+            .mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(mode)
+            .unwrap_or_default();
+        let _ = self.stop.send(Msg::Mode(previous));
+        previous
+    }
+
+    /// Runs `command` on the session's thread and waits for its report, at most
+    /// `timeout`.
+    pub fn request(&self, command: Command, timeout: Duration) -> Result<SyncReport, CommandError> {
+        if self.stop.is_stopped() {
+            return Err(CommandError::Stopped);
+        }
+        let (tx, rx) = mpsc::channel();
+        if self.stop.send(Msg::Command(command, tx)).is_err() {
+            return Err(CommandError::Offline);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Timeout) => Err(CommandError::TimedOut),
+            // The loop dropped it: it stopped, or the connection ended first.
+            Err(RecvTimeoutError::Disconnected) if self.stop.is_stopped() => {
+                Err(CommandError::Stopped)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CommandError::Offline),
+        }
+    }
+
+    /// Stops without a last round; [`run`] returns `Ok(None)`.
+    pub fn stop(&self) {
+        self.stop.stop();
+    }
+
+    /// Stops after a last full round in the current mode (SPEC §5.4); [`run`] returns its
+    /// report, or the error that kept it from running.
+    pub fn shutdown(&self) {
+        self.stop.0.flush_on_stop.store(true, Ordering::SeqCst);
+        self.stop.stop();
+    }
+
+    /// True once [`stop`](Self::stop) or [`shutdown`](Self::shutdown) was called.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.is_stopped()
+    }
+
+    /// The token [`run`] stops on.
+    pub fn stop_token(&self) -> &StopToken {
+        &self.stop
     }
 }
 
@@ -235,6 +460,10 @@ enum Msg {
     Peer,
     /// The connection died.
     Failed(io::Error),
+    /// A [`Control`] command.
+    Command(Command, Reply),
+    /// The mode changed; this was the previous one.
+    Mode(Mode),
     Stop,
 }
 
@@ -242,6 +471,7 @@ enum Action {
     Full(RoundCause),
     Targeted(RoundCause),
     Degrade(String),
+    Command(Command, Reply),
     Stop,
     Fail(io::Error),
     Wait(Option<Instant>),
@@ -258,6 +488,7 @@ struct Retry {
 struct Standing {
     conflicts: Vec<String>,
     skipped: Vec<Skipped>,
+    queued: Vec<crate::Queued>,
 }
 
 /// Keeps syncing, as the folders change, until [`StopToken::stop`] is called.
@@ -289,11 +520,41 @@ struct Standing {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn watch(
+    connect: impl FnMut() -> io::Result<Session>,
+    options: &WatchOptions,
+    stop: &StopToken,
+    on_event: impl FnMut(WatchEvent<'_>),
+) -> io::Result<()> {
+    follow(connect, options, stop, on_event).map(|_| ())
+}
+
+/// Runs a continuous session like [`watch`], driven by `control`: rounds use its mode
+/// ([`Control::set_mode`]), [`Command`]s run between rounds, and it ends on
+/// [`Control::stop`] (`Ok(None)`) or [`Control::shutdown`]: then a last full round in the
+/// current mode runs first and its report is returned, or the error that kept it from
+/// running (not connected at that moment, a failed round). This is the engine of
+/// `jumelle run`, `jumelle watch` and of each session the daemon hosts.
+pub fn run(
+    connect: impl FnMut() -> io::Result<Session>,
+    options: &WatchOptions,
+    control: &Control,
+    on_event: impl FnMut(WatchEvent<'_>),
+) -> io::Result<Option<SyncReport>> {
+    follow(connect, options, &control.stop, on_event)
+}
+
+fn follow(
     mut connect: impl FnMut() -> io::Result<Session>,
     options: &WatchOptions,
     stop: &StopToken,
     mut on_event: impl FnMut(WatchEvent<'_>),
-) -> io::Result<()> {
+) -> io::Result<Option<SyncReport>> {
+    let not_flushed = |e: &io::Error| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("the final flush could not run: {e}"),
+        )
+    };
     let base = options.poll_interval.max(Duration::from_millis(100));
     let mut backoff = base;
     let mut standing = Standing::default();
@@ -310,11 +571,15 @@ pub fn watch(
             )
         });
         let error = match outcome {
-            Ok(()) => return Ok(()),
+            Ok(last) => return Ok(last),
             Err(e) => e,
         };
         if stop.is_stopped() {
-            return Ok(());
+            return if stop.flush_on_stop() {
+                Err(not_flushed(&error))
+            } else {
+                Ok(None)
+            };
         }
         if established {
             backoff = base;
@@ -326,12 +591,17 @@ pub fn watch(
         stop.sleep(backoff);
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
-    Ok(())
+    if stop.flush_on_stop() {
+        let e = io::Error::new(io::ErrorKind::NotConnected, "not connected to the peer");
+        return Err(not_flushed(&e));
+    }
+    Ok(None)
 }
 
 /// Everything one connection needs between rounds.
 struct Run<'a> {
     options: &'a WatchOptions,
+    stop: &'a StopToken,
     dirty: Arc<Dirty>,
     notified: Arc<AtomicBool>,
     tx: Sender<Msg>,
@@ -461,6 +731,14 @@ impl Run<'_> {
                     self.absorb(&hints);
                 }
                 Ok(Msg::Failed(e)) => return Action::Fail(e),
+                Ok(Msg::Command(command, reply)) => return Action::Command(command, reply),
+                Ok(Msg::Mode(previous)) => {
+                    let now = self.stop.mode().unwrap_or(previous);
+                    // Queued changes may now apply: look everywhere, not only at hints.
+                    if !now.direction().within(previous.direction()) {
+                        self.force.get_or_insert(RoundCause::Mode);
+                    }
+                }
                 Ok(Msg::Stop) => return Action::Stop,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Action::Stop,
@@ -508,6 +786,7 @@ impl Run<'_> {
         standing: &mut Standing,
         mut cause: RoundCause,
         mut full: bool,
+        direction: Option<Direction>,
     ) -> io::Result<Option<Round>> {
         let first_hint = self.first_last().map(|(first, _)| first);
         if self.refresh_patterns(session)? {
@@ -536,38 +815,107 @@ impl Run<'_> {
             }
         };
         let started = Instant::now();
-        let report = session.sync_scoped(scope.as_ref())?;
+        let base = session.options().direction;
+        let mode = self.stop.mode();
+        session.set_direction(direction.or(mode.map(Mode::direction)).unwrap_or(base));
+        let result = session.sync_scoped(scope.as_ref());
+        if mode.is_none() {
+            session.set_direction(base);
+        }
+        let report = result?;
         if full {
             self.last_full = Some(started);
             self.force = None;
         }
         self.absorb(&session.take_hints());
         self.plan_retry(&report, scope.as_ref());
+        Ok(Some(record(
+            standing,
+            report,
+            scope.as_ref(),
+            cause,
+            first_hint,
+        )))
+    }
 
-        let before = (standing.conflicts.clone(), standing.skipped.clone());
-        match &scope {
-            None => {
-                standing.conflicts = report.conflicts.clone();
-                standing.skipped = report.skipped.clone();
+    /// Runs a [`Command`] between rounds. `Err` ends the connection (and is answered
+    /// first); a refused resolve or approve does not.
+    fn command(
+        &mut self,
+        session: &mut Session,
+        standing: &mut Standing,
+        command: Command,
+        reply: &Reply,
+        on_event: &mut impl FnMut(WatchEvent<'_>),
+    ) -> io::Result<()> {
+        let copy = |e: &io::Error| CommandError::Failed(io::Error::new(e.kind(), e.to_string()));
+        let round = match command {
+            Command::Flush => self.execute(session, standing, RoundCause::Flush, true, None),
+            Command::Checkpoint => self.execute(
+                session,
+                standing,
+                RoundCause::Checkpoint,
+                true,
+                Some(Direction::Both),
+            ),
+            Command::PullNow => self.execute(
+                session,
+                standing,
+                RoundCause::PullNow,
+                true,
+                Some(Direction::ToWsl),
+            ),
+            Command::Resolve { path, keep } => {
+                self.special(session, |s| s.resolve(&path, keep)).map(|r| {
+                    r.map(|report| {
+                        let mut scope = Scope::default();
+                        let dir = path.trim_matches('/').replace('\\', "/");
+                        scope.add_shallow(dir.rsplit_once('/').map_or("", |(d, _)| d));
+                        record(standing, report, Some(&scope), RoundCause::Resolve, None)
+                    })
+                })
             }
-            Some(scope) => {
-                standing.conflicts.retain(|p| !scope.covers(p));
-                standing.skipped.retain(|s| !scope.covers(&s.path));
-                standing.conflicts.extend(report.conflicts.iter().cloned());
-                standing.skipped.extend(report.skipped.iter().cloned());
-                standing.conflicts.sort();
-                standing.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+            Command::Approve { lot } => self
+                .special(session, |s| s.approve(lot))
+                .map(|r| r.map(|report| record(standing, report, None, RoundCause::Approve, None))),
+        };
+        match round {
+            Ok(Some(round)) => {
+                let _ = reply.send(Ok(round.report.clone()));
+                on_event(WatchEvent::Round(&round));
+                Ok(())
+            }
+            Ok(None) => {
+                let _ = reply.send(Err(CommandError::Offline));
+                Ok(())
+            }
+            Err(e) if !session.is_broken() => {
+                let _ = reply.send(Err(CommandError::Failed(e)));
+                Ok(())
+            }
+            Err(e) => {
+                let _ = reply.send(Err(copy(&e)));
+                Err(e)
             }
         }
-        let issues_changed = before != (standing.conflicts.clone(), standing.skipped.clone());
-        Ok(Some(Round {
-            latency: first_hint.map(|t| t.elapsed()),
-            conflicts: standing.conflicts.clone(),
-            skipped: standing.skipped.clone(),
-            issues_changed,
-            report,
-            cause,
-        }))
+    }
+
+    /// A resolve or an approve, in the current mode.
+    fn special(
+        &mut self,
+        session: &mut Session,
+        body: impl FnOnce(&mut Session) -> io::Result<SyncReport>,
+    ) -> io::Result<Option<SyncReport>> {
+        let base = session.options().direction;
+        let mode = self.stop.mode();
+        session.set_direction(mode.map_or(base, Mode::direction));
+        let result = body(session);
+        if mode.is_none() {
+            session.set_direction(base);
+        }
+        let report = result?;
+        self.absorb(&session.take_hints());
+        Ok(Some(report))
     }
 
     /// Schedules another look at paths that failed for a reason that may pass by itself
@@ -604,6 +952,57 @@ impl Run<'_> {
     }
 }
 
+/// Folds a round's report into what stands across rounds, and makes the [`Round`].
+fn record(
+    standing: &mut Standing,
+    report: SyncReport,
+    scope: Option<&Scope>,
+    cause: RoundCause,
+    first_hint: Option<Instant>,
+) -> Round {
+    let before = (
+        standing.conflicts.clone(),
+        standing.skipped.clone(),
+        standing.queued.len(),
+    );
+    match scope {
+        None => {
+            standing.conflicts = report.conflicts.clone();
+            standing.skipped = report.skipped.clone();
+            standing.queued = report.queued.clone();
+        }
+        Some(scope) => {
+            standing.conflicts.retain(|p| !scope.covers(p));
+            standing.skipped.retain(|s| !scope.covers(&s.path));
+            standing.queued.retain(|q| !scope.covers(&q.path));
+            standing.conflicts.extend(report.conflicts.iter().cloned());
+            standing.skipped.extend(report.skipped.iter().cloned());
+            standing.queued.extend(report.queued.iter().cloned());
+            standing.conflicts.sort();
+            standing.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+            standing
+                .queued
+                .sort_by(|a, b| (a.to, &a.path).cmp(&(b.to, &b.path)));
+            standing.queued.dedup();
+        }
+    }
+    let issues_changed = before
+        != (
+            standing.conflicts.clone(),
+            standing.skipped.clone(),
+            standing.queued.len(),
+        );
+    Round {
+        latency: first_hint.map(|t| t.elapsed()),
+        conflicts: standing.conflicts.clone(),
+        skipped: standing.skipped.clone(),
+        queued: standing.queued.clone(),
+        issues_changed,
+        report,
+        cause,
+    }
+}
+
 fn serve(
     session: &mut Session,
     options: &WatchOptions,
@@ -611,11 +1010,12 @@ fn serve(
     on_event: &mut impl FnMut(WatchEvent<'_>),
     standing: &mut Standing,
     established: &mut bool,
-) -> io::Result<()> {
+) -> io::Result<Option<SyncReport>> {
     let (tx, rx) = mpsc::channel::<Msg>();
     stop.register(tx.clone());
     let mut run = Run {
         options,
+        stop,
         dirty: new_dirty(),
         notified: Arc::new(AtomicBool::new(false)),
         tx: tx.clone(),
@@ -669,7 +1069,15 @@ fn serve(
             other => other,
         };
         let (cause, full) = match action {
-            Action::Stop => return Ok(()),
+            Action::Stop if stop.flush_on_stop() => {
+                let round = run.execute(session, standing, RoundCause::FinalFlush, true, None)?;
+                let report = round.map(|round| {
+                    on_event(WatchEvent::Round(&round));
+                    round.report
+                });
+                return Ok(report);
+            }
+            Action::Stop => return Ok(None),
             Action::Fail(e) => return Err(e),
             Action::Full(cause) => (cause, true),
             Action::Targeted(cause) => (cause, false),
@@ -678,9 +1086,14 @@ fn serve(
                 run.force = Some(RoundCause::Lost);
                 continue;
             }
+            Action::Command(command, reply) => {
+                run.command(session, standing, command, &reply, on_event)?;
+                *established = true;
+                continue;
+            }
             Action::Wait(_) => continue,
         };
-        let round = run.execute(session, standing, cause, full)?;
+        let round = run.execute(session, standing, cause, full, None)?;
         *established = true;
         if let Some(round) = round {
             on_event(WatchEvent::Round(&round));
@@ -716,3 +1129,7 @@ mod tests;
 #[cfg(test)]
 #[path = "watch_sim.rs"]
 mod sim;
+
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod control_tests;

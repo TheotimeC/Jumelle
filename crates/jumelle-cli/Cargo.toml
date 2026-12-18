@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 jumelle = { version = "0.3.0", path = "../jumelle" }
 clap = { version = "4.5", features = ["derive"] }
+# Ctrl+C, Ctrl+Break and closing the console stop `jumelle run` with a final flush.
+ctrlc = { version = "3.5", features = ["termination"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
