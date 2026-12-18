@@ -670,8 +670,11 @@ The path guard, used for every write, rename, trash and conflict placement:
 > includes and the lots still open; formats 1 and 2 are read as is and rewritten at the
 > first write) and `<pair>.journal` (format 2: its header names the snapshot it follows by
 > that snapshot's checksum; a journal naming another snapshot, such as one left by a
-> downgrade to 0.3 and an upgrade, is ignored and the next write rebases; a format-1
-> journal is replayed only on a format-2 snapshot). Journal records carry *agreed entries* (a path and the state both
+> downgrade to 0.3 and an upgrade, is ignored and the next write rebases (`--reset-state`,
+> with no state to write, starts the journal again under a header naming the snapshot, so
+> that its first-sync intent is read even if the round is interrupted; such an intent is
+> read even after a gap in the numbers); a format-1 journal is replayed only on a format-2
+> snapshot). Journal records carry *agreed entries* (a path and the state both
 > sides held there), each written only once true, so any prefix of the journal is a safe
 > agreed state. Granularity: one **intent per round** (its sequence number is the lot
 > id), flushed before the plan reaches the peer and before the first Windows action; it

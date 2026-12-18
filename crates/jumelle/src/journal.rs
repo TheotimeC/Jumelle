@@ -408,7 +408,11 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
                     // Ignored; only its number counts.
                 } else if seq <= snapshot_seq && out.records.is_empty() {
                     // Already in the snapshot (compaction stopped before truncating).
-                } else if seq != expected {
+                } else if seq != expected
+                    // A first-sync intent (`--reset-state`) forgets the state: it needs
+                    // none of the records before it, and keeps its number after a gap.
+                    && !(seq > expected && matches!(&record, Record::Intent(i) if i.first))
+                {
                     stop(
                         &mut out,
                         Stop::Gap {
@@ -418,7 +422,7 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
                     );
                 } else {
                     out.records.push((seq, record));
-                    expected += 1;
+                    expected = seq.saturating_add(1);
                     fresh_end = Some(offset + RECORD_OVERHEAD + body.len());
                 }
             }
