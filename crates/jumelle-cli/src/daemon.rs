@@ -17,7 +17,10 @@ use jumelle::{
     Command, CommandError, Control, Mode, Session, Side, SyncOptions, SyncReport, WatchEvent,
     ipc::{self, ClientInfo, ExitClass, Handler, Keep, Reply, ReplyKind, Request, ServerEvent},
     printable,
-    status::{Reporter, Status, Timestamp, is_lost_connection, process_alive, read_status},
+    status::{
+        OfflineReason, Reporter, Status, Timestamp, is_lost_connection, observe, process_alive,
+        read_status,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -456,8 +459,19 @@ pub fn wsl_connector() -> Connector {
 fn foreign_owner(r: &Resolved) -> Option<u32> {
     let dir = r.state_dir.as_ref()?;
     let status = read_status(&r.pair.status_file(dir).ok()?).ok()?;
-    (status.running && status.pid != std::process::id() && process_alive(status.pid) == Some(true))
-        .then_some(status.pid)
+    live_owner(&status, Timestamp::now(), process_alive(status.pid))
+}
+
+/// The owner a status.json names, if it is another process that is alive (`alive`) and
+/// still keeps the file's heartbeat fresh. A stale heartbeat means its writer died without
+/// saying so (a logoff, a crash) and its pid may have been reused by another program: not
+/// an owner. This only spares starting a peer; the pair lock decides when connecting.
+fn live_owner(status: &Status, now: Timestamp, alive: Option<bool>) -> Option<u32> {
+    if !status.running || status.pid == std::process::id() || alive != Some(true) {
+        return None;
+    }
+    let seen = observe(status, now, alive);
+    (seen.offline != Some(OfflineReason::StaleHeartbeat)).then_some(status.pid)
 }
 
 /// The daemon log, rotated by size.

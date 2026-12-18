@@ -555,3 +555,35 @@ fn a_squatted_pipe_means_working_locally_after_a_warning() {
     let refused = without_daemon::<()>(ipc::Error::Refused("no".into()), &mut quiet).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
 }
+
+#[test]
+fn a_stale_status_does_not_name_an_owner() {
+    use jumelle::status::Heartbeat;
+    let at = Timestamp(1_000_000);
+    let status = Status {
+        schema: 1,
+        running: true,
+        pid: std::process::id().wrapping_add(1),
+        heartbeat: Heartbeat {
+            at,
+            interval_ms: 5000,
+        },
+        ..Status::default()
+    };
+    let later = |ms: u64| Timestamp(at.millis() + ms);
+    assert_eq!(live_owner(&status, later(1000), Some(true)), Some(status.pid));
+    // A dead daemon's file after a logoff: its pid reused by another program.
+    assert_eq!(live_owner(&status, later(3_600_000), Some(true)), None);
+    assert_eq!(live_owner(&status, later(1000), Some(false)), None);
+    assert_eq!(live_owner(&status, later(1000), None), None);
+    let stopped = Status {
+        running: false,
+        ..status.clone()
+    };
+    assert_eq!(live_owner(&stopped, later(1000), Some(true)), None);
+    let mine = Status {
+        pid: std::process::id(),
+        ..status
+    };
+    assert_eq!(live_owner(&mine, later(1000), Some(true)), None);
+}
