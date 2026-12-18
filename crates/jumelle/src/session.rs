@@ -261,8 +261,9 @@ impl Session {
         if self.store.is_none()
             && let Some(file) = &self.state_file
         {
-            // Another folder: it gets a snapshot of the state in memory at the next write.
-            match StateStore::open_fresh(FileDisk::new(file)) {
+            // Another folder: it gets a snapshot of the state in memory at the next write,
+            // unless it holds a newer Jumelle's state, which is never overwritten here.
+            match StateStore::open_moved(FileDisk::new(file)) {
                 Ok(mut store) => {
                     store.raise_next_seq(self.decisions.last_lot.saturating_add(1));
                     self.store = Some(store);
@@ -270,6 +271,7 @@ impl Session {
                 Err(e) => {
                     trace!("controller", "agreed state not saved: {e}");
                     self.state_file = None;
+                    self.lock = None;
                 }
             }
         }

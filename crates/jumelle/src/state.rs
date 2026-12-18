@@ -479,8 +479,30 @@ impl<D: Disk> StateStore<D> {
     /// write starts again from the state in memory: a first-sync intent (which forgets the
     /// state when replayed) appended after the records already there, so that the files
     /// keep describing the old state until it is written; or a snapshot.
-    pub(crate) fn open_fresh(mut disk: D) -> io::Result<Self> {
+    pub(crate) fn open_fresh(disk: D) -> io::Result<Self> {
+        Self::fresh(disk, false)
+    }
+
+    /// Opens the pair's files in a state folder that a running session switches to (see
+    /// `Session::set_options`): like [`open_fresh`](Self::open_fresh), the next write
+    /// starts again from the state in memory, but a snapshot, journal or decisions file
+    /// written by a newer Jumelle is refused instead of being replaced. Only
+    /// `--reset-state`, asked for explicitly, may overwrite a newer state.
+    pub(crate) fn open_moved(disk: D) -> io::Result<Self> {
+        Self::fresh(disk, true)
+    }
+
+    fn fresh(mut disk: D, refuse_newer: bool) -> io::Result<Self> {
         let (snapshot, journal) = disk.read()?;
+        if refuse_newer {
+            if let Some(bytes) = &snapshot {
+                decode_snapshot(bytes).map_err(|n| newer(&disk, "snapshot", n))?;
+            }
+            if let Some(bytes) = &journal {
+                journal::decode(bytes, 0).map_err(|n| newer(&disk, "journal", n))?;
+            }
+            read_decisions(&mut disk)?;
+        }
         let base_seq = snapshot
             .as_deref()
             .and_then(|b| decode_snapshot(b).ok().flatten())
@@ -993,6 +1015,22 @@ mod tests {
             err.to_string().contains("journal written by a newer"),
             "{err}"
         );
+        // A session moved to this folder refuses it too, for each of the three files.
+        assert!(StateStore::open_moved(FileDisk::new(&path)).is_err());
+        let journal = std::fs::read(journal_file(&path))?;
+        std::fs::write(journal_file(&path), HEADER)?;
+        let mut snapshot = encode_snapshot(&sample(), 0);
+        snapshot[7] = SNAPSHOT_VERSION + 1;
+        std::fs::write(&path, &snapshot)?;
+        assert!(StateStore::open_moved(FileDisk::new(&path)).is_err());
+        std::fs::write(&path, encode_snapshot(&sample(), 0))?;
+        assert!(StateStore::open_moved(FileDisk::new(&path)).is_ok());
+        let mut decisions = Decisions::default().encode();
+        decisions[7] = crate::decisions::VERSION + 1;
+        std::fs::write(decisions_file(&path), &decisions)?;
+        let err = StateStore::open_moved(FileDisk::new(&path)).expect_err("refused");
+        assert!(err.to_string().contains("decisions file"), "{err}");
+        std::fs::write(journal_file(&path), journal)?;
         // --reset-state starts over without reading them.
         let mut store = StateStore::open_fresh(FileDisk::new(&path))?;
         store.commit(true, None, 0, &[], &sample())?;
