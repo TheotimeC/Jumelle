@@ -81,7 +81,7 @@ use crate::{
     Direction, Side, SkipReason, Skipped, SyncReport,
     apply::{Applied, NOT_EMPTY},
     conflict_rules::Rules,
-    decisions::{Approved, Decisions, FrozenRecord, HeldChange, held_change},
+    decisions::{Approved, Decided, Decisions, FrozenRecord, HeldChange, held_change},
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
     protocol::{DisplaceReply, MoveReply},
@@ -140,6 +140,10 @@ struct Stats {
     frozen: AtomicUsize,
     resolves: AtomicUsize,
     resolves_refused: AtomicUsize,
+    /// `approve <id>` naming a lot that is not the one waiting: refused.
+    approvals_refused: AtomicUsize,
+    /// Frozen conflicts on paths a round could not read, kept by that round.
+    frozen_kept_unreadable: AtomicUsize,
     damaged: AtomicUsize,
 }
 
@@ -176,6 +180,8 @@ static STATS: Stats = Stats {
     frozen: AtomicUsize::new(0),
     resolves: AtomicUsize::new(0),
     resolves_refused: AtomicUsize::new(0),
+    approvals_refused: AtomicUsize::new(0),
+    frozen_kept_unreadable: AtomicUsize::new(0),
     damaged: AtomicUsize::new(0),
 };
 
@@ -639,6 +645,9 @@ struct Round {
     scoped: bool,
     /// `jumelle approve` of the held lot.
     approve: bool,
+    /// The lot id `jumelle approve` names (`None`: the held lot's). Another id is refused
+    /// before anything runs, as `Session::approve` does.
+    approve_lot: Option<u64>,
     /// `jumelle resolve <path> --keep <side>`.
     resolve: Option<(String, Side)>,
     /// Some paths may be unreadable to the scans.
@@ -654,6 +663,7 @@ impl Round {
             concurrent: false,
             scoped: false,
             approve: false,
+            approve_lot: None,
             resolve: None,
             unreadable: false,
         }
@@ -943,6 +953,16 @@ impl World {
 
     fn round(&mut self, rng: &mut Rng, round: Round) -> Result<Actions, String> {
         self.refused = false;
+        if round.approve
+            && let Some(named) = round.approve_lot
+            && let Err(why) = self.decisions.waiting_lot(named)
+        {
+            // Refused before any scan, with the session's own rule: nothing changes.
+            count(&STATS.approvals_refused, 1);
+            self.refused = true;
+            self.log.push(format!("approve {named}: refused ({why})"));
+            return Ok(Actions::default());
+        }
         let resolving = round.resolve.as_ref().map(|(path, keep)| {
             let record = self.decisions.frozen.get(path).cloned();
             (path.clone(), *keep, record)
@@ -966,10 +986,14 @@ impl World {
         // Paths a scan could not read, held at their agreed entry on both sides as the
         // controller does (`hold_unreadable`).
         let unreadable = if round.unreadable {
-            self.unreadable(rng, [(&wf, &wd), (&lf, &ld)])
+            self.unreadable(rng, [(&wf, &wd), (&lf, &ld)], resolving.is_none())
         } else {
             Vec::new()
         };
+        // The frozen records of paths the scans cannot read: the round must keep them.
+        let frozen_unread: Vec<FrozenRecord> = (unreadable.iter())
+            .filter_map(|p| self.decisions.frozen.get(p).cloned())
+            .collect();
         if !unreadable.is_empty() {
             count(&STATS.unreadable, 1);
             self.log.push(format!("  unreadable {unreadable:?}"));
@@ -1350,24 +1374,16 @@ impl World {
             next = Some(n);
         }
         if crash.is_none() {
-            // As the controller does after the commit.
-            let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
-                .map(|f| FrozenRecord {
-                    path: f.path.clone(),
-                    versions: f.versions,
-                    agreed: f.agreed,
-                    rule: rules.label(f.rule),
-                })
-                .collect();
+            // As the controller does after the commit, with the same function.
             let mut d = self.decisions.clone();
             let mut no_lot = false;
             let new_id = || {
                 no_lot = lot.is_none();
                 lot.unwrap_or(0)
             };
-            let changed = d.record(held, &actions.held, new_id, 0, frozen, |path| {
-                scope.as_ref().is_none_or(|s| s.covers(path)) && only.is_none_or(|o| o == path)
-            }) || self.decisions_dirty;
+            let decided = Decided::new(scope.as_ref(), only, unreadable.iter().map(String::as_str));
+            let changed =
+                d.record_round(&rules, &actions, held, new_id, 0, &decided) || self.decisions_dirty;
             if no_lot {
                 return Err("a new held lot without an intent".into());
             }
@@ -1380,6 +1396,16 @@ impl World {
                 }
                 self.decisions = d;
                 self.decisions_dirty = false;
+                for f in &frozen_unread {
+                    if self.decisions.frozen.get(&f.path) != Some(f) {
+                        return Err(format!(
+                            "frozen conflict {} dropped by a round that could not read it: {:?}",
+                            f.path,
+                            self.decisions.frozen.get(&f.path)
+                        ));
+                    }
+                    count(&STATS.frozen_kept_unreadable, 1);
+                }
             }
         }
         self.store.disk_mut().crash_in = None;
@@ -1494,10 +1520,27 @@ impl World {
     /// (and what is below them), where both trees hold exactly the agreed state, so that no
     /// action the round plans meets content the scans missed (the controller reports
     /// that case as a failure the model does not reproduce).
-    fn unreadable(&self, rng: &mut Rng, views: [(&Manifest, &BTreeSet<String>); 2]) -> Vec<String> {
+    ///
+    /// With `frozen`, sometimes also the path of a frozen conflict (a hostile peer can
+    /// report any path as unreadable): no action meets it either way, its two versions
+    /// stay where they are, and the round must keep its record.
+    fn unreadable(
+        &self,
+        rng: &mut Rng,
+        views: [(&Manifest, &BTreeSet<String>); 2],
+        frozen: bool,
+    ) -> Vec<String> {
         let Some(agreed) = &self.agreed else {
             return Vec::new();
         };
+        if frozen && rng.chance(60) {
+            let files: Vec<&String> = (self.decisions.frozen.keys())
+                .filter(|p| views.iter().all(|(f, _)| f.contains_key(*p)))
+                .collect();
+            if let Some(p) = rng.pick(&files) {
+                return vec![p.clone()];
+            }
+        }
         let quiet = |p: &str| {
             let below = |q: &str| p.is_empty() || q == p || under(q, p);
             let all = (agreed.files.keys().chain(&agreed.dirs))
@@ -2356,18 +2399,34 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             concurrent: rng.chance(10),
             scoped: rng.chance(30),
             approve: false,
+            approve_lot: None,
             resolve: None,
-            unreadable: rng.chance(15),
+            unreadable: rng.chance(if world.decisions.frozen.is_empty() {
+                15
+            } else {
+                40
+            }),
         };
         let frozen: Vec<FrozenRecord> = world.decisions.frozen.values().cloned().collect();
         let mut changed_first = false;
-        if world.decisions.held.is_some() && rng.chance(60) {
+        let held_id = world.decisions.held.as_ref().map(|h| h.id);
+        let mut wrong_lot = false;
+        if (held_id.is_some() && rng.chance(60)) || rng.chance(1) {
             round.approve = true;
             round.allow = false;
-            world.log.push(format!(
-                "-- approve {:?}",
-                world.decisions.held.as_ref().map(|h| h.id)
-            ));
+            // `jumelle approve <id>`: usually the lot waiting, sometimes an old, a future
+            // or a made-up id, which must be refused.
+            let named = match held_id {
+                Some(id) if rng.chance(80) => id,
+                Some(id) if rng.chance(50) => id.saturating_sub(1 + rng.below(3) as u64),
+                Some(id) => id + 1 + rng.below(3) as u64,
+                None => 1 + rng.below(50) as u64,
+            };
+            wrong_lot = Some(named) != held_id;
+            round.approve_lot = Some(named);
+            world
+                .log
+                .push(format!("-- approve {named} (held {held_id:?})"));
         } else if let Some(record) = rng.pick(&frozen).filter(|_| rng.chance(50)) {
             let path = record.path;
             let mut keep = if rng.chance(50) {
@@ -2397,9 +2456,18 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
                 ..round
             };
         }
+        let approving = round.approve;
         world
             .round(&mut rng, round)
             .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
+        if approving && wrong_lot != world.refused {
+            return Err(format!(
+                "approve of a lot {} waiting was {}\n{}",
+                if wrong_lot { "not" } else { "that is" },
+                if world.refused { "refused" } else { "run" },
+                world.log.join("\n")
+            ));
+        }
         if changed_first && !world.refused {
             return Err(format!(
                 "a resolve applied although the conflict changed\n{}",
@@ -2435,6 +2503,28 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     }
     let s = &STATS;
     let n = |c: &AtomicUsize| c.load(Relaxed);
+    // Coverage floors: a generator change must not make the decision checks vacuous.
+    // (Counters are shared by the tests of this file, so only lower bounds hold.)
+    if seeds.end - seeds.start >= 100 {
+        for (what, c) in [
+            ("lots held", &s.lots_held),
+            ("approvals", &s.approvals),
+            ("approvals refused (wrong lot id)", &s.approvals_refused),
+            ("frozen conflicts", &s.frozen),
+            ("resolves", &s.resolves),
+            ("resolves refused", &s.resolves_refused),
+            ("rounds with unreadable paths", &s.unreadable),
+            (
+                "frozen records kept while unreadable",
+                &s.frozen_kept_unreadable,
+            ),
+        ] {
+            assert!(
+                n(c) > 0,
+                "the simulation exercised no {what}: the check is vacuous"
+            );
+        }
+    }
     eprintln!(
         "reconcile sim: {} rounds ({} compared with plan), {} actions, {} trashed, \
          {} to conflicts, {} moves, {} folder removals, {} conflicts, {} held by the mass guard, \
@@ -2443,8 +2533,8 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          by {} rounds with unreadable paths, \
          {} progress records ({} by the timer), {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
-         ({} deletions approved), {} frozen conflicts, {} resolves ({} refused as changed), \
-         {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
+         ({} deletions approved, {} refused as naming another lot), {} frozen conflicts \
+         ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
          unexpected), {} crashes checked against the trees",
         n(&s.rounds),
         n(&s.first_sync_compared),
@@ -2472,7 +2562,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.lots_held),
         n(&s.approvals),
         n(&s.approved_deletions),
+        n(&s.approvals_refused),
         n(&s.frozen),
+        n(&s.frozen_kept_unreadable),
         n(&s.resolves),
         n(&s.resolves_refused),
         n(&s.damaged),
@@ -2742,6 +2834,20 @@ fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     }
     let s = &MODE_STATS;
     let n = |c: &AtomicUsize| c.load(Relaxed);
+    if seeds.end - seeds.start >= 100 {
+        for (what, c) in [
+            ("rounds in a mode", &s.rounds),
+            ("mode switches", &s.switches),
+            ("triggers", &s.triggers),
+            ("queue checks", &s.queue_checks),
+            ("queued paths", &s.queued_paths),
+        ] {
+            assert!(
+                n(c) > 0,
+                "the mode simulation exercised no {what}: the check is vacuous"
+            );
+        }
+    }
     eprintln!(
         "mode sim: {} rounds in a mode ({} total with the convergence checks), {} mode \
          switches, {} triggers, {} queue checks, {} paths queued",

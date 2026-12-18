@@ -8,7 +8,7 @@ use crate::{
     SyncOptions, SyncReport,
     apply::{Applied, LocalPlan, apply},
     conflict_rules::Rules,
-    decisions::{Decisions, FrozenRecord, HeldChange, HeldLotRecord, held_change},
+    decisions::{Decided, Decisions, FrozenRecord, HeldChange, HeldLotRecord, held_change},
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     lock::{PairLock, acquire as acquire_lock},
     plan::Protection,
@@ -330,25 +330,8 @@ impl Session {
                 "the session is paused: nothing is applied, so no deletion can be approved (choose another mode first)",
             ));
         }
-        let Some(held) = self.decisions.held.clone().filter(|h| h.id == lot) else {
-            let waiting = match &self.decisions.held {
-                Some(h) => format!(
-                    "the lot waiting for approval is {} ({} deletion(s) on Windows, {} in \
-                     WSL)",
-                    h.id,
-                    h.count(Side::Windows),
-                    h.count(Side::Wsl)
-                ),
-                None => "no deletions are waiting for approval".to_owned(),
-            };
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "lot {lot} is not waiting for approval (unknown, already applied or \
-                     superseded by a newer sync); {waiting}"
-                ),
-            ));
-        };
+        let held = (self.decisions.waiting_lot(lot).cloned())
+            .map_err(|why| io::Error::new(io::ErrorKind::NotFound, why))?;
         self.special_round(
             None,
             Special {
@@ -848,11 +831,14 @@ impl Session {
             dirs: remote.dirs,
         };
         let mut saved = saved;
+        // What the scans could not read: held at its agreed state now, and its decisions
+        // (frozen conflicts) kept after the round.
+        let scan_skipped: Vec<String> = report.skipped.iter().map(|s| s.path.clone()).collect();
         hold_unreadable(
             saved.as_ref().map(|s| &s.agreed),
             &mut windows,
             &mut wsl,
-            report.skipped.iter().map(|s| s.path.as_str()),
+            scan_skipped.iter().map(String::as_str),
         );
         // Rounds a crash interrupted: what both sides now hold of their targets is agreed
         // (ADR 0016). Only after full scans, and never in a dry run. A lot with a target
@@ -1055,7 +1041,8 @@ impl Session {
             }
         }
         self.saved = Some(next);
-        self.record_decisions(scope, only, &rules, &actions, held, lot, &mut report);
+        let decided = Decided::new(scope, only, scan_skipped.iter().map(String::as_str));
+        self.record_decisions(&decided, &rules, &actions, held, lot, &mut report);
         if let Some(file) = &self.state_file {
             log_conflicts(file, &rules, &actions, &report, [&windows, &wsl]);
         }
@@ -1085,11 +1072,9 @@ impl Session {
     /// the held lot (a new one, the same, or none after a full round that held nothing)
     /// and the frozen conflicts of the paths the round decided; rewrites the decisions
     /// file when they changed. Names the held lot in the report.
-    #[allow(clippy::too_many_arguments)]
     fn record_decisions(
         &mut self,
-        scope: Option<&Scope>,
-        only: Option<&str>,
+        decided: &Decided<'_>,
         rules: &Rules,
         actions: &crate::reconcile::Actions,
         held: HeldChange,
@@ -1099,26 +1084,19 @@ impl Session {
         let created = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
-            .map(|f| FrozenRecord {
-                path: f.path.clone(),
-                versions: f.versions,
-                agreed: f.agreed,
-                rule: rules.label(f.rule),
-            })
-            .collect();
+        // Without a journal lot (no state folder), ids continue after every id issued,
+        // those of a store this session used before included: never backwards.
+        let issued = self.decisions.last_lot;
         let memory_lots = &mut self.memory_lots;
         let new_id = || {
             lot.unwrap_or_else(|| {
-                *memory_lots += 1;
+                *memory_lots = (*memory_lots).max(issued) + 1;
                 *memory_lots
             })
         };
         let changed = self
             .decisions
-            .record(held, &actions.held, new_id, created, frozen, |path| {
-                scope.is_none_or(|s| s.covers(path)) && only.is_none_or(|o| o == path)
-            })
+            .record_round(rules, actions, held, new_id, created, decided)
             || self.decisions_dirty;
         if changed {
             self.decisions_dirty = match &mut self.store {
@@ -1576,7 +1554,8 @@ struct Special<'a> {
 /// Appends one line per conflict the round resolved to `<pair>.conflicts.jsonl`, next to
 /// the agreed state (SPEC §4.3: the conflicts store records path, hash, side, time and the
 /// rule that decided). Written by the controller only, never read back; a failure is
-/// traced and costs nothing but the record.
+/// traced and costs nothing but the record. Rotated by size like `events.jsonl`
+/// ([`CONFLICTS_LOG`]: `<pair>.conflicts.1.jsonl`... the oldest deleted).
 fn log_conflicts(
     state: &Path,
     rules: &Rules,
@@ -1587,69 +1566,86 @@ fn log_conflicts(
     if report.resolved.is_empty() {
         return;
     }
-    let time = utc_stamp(SystemTime::now());
-    let mut lines = String::new();
+    let lines = conflict_lines(&utc_stamp(SystemTime::now()), rules, actions, report, views);
+    let path = state.with_extension("conflicts.jsonl");
+    let mut log = crate::status::eventlog::EventLog::new(path, CONFLICTS_LOG);
+    if let Err(e) = log.append(&lines) {
+        trace!("controller", "conflicts log {}: {e}", log.path().display());
+    }
+}
+
+/// Rotation of `<pair>.conflicts.jsonl`: above 4 MiB (several thousand decisions), three
+/// older files are kept.
+const CONFLICTS_LOG: crate::status::EventLogOptions = crate::status::EventLogOptions {
+    max_bytes: 4 << 20,
+    keep: 3,
+};
+
+/// One record of `<pair>.conflicts.jsonl`, fields in this order.
+#[derive(serde::Serialize)]
+struct ConflictLine<'a> {
+    version: u32,
+    time: &'a str,
+    path: &'a str,
+    side: Side,
+    kept: &'a str,
+    size: u64,
+    hash: String,
+    winner: Side,
+    winner_hash: Option<String>,
+    rule: Option<String>,
+}
+
+/// The lines of [`log_conflicts`], each newline-terminated, with the escaping of
+/// `status.json`. Linear in the number of conflicts: the displaced versions and the
+/// deciding rules are looked up in maps built once.
+fn conflict_lines(
+    time: &str,
+    rules: &Rules,
+    actions: &crate::reconcile::Actions,
+    report: &SyncReport,
+    views: [&View; 2],
+) -> Vec<Vec<u8>> {
+    use std::collections::HashMap;
+    fn by_path(list: &[crate::reconcile::Displace]) -> HashMap<&str, crate::tree::Version> {
+        list.iter().map(|d| (d.path.as_str(), d.expected)).collect()
+    }
+    let displaced_windows = by_path(&actions.displace_windows);
+    let displaced_wsl = by_path(&actions.displace_wsl);
+    let decided: HashMap<&str, crate::conflict_rules::Rule> = (actions.decided.iter())
+        .map(|(p, _, rule)| (p.as_str(), *rule))
+        .collect();
+    let hex = |h: &[u8; 32]| blake3::Hash::from_bytes(*h).to_hex().to_string();
+    let mut lines = Vec::with_capacity(report.resolved.len());
     for r in &report.resolved {
         let (loser, displaced) = match r.winner {
-            Side::Windows => (Side::Wsl, &actions.displace_wsl),
-            Side::Wsl => (Side::Windows, &actions.displace_windows),
+            Side::Windows => (Side::Wsl, &displaced_wsl),
+            Side::Wsl => (Side::Windows, &displaced_windows),
         };
-        let Some(lost) = displaced.iter().find(|d| d.path == r.path) else {
+        let Some(lost) = displaced.get(r.path.as_str()) else {
             continue;
         };
         let winner = views[usize::from(r.winner == Side::Wsl)]
             .files
             .get(&r.path)
-            .map(|v| v.hash);
-        let rule = (actions.decided.iter())
-            .find(|(p, _, _)| *p == r.path)
-            .map(|(_, _, rule)| rules.label(*rule));
-        let side = |s: Side| match s {
-            Side::Windows => "windows",
-            Side::Wsl => "wsl",
+            .map(|v| hex(&v.hash));
+        let line = ConflictLine {
+            version: 1,
+            time,
+            path: &r.path,
+            side: loser,
+            kept: &r.kept,
+            size: lost.len,
+            hash: hex(&lost.hash),
+            winner: r.winner,
+            winner_hash: winner,
+            rule: decided.get(r.path.as_str()).map(|rule| rules.label(*rule)),
         };
-        let hex = |h: &[u8; 32]| blake3::Hash::from_bytes(*h).to_hex().to_string();
-        lines.push_str(&format!(
-            "{{\"version\":1,\"time\":{},\"path\":{},\"side\":\"{}\",\"kept\":{},\
-             \"size\":{},\"hash\":\"{}\",\"winner\":\"{}\",\"winner_hash\":{},\"rule\":{}}}\n",
-            json_string(&time),
-            json_string(&r.path),
-            side(loser),
-            json_string(&r.kept),
-            lost.expected.len,
-            hex(&lost.expected.hash),
-            side(r.winner),
-            winner.map_or("null".to_owned(), |h| format!("\"{}\"", hex(&h))),
-            rule.map_or("null".to_owned(), |l| json_string(&l)),
-        ));
+        let mut bytes = crate::status::to_safe_json_line(&line).into_bytes();
+        bytes.push(b'\n');
+        lines.push(bytes);
     }
-    let path = state.with_extension("conflicts.jsonl");
-    let written = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| f.write_all(lines.as_bytes()));
-    if let Err(e) = written {
-        trace!("controller", "conflicts log {}: {e}", path.display());
-    }
-}
-
-/// `text` as a JSON string.
-fn json_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    lines
 }
 
 /// What an idle session's listener reports.
@@ -1782,6 +1778,71 @@ fn cache_file(dir: &Path, root: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// `n` conflicts decided by a policy, the Windows version kept each time.
+    fn decided(n: usize) -> (crate::reconcile::Actions, SyncReport, View) {
+        let mut actions = crate::reconcile::Actions::default();
+        let mut report = SyncReport::default();
+        let mut view = View::default();
+        for i in 0..n {
+            let path = format!("d{}/f{i}\u{202e}", i % 97);
+            let version = crate::tree::Version {
+                len: i as u64,
+                hash: [(i % 251) as u8; 32],
+            };
+            actions.displace_wsl.push(crate::reconcile::Displace {
+                path: path.clone(),
+                expected: version,
+                store: Store::Conflicts,
+            });
+            actions.decided.push((
+                path.clone(),
+                Policy::AlphaWins,
+                crate::conflict_rules::Rule::Default,
+            ));
+            view.files.insert(path.clone(), version);
+            report.resolved.push(crate::Resolved {
+                path,
+                winner: Side::Windows,
+                kept: String::new(),
+            });
+        }
+        // Sorted by path, as the round makes them.
+        actions.displace_wsl.sort_by(|a, b| a.path.cmp(&b.path));
+        actions.decided.sort_by(|a, b| a.0.cmp(&b.0));
+        report.resolved.sort_by(|a, b| a.path.cmp(&b.path));
+        (actions, report, view)
+    }
+
+    #[test]
+    fn the_conflicts_log_is_linear_and_terminal_safe() {
+        let rules = Rules::new::<&str>(Policy::AlphaWins, &[]).unwrap();
+        let (actions, report, view) = decided(3);
+        let lines = conflict_lines("t", &rules, &actions, &report, [&view, &View::default()]);
+        assert_eq!(lines.len(), 3);
+        let first = std::str::from_utf8(&lines[0]).unwrap();
+        assert!(
+            first.ends_with('\n') && !first.contains('\u{202e}'),
+            "{first}"
+        );
+        let v: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(v["path"], "d0/f0\u{202e}");
+        assert_eq!(
+            (v["side"].as_str(), v["winner"].as_str()),
+            (Some("wsl"), Some("windows"))
+        );
+        assert_eq!(v["rule"], "default (alpha-wins)");
+        assert!(first.starts_with("{\"version\":1,\"time\":\"t\",\"path\":"));
+
+        // 50 000 conflicts decided in one round: a quadratic lookup would take minutes.
+        let (actions, report, view) = decided(50_000);
+        let started = std::time::Instant::now();
+        let lines = conflict_lines("t", &rules, &actions, &report, [&view, &View::default()]);
+        let took = started.elapsed();
+        assert_eq!(lines.len(), 50_000);
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        eprintln!("conflict_lines: 50 000 conflicts in {took:?}");
+    }
 
     fn connect(
         windows: &Path,

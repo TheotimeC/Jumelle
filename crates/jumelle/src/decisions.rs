@@ -252,7 +252,101 @@ pub(crate) fn held_change(
     }
 }
 
+/// Where a committed round decided, for [`Decisions::record_round`]: inside its scope (and
+/// on the one path of a `jumelle resolve`), and not on a path its scans could not read.
+pub(crate) struct Decided<'a> {
+    /// The round's scope (`None`: a full round).
+    pub scope: Option<&'a crate::scope::Scope>,
+    /// The one path a `jumelle resolve` decides.
+    pub only: Option<&'a str>,
+    /// Paths the scans skipped (held at their agreed state by `hold_unreadable`, with
+    /// everything below them; `""` holds the whole tree).
+    unreadable: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> Decided<'a> {
+    pub(crate) fn new(
+        scope: Option<&'a crate::scope::Scope>,
+        only: Option<&'a str>,
+        unreadable: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            scope,
+            only,
+            unreadable: (unreadable.into_iter())
+                .map(|p| p.trim_end_matches('/'))
+                .collect(),
+        }
+    }
+
+    /// True if the round decided `path`: a frozen record there is replaced by what the
+    /// round found (or dropped). A path held unreadable was not looked at: its record
+    /// stays, as a hostile peer could otherwise erase it by reporting a skip.
+    pub(crate) fn covers(&self, path: &str) -> bool {
+        self.scope.is_none_or(|s| s.covers(path))
+            && self.only.is_none_or(|o| o == path)
+            && !self.held_unreadable(path)
+    }
+
+    fn held_unreadable(&self, path: &str) -> bool {
+        if self.unreadable.is_empty() {
+            return false;
+        }
+        self.unreadable.contains("")
+            || self.unreadable.contains(path)
+            || (path.match_indices('/')).any(|(i, _)| self.unreadable.contains(&path[..i]))
+    }
+}
+
 impl Decisions {
+    /// The held lot `lot` names, if it is the one waiting for approval; otherwise why not
+    /// (unknown, applied, or superseded by a newer lot), naming the lot that waits. The
+    /// rule of `jumelle approve <lot>`, shared by the session and the simulation.
+    pub(crate) fn waiting_lot(&self, lot: u64) -> Result<&HeldLotRecord, String> {
+        match &self.held {
+            Some(h) if h.id == lot => Ok(h),
+            waiting => Err(format!(
+                "lot {lot} is not waiting for approval (unknown, already applied or \
+                 superseded by a newer sync); {}",
+                match waiting {
+                    Some(h) => format!(
+                        "the lot waiting for approval is {} ({} deletion(s) on Windows, {} \
+                         in WSL)",
+                        h.id,
+                        h.count(Side::Windows),
+                        h.count(Side::Wsl)
+                    ),
+                    None => "no deletions are waiting for approval".to_owned(),
+                }
+            )),
+        }
+    }
+
+    /// Records what a committed round decided, after its commit: the change to the held
+    /// lot and the frozen conflicts of `actions` where the round decided (`decided`). True
+    /// if anything changed. The one place both the session and the simulation do it.
+    pub(crate) fn record_round(
+        &mut self,
+        rules: &crate::conflict_rules::Rules,
+        actions: &crate::reconcile::Actions,
+        held: HeldChange,
+        new_id: impl FnOnce() -> u64,
+        created: u64,
+        decided: &Decided<'_>,
+    ) -> bool {
+        let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
+            .map(|f| FrozenRecord {
+                path: f.path.clone(),
+                versions: f.versions,
+                agreed: f.agreed,
+                rule: rules.label(f.rule),
+            })
+            .collect();
+        self.record(held, &actions.held, new_id, created, frozen, |path| {
+            decided.covers(path)
+        })
+    }
+
     /// Records what a committed round decided: the change to the held lot (`held`, with
     /// the deletions it held and the id a new lot takes) and the frozen conflicts it found
     /// where it decided (see [`update_frozen`](Self::update_frozen)). True if anything
@@ -631,5 +725,41 @@ mod tests {
         let f = sample().frozen.into_values().next().unwrap();
         assert!(d.update_frozen(vec![f.clone()], |_| true));
         assert!(!d.update_frozen(vec![f], |_| true));
+    }
+
+    #[test]
+    fn paths_held_unreadable_are_not_decided() {
+        let full = Decided::new(None, None, ["a/b/", "c"]);
+        for (path, decided) in [
+            ("a/b", false),
+            ("a/b/c", false),
+            ("a/bc", true),
+            ("a", true),
+            ("c", false),
+            ("c/d/e", false),
+            ("cd", true),
+            ("x", true),
+        ] {
+            assert_eq!(full.covers(path), decided, "{path}");
+        }
+        assert!(!Decided::new(None, None, [""]).covers("anything/at/all"));
+        let resolve = Decided::new(None, Some("x"), std::iter::empty());
+        assert!(resolve.covers("x") && !resolve.covers("y"));
+        let mut scope = crate::scope::Scope::default();
+        scope.add_shallow("s");
+        let scoped = Decided::new(Some(&scope), None, ["s/held"]);
+        assert!(scoped.covers("s/f") && !scoped.covers("s/held") && !scoped.covers("t/f"));
+    }
+
+    #[test]
+    fn approve_must_name_the_waiting_lot() {
+        let mut d = sample();
+        let id = d.held.as_ref().unwrap().id;
+        assert_eq!(d.waiting_lot(id).map(|h| h.id), Ok(id));
+        let why = d.waiting_lot(id + 1).unwrap_err();
+        assert!(why.contains(&format!("is {id} (")), "{why}");
+        d.held = None;
+        let why = d.waiting_lot(id).unwrap_err();
+        assert!(why.contains("no deletions are waiting"), "{why}");
     }
 }

@@ -1088,6 +1088,76 @@ fn a_held_lot_is_approved_in_a_later_session() -> io::Result<()> {
 }
 
 #[test]
+fn a_frozen_conflict_survives_rounds_that_cannot_read_its_path() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || {
+        SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .conflicts(ConflictPolicy::Freeze)
+            .max_file_size(64)
+    };
+    p.write(Side::Windows, "clash", b"agreed");
+    let mut c = p.connect(options())?;
+    c.sync()?;
+    p.write(Side::Windows, "clash", b"windows edit");
+    p.write(Side::Wsl, "clash", b"wsl edit");
+    assert_eq!(c.sync()?.conflicts, ["clash"]);
+    let frozen = |c: &mut Connected| -> Vec<String> {
+        let pending = c.session.as_mut().unwrap().pending_decisions();
+        pending.frozen.iter().map(|f| f.path.clone()).collect()
+    };
+    assert_eq!(frozen(&mut c), ["clash"]);
+    // WSL's version can no longer be read (too large): the round skips the path and
+    // does not decide it, so its record stays, in this session and the next.
+    p.write(Side::Wsl, "clash", &[b'x'; 100]);
+    let r = c.sync()?;
+    assert!(
+        r.skipped
+            .iter()
+            .any(|s| s.path == "clash" && s.reason == SkipReason::TooLarge),
+        "{r:?}"
+    );
+    assert_eq!(frozen(&mut c), ["clash"]);
+    drop(c);
+    let mut c = p.connect(options())?;
+    assert_eq!(frozen(&mut c), ["clash"]);
+    // Readable again: the round decides it anew.
+    p.write(Side::Wsl, "clash", b"windows edit");
+    assert!(c.sync()?.is_converged());
+    assert!(frozen(&mut c).is_empty());
+    Ok(())
+}
+
+#[test]
+fn lot_ids_never_go_backwards_when_the_state_folder_is_dropped() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let guarded = SyncOptions::default().mass_delete(2, 0.0);
+    for i in 0..8 {
+        p.write(Side::Windows, &format!("f{i}"), b"x");
+    }
+    let mut c = p.connect(guarded.clone().state_dir(Some(state.clone())))?;
+    for _ in 0..3 {
+        c.sync()?;
+    }
+    for i in 0..3 {
+        fs::remove_file(p.path(Side::Wsl, &format!("f{i}")))?;
+    }
+    let saved = c.sync()?.held_lot.expect("a held lot");
+    assert!(saved > 1, "journal lots number every round: {saved}");
+    // Without a state folder, ids come from memory: they continue after the last one.
+    c.session.as_mut().unwrap().set_options(guarded.clone());
+    fs::remove_file(p.path(Side::Wsl, "f3"))?;
+    let memory = c.sync()?.held_lot.expect("a new held lot");
+    assert!(memory > saved, "{memory} after {saved}");
+    fs::remove_file(p.path(Side::Wsl, "f4"))?;
+    let next = c.sync()?.held_lot.expect("another held lot");
+    assert!(next > memory, "{next} after {memory}");
+    Ok(())
+}
+
+#[test]
 fn the_agreed_state_persists_across_sessions() -> io::Result<()> {
     let p = Pair::new();
     let state = p._tmp.path().join("state");

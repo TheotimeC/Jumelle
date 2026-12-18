@@ -26,7 +26,7 @@
 
 mod alive;
 mod clock;
-mod eventlog;
+pub(crate) mod eventlog;
 
 pub use alive::process_alive;
 pub use clock::Timestamp;
