@@ -572,8 +572,9 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 
 > As built (ADR 0021): the size limit never deletes a batch less than 24 hours old (one
 > dated in the future counts as recent), so the versions a bad round just displaced stay
-> recoverable for a day whatever their size. The cost: the trash can exceed its size
-> limit for up to a day. The age limit still applies to recent batches. The rule is a
+> recoverable for a day whatever their size. The cost: for up to a day the trash has no
+> size cap; a large round, or an agent rewriting a large file again and again (each
+> replaced version kept), can grow it until the disk is full. The age limit still applies to recent batches. The rule is a
 > constant of the peer and of the controller, not a setting; the protocol is unchanged.
 - `jumelle restore` never overwrites a different existing file.
 
@@ -586,46 +587,73 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
 > existing Windows files the round would replace with the WSL side's content: edits,
 > replacement by a folder, conflicts the WSL version wins (`beta-wins`). Above the same
 > threshold (`mass-delete`) all of them are held as one lot, kept in `<pair>.decisions`
-> (format version 2, which marks each held path as a deletion or an overwrite). On the
-> WSL side it counts deletions only. New files and moves are never counted; a first
-> sync (no agreed state) has no guard. A held overwrite leaves both sides and the
-> agreed entry untouched: it is reported as blocked with reason `MassOverwrite` (a held
-> deletion: `MassDeletion`). A replacement is never half held: when a held path is a
-> folder replaced by a file or a file replaced by a folder (on either side of the
-> pair), every counted change below it is held with it, and the paths below it that the
-> round would create are left for after the approval (reported as type conflicts).
-> `jumelle approve <lot-id>` applies a held overwrite only while both sides still hold
-> exactly what they held, WSL's new version included; otherwise the path is reconciled
-> again, and counted again. Repair-pinned lots, direction modes and scoped rounds treat
-> held overwrites as they treat held deletions; `jumelle repair` therefore holds every
-> overwrite of a Windows file too.
+> (format version 3). On the WSL side it counts deletions only. New files and moves are
+> never counted; a first sync (no agreed state) has no guard. A held overwrite leaves
+> both sides and the agreed entry untouched: it is reported as blocked with reason
+> `MassOverwrite` (a held deletion: `MassDeletion`). A replacement is never half held:
+> when a held path is a folder replaced by a file or a file replaced by a folder (on
+> either side of the pair), every counted change below it is held with it, and the paths
+> below it that the round would create are left for after the approval (reported as
+> type conflicts).
 >
-> `--allow-mass-delete` approves every round of a one-shot `jumelle sync` (or `jumelle
-> repair`'s round). On `jumelle run` and `jumelle watch` it approves the first full round
-> only, in whichever connection it happens: later rounds, in the same connection or after
-> a reconnection, hold mass changes for `jumelle approve`. A round that fails before it
-> starts applying an approved plan does not use the approval; one that starts applying
-> changes past the threshold (or changes `jumelle repair` held) uses it even if it fails
-> later, so that a peer cannot keep it alive by failing rounds.
-
-> As built (ADR 0017): the held deletions form one lot, kept in `<pair>.decisions` with
-> the state both sides held at each path; its id is the sequence number of the intent of
-> the round that first held that exact set (a round that holds deletions writes an intent
-> even with nothing else to do). The same set held again keeps its id; a different set
-> makes a new lot that supersedes it; a full round holding nothing clears it. `jumelle
-> approve <lot-id>` runs a full round in which a held deletion is exempt from the guard
-> only if both sides still hold what they held then; changed paths are reconciled as
-> usual and, like every other deletion, counted against the threshold. Another id is
-> refused (exit 2). Lot ids are never
-> reused, even after damage to the journal (see §11).
+> **Held is sticky, by path.** Once a (side, path) is in the waiting lot, every later
+> round, full or scoped (a watch round over one folder), in any mode, holds its guarded
+> change (an overwrite or deletion of the Windows file; a deletion of the WSL file)
+> whatever the threshold and whatever version the other side now holds. It leaves the lot
+> only when it is approved (below); when no guarded change is left there (both sides
+> agree again, or Windows changed so that the policy no longer replaces or deletes the
+> Windows file, or the held side removed the file itself); when `jumelle resolve` decides
+> that path; or when a round with `--allow-mass-delete` applies it. A round that does not
+> look at a path (outside its scope, unreadable, a resolve of another path) keeps it as
+> recorded, and so does a round that looks at it but whose mode or checks keep it from
+> applying the change (queued by a one-way mode, a protected path, a destination that
+> changed). A held change that changes kind stays held: an overwrite that becomes a
+> deletion (WSL deleted the file), a file WSL replaced by a folder (the folder's content
+> is then held with it, never half held). Changes held for the first time join the
+> waiting lot; a round never replaces the lot with a subset. Held changes do **not**
+> count toward the threshold of the round's other changes: holding them changes nothing
+> on disk, and counting them would freeze every small unrelated change while a lot waits;
+> the other changes are counted among themselves and held only if they pass the
+> threshold on their own. (`jumelle repair` holds every deletion and overwrite it finds,
+> with a threshold of 0; its lot is sticky like any other, so the earlier notion of a
+> repair-pinned lot is gone.)
 >
-> A lot `jumelle repair` held is *pinned*: a later round holds its deletions whatever the
-> threshold, and a round never drops one of them that it did not apply while both sides
-> still hold what they held then. A round that holds other deletions (a watch round over
-> other folders, a mode that does not write that side, a round whose plan for the path
-> changed with its mode, an `--allow-mass-delete` round that did not delete it) makes a
-> new lot that lists them with its own and stays pinned; `jumelle approve <lot-id>`
-> approves every deletion the lot lists, as for any lot.
+> **Lot ids and approval.** Each held change records the lot id at which its current
+> state (what both sides held when it was last held) was first held, its `since`. A lot
+> id is the sequence number of the intent of the round that issued it (a round that
+> holds changes writes an intent even with nothing else to do), and a new id is issued
+> only when the lot's content changes: a change joins, or a held change is held again
+> with another state (an agent in WSL saving a held file again). A change that goes
+> v1 → v2 → v1 gets a new `since` each time. The lot remembers the ids it was issued (at
+> most the 1 024 newest). `jumelle approve N` refuses (exit 2), naming the current id, an
+> `N` the lot was never issued (unknown, already applied, too old, or after a damaged
+> decisions file) and an `N` under which no change still waits; otherwise it runs a full
+> round in which exactly the changes with `since <= N` whose states on both sides still
+> match the record are exempt from the guard. The others stay held under the current id;
+> the CLI says how many and why. An id printed a minute ago therefore still approves
+> everything unchanged since, and never applies a state first held after it. Lot ids are
+> never reused, across restarts and even after damage to the journal or the decisions
+> file (see §11). A restricted mode refuses the approval (exit 2) when a change `N`
+> would apply is on a side it does not write. `status.json` shows the current id; the
+> `mass-deletion-held` event is emitted when the held counts change, not for a new id
+> alone, so an agent editing a held file does not emit an event every round.
+>
+> `--allow-mass-delete` approves every round of a one-shot `jumelle sync`, the waiting
+> lot's changes included. On `jumelle run` and `jumelle watch` it approves the first full
+> round only, in whichever connection it happens, and only if that round starts within
+> 10 minutes of the start of the command (a monotonic clock): later rounds, in the same
+> connection or after a reconnection, hold mass changes for `jumelle approve`. A round
+> that fails before it starts applying an approved plan does not use the approval; one
+> that starts applying changes past the threshold (or changes of the waiting lot) uses it
+> even if it fails later, so that a peer cannot keep it alive by failing rounds, nor by
+> failing connections past the 10 minutes. `jumelle repair` refuses the flag: it applies
+> no deletion or overwrite, approved or not.
+>
+> Consequences. A WSL branch switch that changes more files than the threshold leaves
+> Windows partly switched until the approval: new files and renames land at once, edits
+> of existing Windows files and deletions wait in the lot. The trash keeps every replaced
+> version and, for 24 hours, has no size cap (§8.5): an agent rewriting a large file
+> again and again can grow it until then.
 
 ---
 

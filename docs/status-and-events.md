@@ -213,7 +213,7 @@ in `blocked`, with reason `MassDeletion` (a deletion) or `MassOverwrite` (an ove
 
 | Field | Type | Meaning | Since |
 |---|---|---|---|
-| `id` | integer \| null | The id of the lot waiting for approval: `jumelle approve <id>` applies it (ADR 0017). `null` when no lot was recorded (no state folder, or a dry run). | 1 |
+| `id` | integer \| null | The current id of the lot waiting for approval: `jumelle approve <id>` applies its changes (ADR 0017, ADR 0021). It changes whenever the lot's content does (a change joins, or a held change takes a new version); an older id still approves what it listed. `null` when no lot was recorded (no state folder, or a dry run). | 1 |
 | `side` | string | Where the changes would happen. | 1 |
 | `count` | integer | Held changes: `deletions + overwrites`. | 1 |
 | `deletions` | integer | Held deletions. Absent from older writers: read `count` as deletions. | 1 |
@@ -322,7 +322,7 @@ session opening the pair would load nothing from it, and prints a warning on std
 
 | Field | Type | Meaning |
 |---|---|---|
-| `id` | integer | The lot id: `jumelle approve <id>` applies it. |
+| `id` | integer | The lot's current id: `jumelle approve <id>` applies its changes (an older id applies only what it listed, unchanged since). |
 | `side` | string | Where the changes would happen: `windows` or `wsl`. |
 | `count` | integer | Held changes on that side: `deletions + overwrites`. |
 | `deletions` | integer | Held deletions on that side. |
@@ -366,7 +366,7 @@ Each line is one compact JSON object with these common fields, then the event's 
 | `cycle-end` | `cycle`, `outcome`, `state` (after the round), `duration_ms`, `cause`, `targeted`, `lot`, `changes` (as in `last_cycle`), `conflicts`, `blocked` (totals) | A round ends. |
 | `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`windows`, `wsl` or `null`), `kept` (path of the loser in the conflicts store, relative to the losing side's folder, or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
 | `blocked` | `path`, `truncated` (optional), `side`, `reason`, `detail` | A path becomes blocked (once per writer while it stays blocked). Held changes are not listed one by one. |
-| `mass-deletion-held` | `id`, `side`, `count`, `deletions`, `overwrites` | The mass-change guard holds changes back (new, or a different lot or count). `count` is `deletions + overwrites`; overwrites are Windows files WSL would replace (ADR 0021, always 0 for `wsl`). The event keeps its name. |
+| `mass-deletion-held` | `id`, `side`, `count`, `deletions`, `overwrites` | The mass-change guard holds changes back (a new lot, or different counts). A new lot id alone (a held file saved again in WSL) emits no event: read the current id in `status.json`. `count` is `deletions + overwrites`; overwrites are Windows files WSL would replace (ADR 0021, always 0 for `wsl`). The event keeps its name. |
 | `mode-changed` | `mode` | The session's mode changed (`jumelle mode`, ADR 0020). |
 | `events-omitted` | `kind` (`conflict`, `blocked` or `queue`), `count` | More than 100 `conflict` or `blocked` events in one round (the rest are counted here), or events dropped because the writer fell behind. |
 
