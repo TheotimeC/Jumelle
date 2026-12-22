@@ -407,6 +407,11 @@ max-rate = "100MiB/s"   # content hashed plus copied, per side
 - Limits make rounds longer, never different. Steps that move a file aside and replace it
   never wait, and a stop (`Ctrl+C`, `jumelle daemon stop`) lifts the limits for the final
   flush. Each daemon session has its own limits.
+- A sleeping round keeps no Windows folder locked that it is not using: after about a
+  second of sleep it closes the folder handles it had open, so you can rename or delete a
+  folder it is not copying into or from. Still locked until they are done: the folder of a
+  file being copied and those of the few files read ahead (with their parent folders), and
+  the folders a scan is going through until it ends.
 - On the WSL side, `cpu` and `max-rate` slow the peer's scanning and hashing by at most
   30 s per round; copies both ways are paced from Windows. A peer older than 0.4 ignores
   its limits and Jumelle warns once: run `jumelle install-peer`. A modified or hostile

@@ -19,6 +19,12 @@
 //! round: it cannot be told about a stop without a protocol change, so the controller
 //! adds that budget to the time it gives a stopping round, and its copies are paced by the
 //! controller on its behalf ([`Pacer::transfer`]).
+//!
+//! A sleeping worker must not keep the user's folders locked: on Windows a folder cannot
+//! be renamed while a handle below it is open, and a round caches directory handles
+//! ([`crate::tree::Tree`]). A worker given a *release* drops that cache once the session
+//! has slept about [`RELEASE_AFTER`] since the last drop; every later use re-resolves its
+//! folder with the no-follow walk and the spelling check, as at the start of a round.
 
 mod os;
 #[cfg(test)]
@@ -73,6 +79,9 @@ const SLICE: Duration = Duration::from_millis(50);
 
 /// The burst a bucket allows: about one second of its rate.
 const BURST: Duration = Duration::from_secs(1);
+
+/// Sleep after which the cached folder handles are dropped (see the module comment).
+pub(crate) const RELEASE_AFTER: Duration = Duration::from_secs(1);
 
 /// The environment variable that carries the peer's limits (ADR 0023). The controller
 /// sets it on the `wsl.exe` it starts (and lists it in `WSLENV`); nothing else does.
@@ -281,6 +290,8 @@ pub(crate) struct Pacer {
     warned: AtomicBool,
     /// Time spent sleeping, for traces and measurements.
     slept: Mutex<Duration>,
+    /// `slept` when the cached folder handles were last released.
+    released: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Pacer {
@@ -340,6 +351,7 @@ impl Pacer {
             credit: Mutex::new((0, 0)),
             warned: AtomicBool::new(false),
             slept: Mutex::new(Duration::ZERO),
+            released: Mutex::new(Duration::ZERO),
         }
     }
 
@@ -381,6 +393,21 @@ impl Pacer {
     /// Total time slept so far.
     pub(crate) fn slept(&self) -> Duration {
         *lock(&self.slept)
+    }
+
+    /// True when a sleep of `wait` brings the time slept since the last release to
+    /// [`RELEASE_AFTER`]: the caller releases now, before sleeping.
+    fn release_due(&self, wait: Duration) -> bool {
+        if wait.is_zero() || self.lifted() {
+            return false;
+        }
+        let slept = self.slept();
+        let mut released = lock(&self.released);
+        if slept.saturating_sub(*released) + wait < RELEASE_AFTER {
+            return false;
+        }
+        *released = slept + wait;
+        true
     }
 
     /// True the first time it is called: the old-peer warning is given once.
@@ -483,6 +510,9 @@ fn processors() -> usize {
 /// without a pacer does nothing. Restores the thread's priority when dropped.
 pub(crate) struct Worker<'p> {
     pacer: Option<&'p Pacer>,
+    /// Drops what this worker's side holds open and can resolve again (the round's cached
+    /// folder handles), before a long sleep.
+    release: Option<&'p (dyn Fn() + Sync)>,
     /// The thread's CPU time at the last charge.
     seen: Option<Duration>,
     calm: bool,
@@ -494,6 +524,7 @@ impl<'p> Worker<'p> {
     pub(crate) fn new(pacer: Option<&'p Pacer>, calm: bool) -> Self {
         let mut w = Self {
             pacer,
+            release: None,
             seen: None,
             calm: false,
             lowered: None,
@@ -505,6 +536,24 @@ impl<'p> Worker<'p> {
             w.set_calm(calm);
         }
         w
+    }
+
+    /// Calls `release` before a sleep that brings the session's sleep since the last
+    /// release to [`RELEASE_AFTER`] (see the module comment).
+    pub(crate) fn releasing(mut self, release: Option<&'p (dyn Fn() + Sync)>) -> Self {
+        self.release = release;
+        self
+    }
+
+    /// Sleeps `wait` on the pacer, releasing first when due.
+    fn pause(&self, p: &Pacer, wait: Duration) {
+        if let Some(release) = self.release
+            && p.release_due(wait)
+        {
+            trace!("limits", "releasing cached folder handles before sleeping");
+            release();
+        }
+        p.pause(wait);
     }
 
     /// A worker that does nothing.
@@ -546,7 +595,7 @@ impl<'p> Worker<'p> {
         let Some(p) = self.pacer else { return };
         let wait = lock(bucket).charge(p.clock.now(), used.as_secs_f64());
         if self.calm {
-            p.pause(wait);
+            self.pause(p, wait);
         }
     }
 
@@ -556,7 +605,7 @@ impl<'p> Worker<'p> {
         let Some(own) = &p.own else { return };
         let wait = lock(own).charge(p.clock.now(), bytes as f64);
         if self.calm {
-            p.pause(wait);
+            self.pause(p, wait);
         }
     }
 
@@ -573,7 +622,7 @@ impl<'p> Worker<'p> {
         for bucket in [&p.own, &p.other].into_iter().flatten() {
             wait = wait.max(lock(bucket).charge(now, bytes as f64));
         }
-        p.pause(wait);
+        self.pause(p, wait);
     }
 
     /// Pays any CPU debt now (a calm point with nothing held).
@@ -585,7 +634,7 @@ impl<'p> Worker<'p> {
         }
         if let Some(cpu) = &p.cpu {
             let wait = lock(cpu).debt(p.clock.now());
-            p.pause(wait);
+            self.pause(p, wait);
         }
     }
 
@@ -758,6 +807,39 @@ mod tests {
         // 40 CPU-seconds at 2 per second, minus the 2 s burst: 19 s.
         let took = clock.now().as_secs_f64();
         assert!((took - 19.0).abs() < 0.1, "took {took}s");
+    }
+
+    #[test]
+    fn cached_handles_are_released_once_per_second_of_sleep_and_never_by_urgent_work() {
+        use std::sync::atomic::AtomicUsize;
+        let (clock, p) = pacer(rate(MIB), 1, None);
+        let released = AtomicUsize::new(0);
+        let release = || {
+            released.fetch_add(1, Ordering::SeqCst);
+        };
+        let count = || released.load(Ordering::SeqCst);
+        // Urgent copies never sleep, so never release.
+        let mut urgent = Worker::new(Some(&p), false).releasing(Some(&release));
+        urgent.transfer(4 * MIB);
+        drop(urgent);
+        assert_eq!(count(), 0);
+        // The burst is spent and 4 MiB of debt are owed: the first calm frame sleeps
+        // past a second, so the cache goes before it.
+        let mut calm = Worker::new(Some(&p), true).releasing(Some(&release));
+        calm.transfer(1);
+        assert_eq!(count(), 1);
+        // Then 256 KiB frames sleep a quarter second each: one release per second slept.
+        let start = clock.now();
+        for _ in 0..16 {
+            calm.transfer(MIB / 4);
+        }
+        assert_eq!(clock.now() - start, Duration::from_secs(4));
+        assert!((3..=5).contains(&count()), "{} releases", count());
+        // A lifted pacer sleeps no more, so releases no more.
+        let before = count();
+        p.lift();
+        calm.transfer(8 * MIB);
+        assert_eq!(count(), before);
     }
 
     #[test]

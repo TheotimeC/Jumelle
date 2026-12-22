@@ -376,3 +376,64 @@ fn recovery_journals_at_normal_priority() {
     );
     assert!(loaded.open.is_empty(), "the interrupted round is closed");
 }
+
+/// A paced copy sleeps for seconds; meanwhile a Windows folder it is not writing to can
+/// be renamed (Windows refuses while a handle below it is open, and the round cached one
+/// when it wrote there). Nothing is lost: the next round sees a rename like any other.
+#[test]
+fn a_folder_not_being_written_can_be_renamed_during_a_paced_round() {
+    let pair = Pair::new();
+    fs::create_dir(pair.windows.join("idle")).unwrap();
+    fs::write(pair.windows.join("idle/a.bin"), b"first").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let with_state = || rate(MIB).state_dir(Some(state.path().to_path_buf()));
+    assert!(sync(&pair, with_state()).unwrap().is_converged());
+    // Pulled smallest first: idle/b.bin (its Windows folder then resolved and cached),
+    // then a big file into another folder, about 7 s at 1 MiB/s.
+    fs::write(pair.wsl.join("idle/b.bin"), b"second").unwrap();
+    fs::create_dir(pair.wsl.join("busy")).unwrap();
+    let big: Vec<u8> = (0..8 * MIB).map(|n| (n % 251) as u8).collect();
+    fs::write(pair.wsl.join("busy/big.bin"), &big).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let renamer = {
+        let (windows, done) = (pair.windows.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !windows.join("idle/b.bin").exists() {
+                if done.load(Ordering::SeqCst) {
+                    return Err("idle/b.bin never arrived during the round".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let mut last = None;
+            while !done.load(Ordering::SeqCst) {
+                match fs::rename(windows.join("idle"), windows.join("idle2")) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last = Some(e.to_string()),
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(format!("still locked when the round ended: {last:?}"))
+        })
+    };
+    let report = sync(&pair, with_state());
+    done.store(true, Ordering::SeqCst);
+    let renamed = renamer.join().unwrap();
+    let report = report.unwrap();
+    assert!(report.is_converged(), "{report}");
+    renamed.unwrap();
+    assert_eq!(fs::read(pair.windows.join("busy/big.bin")).unwrap(), big);
+    assert_eq!(
+        fs::read(pair.windows.join("idle2/a.bin")).unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        fs::read(pair.windows.join("idle2/b.bin")).unwrap(),
+        b"second"
+    );
+    // The next round carries the rename over; both versions are still there.
+    let report = sync(&pair, with_state()).unwrap();
+    assert!(report.is_converged(), "{report}");
+    assert_eq!(fs::read(pair.wsl.join("idle2/a.bin")).unwrap(), b"first");
+    assert_eq!(fs::read(pair.wsl.join("idle2/b.bin")).unwrap(), b"second");
+    assert!(!pair.wsl.join("idle").exists());
+}

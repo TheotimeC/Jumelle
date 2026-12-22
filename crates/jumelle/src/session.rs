@@ -1085,6 +1085,8 @@ impl Session {
         let pacing = match &options.pacer {
             Some(pacer) => {
                 let urgent = order_copies(&mut actions, &windows, &wsl, self.duplex);
+                // Nothing of the round's cached folders stays open while it pays.
+                self.tree.reset();
                 paced.settle();
                 pacer.prepay(urgent.bytes, urgent.bytes);
                 urgent.calm_from
@@ -1533,13 +1535,18 @@ fn execute(
     (pull_calm, push_calm): (usize, usize),
 ) -> io::Result<Done> {
     let pacer = options.pacer.as_deref();
+    // A sleeping copy keeps no Windows folder locked but the one of the file it is on
+    // (ADR 0023): the cached handles are dropped, and resolved again when needed.
+    let release = || tree.reset();
     let pull_pacing = Pacing {
         pacer,
         calm_from: pull_calm,
+        release: Some(&release),
     };
     let push_pacing = Pacing {
         pacer,
         calm_from: push_calm,
+        release: Some(&release),
     };
     let displace: Vec<WireDisplace> = actions
         .displace_wsl

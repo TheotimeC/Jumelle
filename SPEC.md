@@ -1034,6 +1034,10 @@ never sleeps, so no crash window grows: its bytes are prepaid before the intent 
 every copy for both sides. The peer receives its limits in `JUMELLE_PEER_LIMITS` (through
 `WSLENV`, no protocol change), acknowledges them on stderr, and paces its scan and
 hashing within a sleep budget of 30 s per round (a 0.3.0 peer ignores them: one warning).
+A sleeping copy keeps no cached folder handle: once the session has slept about a second
+since the last time, the round's cached Windows handles are dropped and every later use
+resolves its folder again (no-follow walk, spelling check), so only the folders of files
+open for a copy (and those a running scan holds) stay locked against renaming.
 A stop lifts the pacing; priority stays. A hostile peer can ignore its limits; the
 Windows side's hold regardless. Memory has no limit: it grows with entries, bounded by
 `max-entries`, and with `workers`.
