@@ -390,7 +390,7 @@ impl Disk for FileDisk {
 }
 
 /// Replaces `path` atomically: a temporary file, written and flushed, renamed over it.
-fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

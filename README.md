@@ -143,7 +143,9 @@ Use `jumelle sync --wsl '~/app'` for one pass, or
 pass the same `--distro Ubuntu` to `install-peer` and `watch`.
 
 A config file is optional. Run `jumelle init` if you want to save the folder pair or
-customize sync settings. For Git checkouts, add `.jumelle/` to `.gitignore`.
+customize sync settings. For Git checkouts, add `.jumelle/` to `.gitignore`, or set
+`store-dir` to keep the Windows side's `.jumelle` out of the folder
+([many repositories in one folder](#many-repositories-in-one-folder)).
 
 **Upgrading from 0.3:** stop anything running Jumelle, replace `jumelle.exe`; the peer can
 stay (same protocol). `sync --json` now writes sides as `"windows"`/`"wsl"`: update
@@ -231,6 +233,7 @@ ignore-file = ".jumelleignore"        # "" to disable
 hash-cache = true                     # keep Windows file hashes between runs (see below)
 conflicts = "alpha-wins"              # or "beta-wins", "freeze"; or the table below
 mass-delete = { count = 1000, fraction = 0.2 }   # deletions (and, on Windows, replaced files) per side held without approval
+# store-dir = "~/.jumelle-stores"     # keep the Windows side's .jumelle here, not in the folder (see below)
 
 ignore = ["node_modules/", "target/", ".venv/", "*.tmp"]
 
@@ -258,7 +261,8 @@ heartbeat = "5s"                      # status.json rewritten at least this ofte
 ```
 
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
-defaults, except `windows`, `linux`, `distro` and `ignore`.
+defaults, except `windows`, `linux`, `distro` and `ignore`. `store-dir` has no default:
+without it, the Windows side's `.jumelle` stays in the folder.
 
 ### Exclusions
 
@@ -294,6 +298,76 @@ cache file is ignored. The receiving side checks every copy against the expected
 a stale entry cannot produce a wrong file: the copy is refused and redone on the next
 pass. Turn the cache off with `--no-hash-cache` or `hash-cache = false`; deleting the
 folder is always safe.
+
+### Windows store outside the folder (`store-dir`)
+
+By default the Windows folder holds a hidden `.jumelle\` (tree identity, trash,
+conflicts). With `store-dir = "~/.jumelle-stores"` in `jumelle.toml` (config only, no
+flag), it lives in `<store-dir>\<pair>\` instead, `<pair>` being 32 hex digits, the same
+name as the pair's files in `%LOCALAPPDATA%\jumelle\state\`. A leading `~` is your
+profile; a relative path is relative to the config file. The WSL side keeps its own
+`.jumelle/`.
+
+- The store must be on the **same drive** as the Windows folder, on a **local NTFS or
+  ReFS** drive (not FAT32/exFAT, not a network share): a replaced file is moved there by
+  a rename, never copied. It must not be the folder, inside it or contain it (also
+  through a drive letter mapped with `subst`), nor be inside (or around) another
+  registered session's folder or store. Links, junctions and mount points on its path
+  are refused. All of this is checked before anything changes; `jumelle doctor` shows
+  the store and whether it is bound to the folder. Pairs that are not registered
+  (`jumelle session add`) are not compared with each other: register them all. Without
+  `store-dir`, a pair still refuses a folder that holds a registered session's store,
+  but a registry it cannot read changes nothing.
+- **Switching it on** for a folder that has a `.jumelle\` moves it there (one rename, at
+  the next sync that changes something; a dry run moves nothing). If both exist, the sync
+  stops and says which one to keep.
+- **Switching it off or changing it** is refused while the old store exists (and holds
+  something), and so are `restore` and `restore --list` for Windows: the message says
+  what to move where (switched off: rename the store folder itself to `.jumelle` in the
+  Windows folder). Other spellings of the same folder (letter case, a trailing `\`,
+  `\\?\`, an 8.3 name) are no change. `--reset-state` starts over instead (a first sync,
+  which deletes nothing; the old store stays where it is, but `restore` no longer lists
+  it).
+- The store remembers the folder's NTFS identity. A folder deleted and re-created,
+  restored from a backup or copied from another drive is refused like a changed tree
+  identity (`--reset-state` binds the store to it again, keeping the trash and conflicts).
+  A folder **renamed or moved** on the same drive is a new pair: the first sync names
+  the old store folder to rename so its identity and kept versions follow. A **second
+  pair** of the same Windows folder (another WSL folder) with the same `store-dir` is
+  told to run its first sync with `--reset-state` to get a store of its own (or, if it
+  replaces the first pair, to rename that pair's store).
+- An **emptied folder** is refused: if a full sync finds no file at all in the Windows
+  folder while files were in sync and WSL still holds some of them, nothing is deleted in
+  WSL (empty folders left behind do not count). Delete those files in WSL instead (the
+  next sync then records that both sides are empty), or run `--reset-state` to copy the
+  WSL files back; for a session the daemon runs, `jumelle run <session> --take-over
+  --reset-state`. This also refuses deleting the very last file of the folder on
+  Windows: delete it in WSL.
+- Reports then give kept Windows versions as absolute paths in the store
+  (`C:\Users\me\.jumelle-stores\5924...\trash\20261222T103354Z-e88c\src\main.rs`);
+  WSL ones, and every value without `store-dir`, stay `.jumelle/trash/...`.
+
+### Many repositories in one folder
+
+To sync a folder such as `C:\Docs` that holds many git repositories, without a Jumelle
+folder in any of them:
+
+```toml
+windows = 'C:\Docs'
+linux = "~/docs"
+store-dir = "~/.jumelle-stores"
+ignore = ["node_modules/", "target/", ".venv/"]
+```
+
+- **`.git` is never synced**, in any repository, at any depth: the WSL copy is the working
+  trees only, so `git` does not work there and commits happen on Windows. `git status` on
+  Windows shows what the WSL side changed.
+- **The repositories' `.gitignore` files are not used.** Exclusions come only from
+  `ignore`, `--ignore` and `.jumelleignore` at the top of the synced folder (gitignore
+  syntax): list build outputs and dependencies there, or they are synced.
+- With `store-dir`, nothing of Jumelle is written in `C:\Docs` (a file being received
+  appears for a moment under a `.jumelle-tmp-` name next to its final place), so the
+  repositories need no `.gitignore` entry.
 
 ## 🔄 What a sync does
 
@@ -344,7 +418,10 @@ which checks both folders again; a dry run writes nothing. Deleting both files i
 the next sync behaves like a first sync. A state written by a newer Jumelle is refused
 (exit code `2`) rather than misread.
 
-Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gitignore`):
+Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gitignore`).
+With [`store-dir`](#windows-store-outside-the-folder-store-dir), the Windows side's is
+`<store-dir>\<pair>\` instead, with the same content plus `root` (the folder's NTFS
+identity); a `.jumelle` in the Windows folder is then still never synced.
 
 - `.jumelle/id`: a random **tree identity**. If a root's identity does not match the
   saved state (the folder was replaced, restored from a backup, or the WSL distribution
@@ -418,7 +495,8 @@ treats everything the peer says as hostile:
 ## ♻️ Restore a file
 
 Every file a sync replaced or deleted, and every conflict loser, is kept on the side that
-lost it. List them:
+lost it (in its `.jumelle/`, or on Windows in the
+[`store-dir`](#windows-store-outside-the-folder-store-dir) store). List them:
 
 ```text
 > jumelle restore --list src/
@@ -591,6 +669,19 @@ figures, caveats and public sources:
 - **"the ... folder's tree identity (.jumelle/id) is missing / differs"**: one root is not the folder the
   last sync saw (replaced, restored, or the distribution was reinstalled). Check both
   folders, then run `jumelle sync --reset-state` once.
+- **"the Windows folder ... is not the folder its Jumelle store ... was made for"**,
+  **"... its Jumelle store ... does not exist"** (`store-dir`): the folder was re-created,
+  restored or copied, or the store was deleted or moved. Check the folder, then run
+  `jumelle sync --reset-state` once (it deletes nothing).
+- **"the Windows folder ... holds no synced file"** (`store-dir`): the folder was emptied.
+  Nothing was deleted in WSL. To delete everything, delete those files in WSL too; to get
+  them back, run `jumelle sync --reset-state` (a session the daemon runs:
+  `jumelle run <session> --take-over --reset-state`).
+- **"store-dir changed from ... to ..."**, **"... but store-dir is not set now"**, **"both
+  ... and ... exist"**, **"... holds the tree identity and kept versions of the Windows
+  folder ... under another pair"**, **"... is the store of another pair that syncs this
+  same Windows folder"**: the message names the folder to move or rename, or says to use
+  `--reset-state`. Nothing was changed.
 - **"another jumelle (...) is already running for this pair of folders"**: only one
   process (the daemon, a `run` or `watch`, or a command such as `sync`) may own a pair of
   folders at a time (exit code `2`). The message names the lock file and the process

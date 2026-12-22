@@ -299,7 +299,9 @@ mod tests {
         assert!(all.windows(2).all(|w| w[1] == w[0] + 1), "{all:?}");
     }
 
-    /// Every line written, in order, across the rotated files and the current one.
+    /// Every line written, in order, across the rotated files and the current one (used
+    /// by the Windows-only test below).
+    #[cfg(windows)]
     fn history(path: &Path, keep: usize) -> Vec<u64> {
         let mut all = Vec::new();
         for n in (1..=keep).rev() {

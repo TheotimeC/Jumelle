@@ -650,11 +650,13 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
     })?;
     // Nowhere the WSL side can rewrite it (the daemon checks again).
     let registry = Registry::load_default()?;
-    registry::check_placement(
+    let others = registry::placed(&registry, name);
+    registry::check_placement(name, &path, Some(&r.pair.windows_root), &others)?;
+    registry::check_stores(
         name,
-        &path,
+        r.store_dir.as_deref(),
         Some(&r.pair.windows_root),
-        &registry::placed(&registry, name),
+        &others,
     )?;
     let text = format!(
         "session {name}: {} <-> {} ({})",

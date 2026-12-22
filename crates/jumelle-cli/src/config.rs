@@ -52,7 +52,8 @@ pub struct SyncArgs {
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     /// How a file changed differently on both sides is decided. The losing version is
-    /// kept in `.jumelle/conflicts/` of its side [default: alpha-wins].
+    /// kept in the conflicts store of its side (`.jumelle/conflicts/`, or on Windows the
+    /// `store-dir` store) [default: alpha-wins].
     #[arg(long, value_enum, value_name = "POLICY")]
     pub conflicts: Option<ConflictsArg>,
     /// Forget what both folders held at the last sync: copy what each side lacks, delete
@@ -158,7 +159,8 @@ impl From<Mode> for ModeArg {
 pub enum ConflictsArg {
     /// Windows' version wins; the WSL version is kept in WSL's .jumelle/conflicts.
     AlphaWins,
-    /// WSL's version wins; the Windows version is kept in Windows' .jumelle/conflicts.
+    /// WSL's version wins; the Windows version is kept in Windows' .jumelle/conflicts (or
+    /// its store-dir store).
     BetaWins,
     /// Change nothing; report the path until one side changes it.
     Freeze,
@@ -275,6 +277,9 @@ struct Config {
     idle_timeout: Option<String>,
     /// Keep the Windows hash cache between runs (default true).
     hash_cache: Option<bool>,
+    /// Where the Windows side keeps its `.jumelle` content instead of the Windows folder
+    /// (ADR 0022): `~` is the user profile, a relative path is relative to this file.
+    store_dir: Option<String>,
     #[serde(default)]
     watch: WatchConfig,
     #[serde(default)]
@@ -319,6 +324,8 @@ pub struct Resolved {
     pub watch: WatchOptions,
     /// Where the agreed state, `status.json` and `events.jsonl` of the pair are kept.
     pub state_dir: Option<PathBuf>,
+    /// `store-dir`, resolved and checked: the Windows store outside the folder (ADR 0022).
+    pub store_dir: Option<PathBuf>,
     /// How `status.json` and `events.jsonl` are written.
     pub status: ReporterOptions,
     /// Nothing is changed, so nothing is reported in status.json either.
@@ -340,6 +347,16 @@ fn load(path: &Path) -> io::Result<Config> {
 }
 
 pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
+    resolve_with(args, true)
+}
+
+/// [`resolve`] without comparing `store-dir` with the registered sessions (used while
+/// listing them, see [`crate::registry::placed`]).
+pub(crate) fn resolve_unregistered(args: &SyncArgs) -> io::Result<Resolved> {
+    resolve_with(args, false)
+}
+
+fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
     let registered = match &args.session {
         Some(name) => {
             let registry = crate::registry::Registry::load_default()?;
@@ -458,6 +475,53 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
             "mass-delete.fraction must be between 0 and 1, not {fraction}"
         )));
     }
+    // While listing the registered sessions (`check_registry` false), a store that fails
+    // its checks still counts where it is: the comparison must not lose it.
+    let store_dir = match &config.store_dir {
+        Some(text) => {
+            let store = store_dir(text, base.as_deref(), home_dir().as_deref())?;
+            if check_registry {
+                check_store_dir(&store, &pair.windows_root)?;
+            }
+            Some(store)
+        }
+        None => None,
+    };
+    // Compared with the registered sessions: this pair's store apart from their folders,
+    // their stores apart from this pair's folder. (A registered pair run through its
+    // config file meets its own entry, which `check_store_dir` already passed.) Pairs that
+    // are not registered are never compared: nothing lists them.
+    if check_registry {
+        let except = args.session.as_deref().unwrap_or("");
+        match &store_dir {
+            Some(store) => {
+                let others = crate::registry::placed(&registry_for_stores()?, except);
+                crate::registry::check_stores(
+                    except,
+                    Some(store),
+                    Some(&pair.windows_root),
+                    &others,
+                )?;
+            }
+            // Without `store-dir`, resolving works as it did before the option: a registry
+            // that cannot be read changes nothing. Read only to keep this pair's folder
+            // apart from another pair's store, which its WSL side could otherwise write.
+            None => {
+                if let Ok(registry) = registry_for_stores() {
+                    let others = crate::registry::placed(&registry, except);
+                    if others.iter().any(|o| o.store_dir.is_some()) {
+                        crate::registry::check_stores(
+                            except,
+                            None,
+                            Some(&pair.windows_root),
+                            &others,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    options = options.windows_store(store_dir.clone());
     let state_dir = local_dir("state");
     options = options
         .mass_delete(mass.count.unwrap_or(1000), fraction)
@@ -525,6 +589,7 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
         options,
         watch,
         state_dir,
+        store_dir,
         status,
         dry_run: args.dry_run,
         json: args.json,
@@ -569,6 +634,98 @@ pub fn local_dir(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
     Some(base.join("jumelle").join(name))
+}
+
+/// The registry [`resolve`] compares `store-dir` with: the user's (none without a folder
+/// for Jumelle's files). In unit tests, the file [`TEST_REGISTRY`] names, or an empty
+/// registry: no test reads the developer's %LOCALAPPDATA%.
+fn registry_for_stores() -> Result<crate::registry::Registry, crate::registry::RegistryError> {
+    #[cfg(not(test))]
+    let loaded = crate::registry::Registry::load_default();
+    #[cfg(test)]
+    let loaded = TEST_REGISTRY.with(|file| match &*file.borrow() {
+        Some(file) => crate::registry::Registry::load(file),
+        None => Ok(crate::registry::Registry::default()),
+    });
+    match loaded {
+        Err(crate::registry::RegistryError::NoFolder) => Ok(crate::registry::Registry::default()),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The registry [`registry_for_stores`] reads in this test thread.
+    pub(crate) static TEST_REGISTRY: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The user profile, for a leading `~` in `store-dir`.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The `store-dir` of a config file whose folder is `base`: a leading `~` (alone, or
+/// followed by `/` or `\`) is the user profile `home`, a relative path is relative to
+/// `base` (the current folder without a config file), as for the other path keys.
+pub(crate) fn store_dir(
+    text: &str,
+    base: Option<&Path>,
+    home: Option<&Path>,
+) -> io::Result<PathBuf> {
+    if text.trim().is_empty() {
+        return Err(invalid("store-dir must not be empty".into()));
+    }
+    let path = match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            let home = home.ok_or_else(|| {
+                invalid("store-dir starts with ~ but the user profile folder is unknown".into())
+            })?;
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => match base {
+            Some(dir) if Path::new(text).is_relative() => dir.join(text),
+            _ => PathBuf::from(text),
+        },
+    };
+    std::path::absolute(path)
+}
+
+/// Refuses a `store-dir` the WSL side could reach or that cannot hold the Windows store:
+/// on a network share or a device path, inside the Windows folder, the folder itself, or
+/// a folder that contains it (compared on the real folders, see [`inside_folder`]). The
+/// library checks the volume, the links and the file system on opened handles.
+pub(crate) fn check_store_dir(store: &Path, windows_root: &Path) -> io::Result<()> {
+    let shown = |p: &Path| jumelle::printable(&p.display().to_string()).into_owned();
+    if crate::registry::on_share(store) {
+        return Err(invalid(format!(
+            "store-dir {} is on a network share or a device path: use a folder on the drive \
+             of the Windows folder (for example ~/.jumelle-stores)",
+            shown(store)
+        )));
+    }
+    if same_or_inside(store, windows_root) || inside_folder(windows_root, store).is_some() {
+        return Err(invalid(format!(
+            "store-dir {} must be outside the Windows folder {} and must not contain it",
+            shown(store),
+            shown(windows_root)
+        )));
+    }
+    Ok(())
+}
+
+/// True if `path` is the folder `root` or inside it, comparing the real folders (see
+/// [`inside_folder`]) and, for equality, letter case and `\\?\` aside.
+pub(crate) fn same_or_inside(path: &Path, root: &Path) -> bool {
+    let equal = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    canonical(path)
+        .zip(canonical(root))
+        .is_some_and(|(a, b)| equal(&a, &b))
+        || equal(&without_verbatim(path), &without_verbatim(root))
+        || inside_folder(path, root).is_some()
 }
 
 /// `path` relative to `root`, `/`-separated, if it is inside it. Components are compared
@@ -790,7 +947,7 @@ linux = {linux}
 # peer = "~/.local/bin/jumelle-peer"     # where `jumelle install-peer` puts it
 # transport = "stdio"                    # or "tcp"
 # mode = "two-way"                       # or "push-only", "pull-only", "paused" (SPEC 4.1)
-# conflicts = "alpha-wins"               # or "beta-wins", "freeze" (loser kept in .jumelle/conflicts)
+# conflicts = "alpha-wins"               # or "beta-wins", "freeze" (loser kept in its side's conflicts store)
 # mass-delete = { count = 1000, fraction = 0.2 }  # deletions held back above max(count, fraction)
 # durability = "durable"                 # or "fast" (skips power-loss flushes)
 # max-file-size = "2GiB"
@@ -798,7 +955,9 @@ linux = {linux}
 # workers = 8
 # idle-timeout = "120s"                  # or "none"
 # hash-cache = true                      # keep Windows file hashes between runs
-# Each folder gets a .jumelle/ folder (tree identity, trash, conflicts): list it in .gitignore.
+# Each folder gets a .jumelle/ folder (tree identity, trash, conflicts): list it in
+# .gitignore, or set store-dir to keep the Windows one outside the folder (WSL keeps its own).
+# store-dir = "~/.jumelle-stores"        # same drive as the folder, local NTFS or ReFS
 # ignore-file = ".jumelleignore"         # more patterns, at the Windows root; "" disables
 
 # Excluded from both sides (gitignore syntax).
@@ -886,7 +1045,7 @@ fn gitignore_hint(root: &Path) -> Option<String> {
         })
     });
     (!listed).then(|| {
-        "hint: this folder is a git repository: add `.jumelle/` to its .gitignore (Jumelle keeps its tree identity, trash and conflicts there, on both sides)"
+        "hint: this folder is a git repository: add `.jumelle/` to its .gitignore (Jumelle keeps its tree identity, trash and conflicts there, on both sides; `store-dir` keeps the Windows side's outside the folder)"
             .to_owned()
     })
 }
@@ -943,6 +1102,128 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn store_dir_expands_the_profile_and_follows_the_config_file() {
+        let home = std::env::temp_dir().join("jumelle-home");
+        let conf = std::env::temp_dir().join("jumelle-conf");
+        let got = |text: &str| store_dir(text, Some(&conf), Some(&home));
+        assert_eq!(got("~").unwrap(), home);
+        assert_eq!(
+            got("~/.jumelle-stores").unwrap(),
+            home.join(".jumelle-stores")
+        );
+        assert_eq!(got(r"~\stores\x").unwrap(), home.join("stores").join("x"));
+        // `~name` is not a profile: a relative path like any other.
+        assert_eq!(got("~other").unwrap(), conf.join("~other"));
+        assert_eq!(got("stores").unwrap(), conf.join("stores"));
+        let absolute = std::env::temp_dir().join("elsewhere");
+        assert_eq!(got(absolute.to_str().unwrap()).unwrap(), absolute);
+        assert!(got("").is_err() && got("  ").is_err());
+        assert!(
+            store_dir("~/x", Some(&conf), None).is_err(),
+            "no profile known"
+        );
+        // Without a config file: relative to the current folder.
+        assert_eq!(
+            store_dir("s", None, Some(&home)).unwrap(),
+            std::env::current_dir().unwrap().join("s")
+        );
+    }
+
+    #[test]
+    fn store_dir_must_be_outside_the_folder_and_local() {
+        let base = std::env::temp_dir().join(format!("jumelle-storedir-{}", std::process::id()));
+        let root = base.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(check_store_dir(&base.join("stores"), &root).is_ok());
+        for bad in [
+            root.clone(),
+            root.join("stores"),
+            root.join("a").join("b"),
+            base.clone(),
+            std::env::temp_dir(),
+        ] {
+            let e = check_store_dir(&bad, &root).unwrap_err();
+            assert!(e.to_string().contains("outside"), "{bad:?}: {e}");
+        }
+        // Another spelling of the folder: letter case, the canonical `\\?\` form.
+        let upper = PathBuf::from(root.to_string_lossy().to_uppercase()).join("s");
+        assert!(check_store_dir(&upper, &root).is_err());
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        assert!(check_store_dir(&canonical.join("s"), &root).is_err());
+        // Through a junction that leads into the folder.
+        let link = base.join("link");
+        if tests::make_dir_link(&link, &root) {
+            let e = check_store_dir(&link.join("stores"), &root).unwrap_err();
+            assert!(e.to_string().contains("outside"), "{e}");
+        }
+        #[cfg(windows)]
+        for share in [
+            r"\\server\share\stores",
+            r"\\wsl.localhost\Ubuntu\home\x",
+            r"\\?\UNC\server\share\x",
+            r"\\.\C:\x",
+        ] {
+            let e = check_store_dir(Path::new(share), &root).unwrap_err();
+            assert!(e.to_string().contains("network"), "{share}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Without `store-dir`, a registry that cannot be read changes nothing (as before the
+    /// option); with it, the comparison it needs fails. A readable registry still keeps
+    /// another pair's store out of a folder without `store-dir`.
+    #[test]
+    fn without_store_dir_the_registry_is_only_best_effort() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_REGISTRY.with(|r| *r.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: String| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let resolved = |config: &Path| {
+            resolve(&SyncArgs {
+                config: Some(config.to_owned()),
+                ..SyncArgs::default()
+            })
+        };
+        let plain = file("plain.toml", "windows = 'w'\nlinux = '~/w'\n".into());
+        let stored = file(
+            "stored.toml",
+            "windows = 'w'\nlinux = '~/w'\nstore-dir = 'stores'\n".into(),
+        );
+        let registry = tmp.path().join("sessions.json");
+        TEST_REGISTRY.with(|r| *r.borrow_mut() = Some(registry.clone()));
+        for damaged in ["{ not json", r#"{"version": 999, "sessions": []}"#] {
+            std::fs::write(&registry, damaged).unwrap();
+            assert!(resolved(&plain).is_ok(), "{damaged}");
+            assert!(resolved(&stored).is_err(), "{damaged}");
+        }
+        // A registered pair whose store is inside this pair's folder.
+        let store = tmp.path().join("w").join("stores");
+        let other = file(
+            "other.toml",
+            format!(
+                "windows = 'o'\nlinux = '~/o'\nstore-dir = {:?}\n",
+                store.display().to_string()
+            ),
+        );
+        let mut sessions = crate::registry::Registry::default();
+        sessions.add("other", other).unwrap();
+        sessions.save(&registry).unwrap();
+        let Err(e) = resolved(&plain) else {
+            panic!("refused")
+        };
+        assert!(e.to_string().contains("other"), "{e}");
+    }
+
+    #[test]
     fn template_is_valid_config() {
         let windows = r#"C:\work\it's "quoted"\app"#;
         let text = TEMPLATE
@@ -952,6 +1233,11 @@ pub(crate) mod tests {
         assert_eq!(c.windows.as_deref(), Some(Path::new(windows)));
         assert_eq!(c.linux.as_deref(), Some("~/app"));
         assert_eq!(c.ignore.len(), 7);
+        assert!(c.store_dir.is_none());
+        // The commented store-dir line, uncommented, is a valid key.
+        let on = text.replace("# store-dir = ", "store-dir = ");
+        let c: Config = toml::from_str(&on).unwrap();
+        assert_eq!(c.store_dir.as_deref(), Some("~/.jumelle-stores"));
     }
 
     #[test]

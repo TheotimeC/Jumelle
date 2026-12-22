@@ -18,8 +18,10 @@
 //! untrusted, and so is whatever it put in its own `.jumelle/`.
 //!
 //! Platform code (handle-relative opens, rename through a handle, conditional checks) is
-//! in `store/windows.rs` and `store/unix.rs`.
+//! in `store/windows.rs` and `store/unix.rs`. With `store-dir` the Windows side keeps the
+//! same layout outside its root, in `<store-dir>\<pair>\` (`store/external.rs`, ADR 0022).
 
+pub(crate) mod external;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -54,6 +56,8 @@ use std::{
 pub(crate) const META_DIR: &str = ".jumelle";
 /// Name of the tree identity file inside [`META_DIR`].
 const ID_FILE: &str = "id";
+/// Name of the root binding file of an external store (ADR 0022).
+const BINDING_FILE: &str = "root";
 /// Most alternative names tried when a displaced version's name is already taken in its
 /// batch (the same path displaced twice in one round).
 const MAX_NAME_TRIES: usize = 100;
@@ -80,8 +84,11 @@ impl Bin {
 /// The open metadata folder of one root. Cheap to share between threads: it only holds
 /// directory handles.
 pub(crate) struct Meta {
-    /// `<root>/.jumelle`
+    /// `<root>/.jumelle`, or the pair's folder in `store-dir` (ADR 0022)
     dir: Arc<Dir>,
+    /// How kept paths are reported: `None`, relative to the root (`.jumelle/...`); or the
+    /// absolute path of an external store, under which they are shown as Windows paths.
+    shown: Option<String>,
     /// `<root>/.jumelle/trash`
     trash: Arc<Dir>,
     /// `<root>/.jumelle/conflicts`
@@ -219,10 +226,17 @@ impl Meta {
             // Cosmetic: a folder that cannot be hidden is still a valid store.
             let _ = imp::hide(root, OsStr::new(META_DIR));
         }
+        Self::from_dir(dir, None)
+    }
+
+    /// The metadata folder `dir` (already opened and checked), with its `trash/` and
+    /// `conflicts/` folders created as needed. `shown`: see [`Meta::shown`].
+    pub(crate) fn from_dir(dir: Dir, shown: Option<String>) -> io::Result<Self> {
         let trash = open_or_create_dir(&dir, Bin::Trash.dir_name())?;
         let conflicts = open_or_create_dir(&dir, Bin::Conflicts.dir_name())?;
         Ok(Self {
             dir: Arc::new(dir),
+            shown,
             trash: Arc::new(trash),
             conflicts: Arc::new(conflicts),
         })
@@ -333,12 +347,7 @@ impl Meta {
             }
         };
         let (outcome, leaf) = imp::displace(&dir, name, expected, &dest, &candidate)?;
-        let mut to = format!("{META_DIR}/{}/{}/", bin.dir_name(), batch.name);
-        if !parent.is_empty() {
-            to.push_str(parent);
-            to.push('/');
-        }
-        to.push_str(&leaf);
+        let to = kept_path(self.shown.as_deref(), bin, &batch.name, parent, &leaf);
         Ok(match outcome {
             Outcome::Moved => Displaced::Moved { to },
             Outcome::Unexpected => Displaced::Unexpected { to },
@@ -404,6 +413,25 @@ impl Meta {
         stats.kept_bytes = total;
         Ok(stats)
     }
+}
+
+/// Where a version displaced into `<bin>/<batch>/<parent>/<leaf>` is reported to be:
+/// `.jumelle/<bin>/<batch>/<path>` relative to the root (`shown` is `None`), or, in an
+/// external store at `shown`, the absolute Windows path `<shown>\<bin>\<batch>\<path>`
+/// with backslashes (ADR 0022). The two never look alike: one is relative and starts with
+/// `.jumelle/`, the other is absolute.
+fn kept_path(shown: Option<&str>, bin: Bin, batch: &str, parent: &str, leaf: &str) -> String {
+    let (base, sep) = match shown {
+        None => (META_DIR, '/'),
+        Some(base) => (base, '\\'),
+    };
+    let mut to = format!("{base}{sep}{}{sep}{batch}{sep}", bin.dir_name());
+    for part in parent.split('/').filter(|p| !p.is_empty()) {
+        to.push_str(part);
+        to.push(sep);
+    }
+    to.push_str(leaf);
+    to
 }
 
 /// Reads `id` in the metadata folder `dir`. See [`Meta::identity`].
@@ -513,16 +541,28 @@ pub(crate) struct Kept {
 /// entries, entries outside a batch folder and names that are not valid tree paths are
 /// left out. More than `limit` versions is an error (give a narrower prefix).
 pub(crate) fn list_kept(tree: &Tree, prefix: Option<&str>, limit: usize) -> io::Result<Vec<Kept>> {
+    let meta = match open_dir_checked(tree.root(), META_DIR) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    list_kept_in(meta, prefix, limit)
+}
+
+/// [`list_kept`] in the metadata folder `meta` (`None`: there is none, nothing is kept).
+pub(crate) fn list_kept_in(
+    meta: Option<Dir>,
+    prefix: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<Kept>> {
     let prefix = match prefix {
         Some(p) => Some(
             TreePath::parse(p.as_bytes(), MAX_PATH).map_err(|e| invalid(format!("{p:?}: {e}")))?,
         ),
         None => None,
     };
-    let meta = match open_dir_checked(tree.root(), META_DIR) {
-        Ok(dir) => Arc::new(dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+    let Some(meta) = meta.map(Arc::new) else {
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for bin in [Bin::Trash, Bin::Conflicts] {
@@ -686,6 +726,31 @@ pub(crate) fn restore_kept(
     to: &str,
     durability: Durability,
 ) -> Result<Restored, RestoreError> {
+    let meta = match open_dir_checked(tree.root(), META_DIR) {
+        Ok(dir) => Some(dir),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(RestoreError::Io(e)),
+    };
+    restore_kept_from(meta, tree, bin, batch, path, to, durability)
+}
+
+/// [`restore_kept`] from the metadata folder `meta` (`None`: there is none).
+pub(crate) fn restore_kept_from(
+    meta: Option<Dir>,
+    tree: &Tree,
+    bin: Bin,
+    batch: &str,
+    path: &str,
+    to: &str,
+    durability: Durability,
+) -> Result<Restored, RestoreError> {
     if parse_batch_name(batch).is_none() {
         return Err(RestoreError::Io(invalid(format!(
             "{batch:?} is not a batch name"
@@ -699,7 +764,7 @@ pub(crate) fn restore_kept(
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => RestoreError::NotFound,
         _ => RestoreError::Io(e),
     };
-    let mut dir = open_dir_checked(tree.root(), META_DIR).map_err(missing)?;
+    let mut dir = meta.ok_or(RestoreError::NotFound)?;
     let (parent, name) = src.split_parent();
     let components = [bin.dir_name(), batch]
         .into_iter()

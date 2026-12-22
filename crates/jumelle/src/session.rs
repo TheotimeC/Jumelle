@@ -30,7 +30,9 @@ use crate::{
     },
     state::{FileDisk, PROGRESS_BATCH, Saved, StateStore, TreeId, lock_file, pair_key, state_file},
     store::{
-        self, Bin, META_DIR, Meta, RestoreError, Restored, list_kept, restore_kept, utc_stamp,
+        self, Bin, META_DIR, Meta, RestoreError, Restored,
+        external::{self, External},
+        list_kept, list_kept_in, restore_kept, restore_kept_from, utc_stamp,
     },
     transfer::{Outcome, parse, receive_files, send_files},
     transport::Link,
@@ -68,6 +70,11 @@ pub struct Session {
     state_key: Vec<u8>,
     /// Where the agreed state is saved, if anywhere.
     state_file: Option<PathBuf>,
+    /// The Windows side's metadata folder outside the root (`store-dir`, ADR 0022).
+    external: Option<External>,
+    /// The `store-dir` this pair's state last recorded (`<pair>.store`), read when the
+    /// session opens: a run without it, or with another one, must not start over unseen.
+    recorded_store: Option<StoreRecord>,
     /// The snapshot and journal at `state_file`.
     store: Option<StateStore<FileDisk>>,
     /// Rounds a crash interrupted, recovered by the next full round.
@@ -181,6 +188,11 @@ impl Session {
             }
             None => (None, None, Vec::new()),
         };
+        let recorded_store = state_file.as_deref().and_then(read_store_record);
+        let external = options
+            .windows_store
+            .clone()
+            .map(|base| External::new(base, &state_key));
         let (decisions, decisions_dirty) = match &mut store {
             Some(store) => store.load_decisions(saved.is_some())?,
             None => (Decisions::default(), false),
@@ -196,6 +208,8 @@ impl Session {
             root,
             state_key,
             state_file,
+            external,
+            recorded_store,
             store,
             open_lots,
             lock,
@@ -257,6 +271,10 @@ impl Session {
     /// Replaces the options for the next rounds. The agreed state stays as it is (a new
     /// [`SyncOptions::reset_state`] only applies to a new session).
     pub fn set_options(&mut self, options: SyncOptions) {
+        self.external = options
+            .windows_store
+            .clone()
+            .map(|base| External::new(base, &self.state_key));
         self.cache_file = options
             .hash_cache_dir
             .as_deref()
@@ -269,6 +287,7 @@ impl Session {
             self.store = None;
             self.state_file = file;
             self.decisions_dirty = true;
+            self.recorded_store = self.state_file.as_deref().and_then(read_store_record);
         }
         let wanted = self.state_file.as_deref().map(lock_file);
         if wanted.as_deref() != self.lock.as_ref().map(PairLock::path) {
@@ -642,11 +661,21 @@ impl Session {
         if let Some(p) = &prefix {
             parse(p)?;
         }
+        if side != Some(Side::Wsl) {
+            // Kept versions left in a store this run no longer uses: say where, as a
+            // round does (nothing was sent, the session stays usable).
+            self.check_store_record()?;
+        }
         self.guarded(|s| {
             let limit = s.options.max_entries;
             let mut all = Vec::new();
             if side != Some(Side::Wsl) {
-                let kept = list_kept(&s.tree, prefix.as_deref(), limit);
+                let kept = match &s.external {
+                    None => list_kept(&s.tree, prefix.as_deref(), limit),
+                    Some(ext) => external::current(&s.tree, &s.root, ext).and_then(|found| {
+                        list_kept_in(found.map(|(dir, _)| dir), prefix.as_deref(), limit)
+                    }),
+                };
                 s.tree.reset();
                 for k in kept? {
                     all.push(preserved(
@@ -709,6 +738,9 @@ impl Session {
         if store::parse_batch_name(&id.batch).is_none() {
             return Err(invalid(format!("{:?} is not a batch name", id.batch)));
         }
+        if side == Side::Windows {
+            self.check_store_record()?;
+        }
         self.guarded(|s| {
             let reply = match side {
                 Side::Windows => {
@@ -716,8 +748,22 @@ impl Session {
                         PreservedStore::Trash => Bin::Trash,
                         PreservedStore::Conflicts => Bin::Conflicts,
                     };
-                    let done =
-                        restore_kept(&s.tree, bin, &id.batch, &id.path, &to, s.options.durability);
+                    let durability = s.options.durability;
+                    let done = match &s.external {
+                        None => restore_kept(&s.tree, bin, &id.batch, &id.path, &to, durability),
+                        Some(ext) => match external::current(&s.tree, &s.root, ext) {
+                            Ok(found) => restore_kept_from(
+                                found.map(|(dir, _)| dir),
+                                &s.tree,
+                                bin,
+                                &id.batch,
+                                &id.path,
+                                &to,
+                                durability,
+                            ),
+                            Err(e) => Err(RestoreError::Io(e)),
+                        },
+                    };
                     s.tree.reset();
                     match done {
                         Ok(Restored::Copied(bytes)) => RestoreReply::Restored(bytes),
@@ -836,10 +882,22 @@ impl Session {
                 check_identity(
                     saved.as_ref(),
                     windows_id,
+                    &self.windows_marker(),
                     &remote.identity,
                     options.dry_run,
                 )
                 .map(|ids| (meta, ids))
+            })
+            .and_then(|found| {
+                self.check_not_emptied(
+                    saved.as_ref(),
+                    &local.files,
+                    &remote.files,
+                    !local.skipped.is_empty(),
+                    scope,
+                    scan_cfg.ignore.as_ref(),
+                )?;
+                Ok(found)
             });
         let (meta, ids) = match ids {
             Ok(found) => found,
@@ -1182,12 +1240,69 @@ impl Session {
     }
 
     /// Opens the Windows folder's metadata folder and reads its tree identity, creating it
-    /// on a first sync. A dry run creates nothing.
+    /// on a first sync. A dry run creates nothing. With `store-dir`, the external store
+    /// (ADR 0022): see [`external::open`].
     fn local_identity(
-        &self,
+        &mut self,
         first: bool,
         dry_run: bool,
     ) -> io::Result<(Option<Meta>, Option<TreeId>)> {
+        self.check_store_record()?;
+        if let Some(ext) = self.external.clone() {
+            let ask = external::Ask {
+                first,
+                dry_run,
+                may_migrate: self.lock.is_some(),
+                reset: self.options.reset_state,
+            };
+            let record = self.state_file.as_deref().map(store_record_file);
+            let wanted = StoreRecord {
+                base: ext.base.clone(),
+                root: Some(self.root.clone()),
+            };
+            let recorded = &mut self.recorded_store;
+            let mut note_store = || match &record {
+                Some(file) if recorded.as_ref() != Some(&wanted) => {
+                    write_store_record(file, Some(&wanted))?;
+                    *recorded = Some(wanted.clone());
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            // Another pair's store in the same store-dir whose record names this folder.
+            let (state_file, root) = (&self.state_file, &self.root);
+            let same_folder = |name: &str| {
+                state_file.as_deref().is_some_and(|file| {
+                    let other = file.with_file_name(format!("{name}.state"));
+                    (read_store_record(&other).and_then(|r| r.root))
+                        .is_some_and(|other| same_path(&other, root))
+                })
+            };
+            let opened = external::open(
+                &self.tree,
+                &self.root,
+                &ext,
+                ask,
+                &mut note_store,
+                &same_folder,
+            )?;
+            if !dry_run {
+                note_store()?;
+            }
+            if let Some(note) = &opened.note {
+                trace!("controller", "Windows store: {note}");
+            }
+            return Ok((opened.meta, opened.id));
+        }
+        if !dry_run
+            && self.recorded_store.is_some()
+            && let Some(file) = self.state_file.as_deref().map(store_record_file)
+        {
+            // Back to `.jumelle` in the folder (allowed only after `--reset-state`, or with
+            // the old store gone): the record is out of date.
+            write_store_record(&file, None)?;
+            self.recorded_store = None;
+        }
         let context =
             |e: io::Error| io::Error::new(e.kind(), format!("Windows folder: {META_DIR}: {e}"));
         if dry_run {
@@ -1200,6 +1315,119 @@ impl Session {
             meta.identity().map_err(context)?
         };
         Ok((Some(meta), id))
+    }
+
+    /// Where the Windows side's tree identity is, for messages.
+    fn windows_marker(&self) -> String {
+        match &self.external {
+            None => format!("{META_DIR}/id"),
+            Some(ext) => ext.folder().join("id").display().to_string(),
+        }
+    }
+
+    /// Refuses a run whose `store-dir` differs from the one this pair's state recorded
+    /// (`<pair>.store`) while that store still exists: switching the option off or moving
+    /// it is never guessed (ADR 0022). `--reset-state` goes ahead (the old store and its
+    /// kept versions are left where they are).
+    fn check_store_record(&self) -> io::Result<()> {
+        let Some(recorded) = self.recorded_store.as_ref().map(|r| &r.base) else {
+            return Ok(());
+        };
+        if self.options.reset_state {
+            return Ok(());
+        }
+        let now = self.external.as_ref().map(|e| e.base.as_path());
+        if now.is_some_and(|now| same_path(now, recorded)) {
+            return Ok(());
+        }
+        let old = External::new(recorded.clone(), &self.state_key);
+        if !external::holds_anything(&old.folder()) {
+            // Moved or deleted since, or emptied (its content moved): nothing to point at.
+            return Ok(());
+        }
+        let folder = old.folder();
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            match now {
+                None => format!(
+                    "the tree identity and kept versions of the Windows folder are in {} \
+                     (store-dir was {}), but store-dir is not set now. Set store-dir back, or \
+                     move the folder {} itself to {} (a rename, on the same drive), or run \
+                     again with --reset-state (a first sync, which deletes nothing; the kept \
+                     versions stay in {}). Nothing was changed",
+                    folder.display(),
+                    recorded.display(),
+                    folder.display(),
+                    self.root.join(META_DIR).display(),
+                    folder.display()
+                ),
+                Some(now) => format!(
+                    "store-dir changed from {} to {}: the tree identity and kept versions of \
+                     the Windows folder are in {}. Move that folder to {} (same drive), or set \
+                     store-dir back, or run again with --reset-state (a first sync, which \
+                     deletes nothing; the kept versions stay in {}). Nothing was changed",
+                    recorded.display(),
+                    now.display(),
+                    folder.display(),
+                    External::new(now.to_path_buf(), &self.state_key)
+                        .folder()
+                        .display(),
+                    folder.display()
+                ),
+            },
+        ))
+    }
+
+    /// With `store-dir`, refuses a round after which the Windows folder would hold no
+    /// synced file while the agreed state lists files (ADR 0022): emptying a folder keeps
+    /// its NTFS identity, so the binding alone would read it as "everything was deleted",
+    /// and the mass-change guard does not hold back the deletions of a small tree.
+    /// (Without `store-dir`, a wiped folder loses its `.jumelle/id` and the identity
+    /// check refuses it.) The files counted: those the scan found, plus, in a round
+    /// limited to a scope, the agreed files outside it (left as they are); agreed files
+    /// excluded now do not count. Empty folders left behind count as nothing. A scan that
+    /// could not read something proceeds (it holds those paths at their agreed state).
+    /// So does a round where WSL holds none of the agreed files either: both sides were
+    /// emptied (the remedy the refusal names), so the round only records it.
+    fn check_not_emptied(
+        &self,
+        saved: Option<&Saved>,
+        scanned: &Manifest,
+        wsl: &Manifest,
+        unreadable: bool,
+        scope: Option<&Scope>,
+        ignore: Option<&ignore::gitignore::Gitignore>,
+    ) -> io::Result<()> {
+        let Some(saved) = saved else {
+            return Ok(());
+        };
+        if self.external.is_none() || unreadable || !scanned.is_empty() {
+            return Ok(());
+        }
+        let synced =
+            |path: &&String| !ignore.is_some_and(|gi| crate::scope::is_ignored(gi, path, false));
+        let outside = |path: &String| scope.is_some_and(|s| !s.covers(path));
+        let (count, kept, in_wsl) =
+            (saved.agreed.files.keys().filter(synced)).fold((0, 0, 0), |(n, k, w), p| {
+                let on_wsl = usize::from(wsl.contains_key(p));
+                (n + 1, k + usize::from(outside(p)), w + on_wsl)
+            });
+        if count == 0 || kept > 0 || in_wsl == 0 {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the Windows folder {} holds no synced file, but {count} file(s) were in sync \
+                 at the last sync, {in_wsl} of them still in WSL: an emptied folder is not \
+                 treated as deleting everything, and nothing was changed. If you emptied it \
+                 on purpose, delete the files in WSL instead (the next round then records \
+                 that both sides are empty), or run again with --reset-state to copy the WSL \
+                 files back (a first sync, which deletes nothing; for a session the daemon \
+                 runs: `jumelle run <session> --take-over --reset-state`)",
+                self.root.display(),
+            ),
+        ))
     }
 
     /// Ends a round that applies nothing (a dry run, or a round refused after the scans):
@@ -1803,6 +2031,70 @@ fn folder_key(local_root: &Path, pair: Option<(&str, &str)>) -> io::Result<(Path
     Ok((root, key))
 }
 
+/// The file that records a pair's `store-dir`: next to its state, `.store` extension.
+fn store_record_file(state: &Path) -> PathBuf {
+    state.with_extension("store")
+}
+
+/// First line of `<pair>.store`.
+const STORE_RECORD: &str = "jumelle-store 1";
+
+/// What `<pair>.store` records: the pair's `store-dir`, then the Windows folder it was
+/// used for (absent from records written before the folder was recorded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreRecord {
+    base: PathBuf,
+    root: Option<PathBuf>,
+}
+
+/// The record next to the state file `state`, if any (a file that does not read as a
+/// record counts as none; a third line that is not an absolute path, as no folder).
+fn read_store_record(state: &Path) -> Option<StoreRecord> {
+    let bytes = std::fs::read(store_record_file(state)).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    (lines.next()? == STORE_RECORD).then_some(())?;
+    let base = PathBuf::from(lines.next()?);
+    let root = lines.next().map(PathBuf::from).filter(|p| p.is_absolute());
+    base.is_absolute().then_some(StoreRecord { base, root })
+}
+
+/// Writes the pair's record (written and flushed, then renamed over the old one), or
+/// removes it (`None`).
+fn write_store_record(file: &Path, record: Option<&StoreRecord>) -> io::Result<()> {
+    match record {
+        Some(record) => {
+            let mut text = format!("{STORE_RECORD}\n{}\n", record.base.display());
+            if let Some(root) = &record.root {
+                text.push_str(&format!("{}\n", root.display()));
+            }
+            crate::state::replace_file(file, text.as_bytes())
+        }
+        None => match std::fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Two spellings of one absolute folder (Windows paths): the same real path when both
+/// exist (8.3 names, `\\?\`, letter case and trailing separators resolved), otherwise
+/// the same text once `\\?\` and trailing separators are dropped, ignoring case.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return plain_path(&a) == plain_path(&b);
+    }
+    plain_path(a) == plain_path(b)
+}
+
+/// `path` as comparable text: no `\\?\` prefix, `\` separators, no trailing one,
+/// lower case.
+fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.trim_end_matches('\\').to_lowercase()
+}
+
 /// What waits for the user on a folder pair, read from its saved state without connecting
 /// and without the pair lock (the files are replaced atomically, so a running `watch` is
 /// no obstacle). Nothing is written. Empty without [`SyncOptions::state_dir`].
@@ -1856,6 +2148,62 @@ fn cache_file(dir: &Path, root: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Two pairs syncing one Windows folder to two WSL folders, with one `store-dir`. The
+    /// second pair's first sync cannot tell a second pair from a pair whose Linux folder
+    /// changed: refused, with advice right for both (never "rename the first pair's
+    /// store", which would take it from that pair). As told, `--reset-state` gives it a
+    /// store of its own (ADR 0022).
+    #[cfg(windows)]
+    #[test]
+    fn two_pairs_of_one_windows_folder_each_keep_their_own_store() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (local, stores, state) = (
+            tmp.path().join("w"),
+            tmp.path().join("stores"),
+            tmp.path().join("state"),
+        );
+        fs::create_dir_all(&local)?;
+        let connect_with = |linux: &str, reset: bool| -> io::Result<Session> {
+            let remote = tmp.path().join(linux);
+            fs::create_dir_all(&remote)?;
+            let (from_peer, to_controller) = io::pipe()?;
+            let (from_controller, to_peer) = io::pipe()?;
+            std::thread::spawn(move || crate::serve(&remote, from_controller, to_controller));
+            let options = SyncOptions::default()
+                .state_dir(Some(state.clone()))
+                .hash_cache_dir(None)
+                .windows_store(Some(stores.clone()))
+                .reset_state(reset);
+            let (input, output) = (Box::new(from_peer), Box::new(to_peer));
+            Session::open(&local, input, output, options, None, Some((linux, "test")))
+        };
+        let connect = |linux: &str| connect_with(linux, false);
+        fs::write(local.join("a"), "a")?;
+        connect("one")?.sync()?;
+        let first = fs::read_dir(&stores)?.next().unwrap()?.path();
+        let e = connect("two")?.sync().unwrap_err().to_string();
+        let advice = format!("that pair keeps {}", first.display());
+        assert!(e.contains(&advice) && e.contains("--reset-state"), "{e}");
+        assert_eq!(fs::read_dir(&stores)?.count(), 1, "nothing created");
+        let r = connect_with("two", true)?.sync()?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert!(connect("two")?.sync()?.is_converged());
+        let mut found: Vec<_> = fs::read_dir(&stores)?.map(|e| e.unwrap().path()).collect();
+        found.sort();
+        assert_eq!(found.len(), 2, "{found:?}");
+        let ids: Vec<_> = found
+            .iter()
+            .map(|f| fs::read(f.join("id")).unwrap())
+            .collect();
+        assert_ne!(ids[0], ids[1], "each pair its own identity");
+        // Each keeps its own versions.
+        fs::write(tmp.path().join("one").join("a"), "one's edit")?;
+        assert_eq!(connect("one")?.sync()?.to_windows, 1);
+        assert!(connect("two")?.sync()?.is_converged());
+        assert_eq!(fs::read(tmp.path().join("two").join("a"))?, b"one's edit");
+        Ok(())
+    }
 
     /// `n` conflicts decided by a policy, the Windows version kept each time.
     fn decided(n: usize) -> (crate::reconcile::Actions, SyncReport, View) {

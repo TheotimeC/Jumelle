@@ -49,7 +49,8 @@
 //!   [`SyncReport::resolved`]). A round deleting many files on one side, or replacing
 //!   many Windows files, is held back ([`SkipReason::MassDeletion`],
 //!   [`SkipReason::MassOverwrite`]), and a root whose tree identity (`.jumelle/id`) does
-//!   not match the saved state stops the round with an error.
+//!   not match the saved state stops the round with an error. On Windows,
+//!   [`SyncOptions::windows_store`] moves `.jumelle` out of the folder (ADR 0022).
 //! * Without an agreed state (first sync), files present on one side are copied, different
 //!   contents are reported as conflicts and nothing is deleted.
 //! * Anything that cannot be synced (links, special files, names Windows forbids, files

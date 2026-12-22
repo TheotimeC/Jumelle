@@ -479,8 +479,8 @@ pub enum Event {
         resolution: Resolution,
         /// The side whose version both folders now hold (resolved only).
         winner: Option<Side>,
-        /// Where the losing version is kept, relative to the losing side's folder
-        /// (resolved only).
+        /// Where the losing version is kept, relative to the losing side's folder, or
+        /// for Windows with `store-dir` the absolute path in its store (resolved only).
         kept: Option<String>,
     },
     /// A path became blocked (held changes are reported by `mass-deletion-held`).

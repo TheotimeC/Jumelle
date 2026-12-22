@@ -180,7 +180,8 @@ pub struct Resolved {
     /// The side whose version both folders now hold.
     pub winner: Side,
     /// Where the losing version is kept, relative to the losing side's folder
-    /// (`.jumelle/conflicts/<batch>/<path>`). Empty in a dry run.
+    /// (`.jumelle/conflicts/<batch>/<path>`); for Windows with `store-dir` (ADR 0022), the
+    /// absolute Windows path in the external store. Empty in a dry run.
     pub kept: String,
 }
 
@@ -192,7 +193,8 @@ pub struct Deleted {
     /// The side where the sync deleted it.
     pub side: Side,
     /// Where the deleted version is kept, relative to that side's folder
-    /// (`.jumelle/trash/<batch>/<path>`). Empty in a dry run.
+    /// (`.jumelle/trash/<batch>/<path>`); for Windows with `store-dir` (ADR 0022), the
+    /// absolute Windows path in the external store. Empty in a dry run.
     pub kept: String,
 }
 

@@ -626,6 +626,13 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
     } else {
         c.fail(&format!("{} is not a folder", windows.display()));
     }
+    if let Some(store) = &r.store_dir {
+        // Read-only: the volume, links and file system of store-dir (ADR 0022).
+        match r.pair.check_windows_store(store) {
+            Ok(text) => c.ok(&format!("Windows store {text}")),
+            Err(e) => c.fail(&format!("store-dir: {e}")),
+        }
+    }
     let script =
         format!(r#"{EXPAND}; test -e "$p" || exit 3; test -d "$p" || exit 4; stat -f -c %T "$p""#);
     match wsl(&distro)

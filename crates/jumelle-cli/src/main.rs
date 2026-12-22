@@ -95,7 +95,8 @@ enum Command {
     /// Check WSL, the peer and both folders, and explain what is wrong.
     Doctor(SyncArgs),
     /// List the versions a sync deleted or replaced (kept in .jumelle/trash and
-    /// .jumelle/conflicts on each side), or put one back without replacing anything. A
+    /// .jumelle/conflicts on each side, or on Windows in the store-dir store), or put one
+    /// back without replacing anything. A
     /// restored file is copied to the other side by the next sync.
     ///
     /// Examples: `jumelle restore --list`, `jumelle restore --list src/`,
@@ -566,6 +567,12 @@ fn on_watch_event(
     }
 }
 
+/// True if every kept location is in a `.jumelle` folder of a synced folder (always,
+/// unless the Windows side keeps its versions in a `store-dir` store).
+fn in_folders<'a>(mut kept: impl Iterator<Item = &'a str>) -> bool {
+    kept.all(|k| k.is_empty() || k.starts_with(".jumelle/"))
+}
+
 pub fn print_report(report: &SyncReport, r: Output) {
     if r.json {
         println!("{}", config::report_json(report));
@@ -579,8 +586,11 @@ pub fn print_report(report: &SyncReport, r: Output) {
     if !report.deleted.is_empty() {
         let verb = if report.dry_run {
             "would delete"
-        } else {
+        } else if in_folders(report.deleted.iter().map(|d| d.kept.as_str())) {
             "deleted (kept in .jumelle/trash)"
+        } else {
+            // With store-dir (ADR 0022), Windows keeps them outside the folder.
+            "deleted (kept in the trash of their side, as shown)"
         };
         println!("{verb}:");
         for d in report.deleted.iter().take(limit) {
@@ -604,8 +614,10 @@ pub fn print_report(report: &SyncReport, r: Output) {
     if !report.resolved.is_empty() {
         let verb = if report.dry_run {
             "conflicts that would be resolved"
-        } else {
+        } else if in_folders(report.resolved.iter().map(|c| c.kept.as_str())) {
             "conflicts resolved (losing version kept in .jumelle/conflicts)"
+        } else {
+            "conflicts resolved (losing version kept in the conflicts store of its side, as shown)"
         };
         println!("{verb}:");
         for c in report.resolved.iter().take(limit) {
@@ -648,6 +660,21 @@ fn more(total: usize, shown: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_headings_follow_where_versions_are_kept() {
+        assert!(in_folders([".jumelle/trash/b/x", ""].into_iter()));
+        assert!(!in_folders(
+            [".jumelle/trash/b/x", r"C:\stores\0a\trash\b\x"].into_iter()
+        ));
+    }
+
+    /// The daemon form of `--reset-state` that the refusal of an emptied folder names.
+    #[test]
+    fn the_reset_of_a_daemon_session_parses() {
+        let argv = ["jumelle", "run", "docs", "--take-over", "--reset-state"];
+        assert!(Cli::try_parse_from(argv).is_ok());
+    }
 
     #[test]
     fn hosted_pair_messages_name_only_flags_that_exist() {

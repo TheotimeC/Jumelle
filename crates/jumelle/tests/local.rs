@@ -2032,15 +2032,17 @@ mod unix {
     }
 }
 
-/// Set in the child process of the crash loop: `<windows root>|<wsl root>|<state dir>`.
+/// Set in the child process of the crash loop: `<windows root>|<wsl root>|<state dir>|
+/// <Windows store dir, or empty>`.
 const CRASH_CHILD: &str = "JUMELLE_CRASH_LOOP_CHILD";
 
 /// The options of every sync of the crash loop: a saved state and hash cache, like the
 /// CLI; deletions are not held back (the guard is not what this tests).
-fn crash_loop_options(state: &Path) -> SyncOptions {
+fn crash_loop_options(state: &Path, store: Option<&Path>) -> SyncOptions {
     SyncOptions::default()
         .state_dir(Some(state.to_path_buf()))
         .hash_cache_dir(Some(state.to_path_buf()))
+        .windows_store(store.map(Path::to_path_buf))
         .allow_mass_delete(true)
 }
 
@@ -2053,7 +2055,7 @@ fn crash_loop_child() -> io::Result<()> {
         return Ok(());
     };
     let parts: Vec<&str> = spec.split('|').collect();
-    let [local, remote, state] = parts[..] else {
+    let [local, remote, state, store] = parts[..] else {
         panic!("bad {CRASH_CHILD}: {spec}");
     };
     let pair = Pair {
@@ -2061,7 +2063,8 @@ fn crash_loop_child() -> io::Result<()> {
         local: local.into(),
         remote: remote.into(),
     };
-    pair.sync(crash_loop_options(Path::new(state)))?;
+    let store = (!store.is_empty()).then(|| Path::new(store));
+    pair.sync(crash_loop_options(Path::new(state), store))?;
     Ok(())
 }
 
@@ -2160,6 +2163,18 @@ fn versions_below(root: &Path, out: &mut std::collections::BTreeSet<u64>) {
 /// `JUMELLE_CRASH_LOOP_ITERATIONS` (default 40) and `JUMELLE_CRASH_LOOP_SEED` (default 1).
 #[test]
 fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()> {
+    crash_loop(false)
+}
+
+/// The crash loop with the Windows side's store outside its folder (`store-dir`,
+/// ADR 0022): its kept versions are found there.
+#[cfg(windows)]
+#[test]
+fn a_sync_killed_at_random_points_loses_nothing_with_an_external_windows_store() -> io::Result<()> {
+    crash_loop(true)
+}
+
+fn crash_loop(external: bool) -> io::Result<()> {
     use std::{
         collections::BTreeSet,
         process::{Command, Stdio},
@@ -2177,6 +2192,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
     let p = Pair::new();
     let base = p._tmp.path();
     let (state, aside) = (base.join("state"), base.join("aside"));
+    let store = external.then(|| base.join("stores"));
     fs::create_dir(&aside)?;
     let written: std::cell::RefCell<BTreeSet<u64>> = Default::default();
     let write_new = |rng: &mut Lcg, path: &Path| -> io::Result<u64> {
@@ -2218,10 +2234,14 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
 
     let exe = std::env::current_exe()?;
     let spec = format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         p.local.display(),
         p.remote.display(),
-        state.display()
+        state.display(),
+        store
+            .as_deref()
+            .map(|s| s.display().to_string())
+            .unwrap_or_default()
     );
     let mut typical = Duration::from_millis(300);
     let (mut killed, mut finished) = (0, 0);
@@ -2380,7 +2400,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
             }
         }
         let mut found = BTreeSet::new();
-        for root in [&p.local, &p.remote, &aside] {
+        for root in [&p.local, &p.remote, &aside].into_iter().chain(&store) {
             versions_below(root, &mut found);
         }
         if completed {
@@ -2435,7 +2455,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
         let lost: Vec<u64> = written.borrow().difference(&found).copied().collect();
         if !lost.is_empty() {
             let mut found_in = Vec::new();
-            for root in [&p.local, &p.remote, &aside] {
+            for root in [&p.local, &p.remote, &aside].into_iter().chain(&store) {
                 find_version(root, &lost, &mut found_in);
             }
             let trace = String::from_utf8_lossy(&last_trace);
@@ -2459,7 +2479,7 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
     );
 
     // No more kills: two syncs converge, a third does nothing.
-    let options = crash_loop_options(&state);
+    let options = crash_loop_options(&state, store.as_deref());
     p.sync(options.clone())?;
     let second = p.sync(options.clone())?;
     assert!(second.skipped.is_empty(), "{:?}", second.skipped);
@@ -2499,13 +2519,19 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
         "a third sync still acts: {third:?}"
     );
     let mut found = BTreeSet::new();
-    for root in [&p.local, &p.remote, &aside] {
+    for root in [&p.local, &p.remote, &aside].into_iter().chain(&store) {
         versions_below(root, &mut found);
     }
     assert!(
         written.borrow().is_subset(&found),
         "versions lost after convergence"
     );
+    if external {
+        assert!(
+            !p.local.join(".jumelle").exists(),
+            "an external store leaves nothing in the Windows folder"
+        );
+    }
     Ok(())
 }
 
@@ -2775,6 +2801,841 @@ mod reported {
         let blocked = of_kind(&events, "blocked");
         assert_eq!(blocked.len(), 3);
         assert!(blocked.iter().all(|e| e["reason"] == "InvalidName"));
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The Windows store outside the folder (`store-dir`, ADR 0022). NTFS only.
+// ---------------------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod external_store {
+    use super::*;
+
+    /// A pair whose Windows side keeps its metadata in `<tmp>/stores`, with a saved state
+    /// in `<tmp>/state` (as the CLI does).
+    struct Ext {
+        p: Pair,
+        stores: PathBuf,
+        state: PathBuf,
+    }
+
+    impl Ext {
+        fn new() -> Self {
+            let p = Pair::new();
+            let stores = p._tmp.path().join("stores");
+            let state = p._tmp.path().join("state");
+            Self { p, stores, state }
+        }
+
+        fn options(&self) -> SyncOptions {
+            SyncOptions::default()
+                .state_dir(Some(self.state.clone()))
+                .windows_store(Some(self.stores.clone()))
+        }
+
+        fn in_root(&self) -> SyncOptions {
+            SyncOptions::default().state_dir(Some(self.state.clone()))
+        }
+
+        fn sync(&self) -> io::Result<SyncReport> {
+            self.p.sync(self.options())
+        }
+
+        /// The pair's store folder (the only folder in `stores`).
+        fn store(&self) -> PathBuf {
+            let mut found: Vec<PathBuf> = fs::read_dir(&self.stores)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_dir())
+                .collect();
+            assert_eq!(found.len(), 1, "{found:?}");
+            found.pop().unwrap()
+        }
+
+        /// The files kept in `bin` of the store, as `(path, content)`.
+        fn kept(&self, bin: &str) -> Vec<(String, Vec<u8>)> {
+            let Ok(batches) = fs::read_dir(self.store().join(bin)) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for batch in batches {
+                let batch = batch.unwrap().path();
+                for file in listing(&batch) {
+                    let data = fs::read(batch.join(&file)).unwrap();
+                    out.push((file, data));
+                }
+            }
+            out.sort();
+            out
+        }
+
+        /// The restore ID of the one version kept in the store's trash.
+        fn kept_id(&self) -> String {
+            let trash = self.store().join("trash");
+            let batches = names(&trash);
+            assert_eq!(batches.len(), 1, "{batches:?}");
+            let files = listing(&trash.join(&batches[0]));
+            assert_eq!(files.len(), 1, "{files:?}");
+            format!("trash/{}/{}", batches[0], files[0])
+        }
+
+        fn error(&self, options: SyncOptions) -> String {
+            match self.p.connect(options).and_then(|mut c| c.sync()) {
+                Ok(r) => panic!("the sync should have been refused: {r:?}"),
+                Err(e) => e.to_string(),
+            }
+        }
+    }
+
+    /// Every entry directly in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn nothing_of_jumelle_is_created_in_the_windows_folder() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a.txt", b"a1");
+        p.write(Side::Windows, "dir/b.txt", b"b1");
+        p.write(Side::Windows, "clash", b"windows");
+        p.write(Side::Wsl, "w.txt", b"w1");
+        p.write(Side::Wsl, "clash", b"wsl");
+        let mut c = p.connect(x.options().conflicts(ConflictPolicy::BetaWins))?;
+        c.sync()?;
+        assert_eq!(names(&p.local), ["a.txt", "clash", "dir", "w.txt"]);
+        let store = x.store();
+        assert_eq!(names(&store), ["conflicts", "id", "root", "trash"]);
+        // The WSL side keeps its own .jumelle, with another identity.
+        assert!(p.path(Side::Wsl, ".jumelle/id").is_file());
+        assert_ne!(
+            fs::read(store.join("id"))?,
+            fs::read(p.path(Side::Wsl, ".jumelle/id"))?
+        );
+        // A first-sync conflict is decided at the next round: WSL wins, the Windows
+        // version is kept in the external conflicts store. An edit and a deletion from
+        // WSL replace and delete Windows files: kept in the external trash.
+        p.write(Side::Wsl, "a.txt", b"a2");
+        fs::remove_file(p.path(Side::Wsl, "dir/b.txt"))?;
+        let r = c.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(names(&p.local), ["a.txt", "clash", "dir", "w.txt"]);
+        assert_eq!(p.read(Side::Windows, "clash").unwrap(), b"wsl");
+        assert_eq!(
+            x.kept("trash"),
+            [
+                ("a.txt".into(), b"a1".to_vec()),
+                ("dir/b.txt".into(), b"b1".to_vec())
+            ]
+        );
+        assert_eq!(x.kept("conflicts"), [("clash".into(), b"windows".to_vec())]);
+        // Reported where they are: absolute Windows paths in the store.
+        let store_text = store.display().to_string();
+        let deleted = r.deleted.iter().find(|d| d.path == "dir/b.txt").unwrap();
+        assert!(
+            deleted.kept.starts_with(&store_text) && deleted.kept.ends_with(r"\dir\b.txt"),
+            "{deleted:?}"
+        );
+        assert!(Path::new(&deleted.kept).is_file(), "{deleted:?}");
+        let resolved = &r.resolved[0];
+        assert!(
+            resolved
+                .kept
+                .starts_with(&format!(r"{store_text}\conflicts\")),
+            "{resolved:?}"
+        );
+        // Listed and restored like versions kept in the folder.
+        let session = c.session.as_mut().unwrap();
+        let windows = session.preserved(Some(Side::Windows), None)?;
+        assert_eq!(windows.len(), 3, "{windows:?}");
+        let id = windows
+            .iter()
+            .find(|k| k.id.path == "dir/b.txt")
+            .unwrap()
+            .id
+            .clone();
+        let done = session.restore(Side::Windows, &id, Some("restored.txt"))?;
+        assert_eq!(done, RestoreOutcome::Restored { bytes: 2 });
+        assert_eq!(p.read(Side::Windows, "restored.txt").unwrap(), b"b1");
+        let r = c.sync()?;
+        assert_eq!(p.read(Side::Wsl, "restored.txt").unwrap(), b"b1", "{r:?}");
+        assert!(!p.path(Side::Windows, ".jumelle").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_folder_keeps_working_with_read_only_and_locked_files() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "ro.txt", b"ro");
+        p.write(Side::Windows, "locked.txt", b"locked");
+        x.sync()?;
+        let ro = p.path(Side::Windows, "ro.txt");
+        let mut perms = fs::metadata(&ro)?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms)?;
+        fs::remove_file(p.path(Side::Wsl, "ro.txt"))?;
+        fs::remove_file(p.path(Side::Wsl, "locked.txt"))?;
+        // Held open without sharing deletion: it cannot be moved, so it stays.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(p.path(Side::Windows, "locked.txt"))?;
+        let r = x.sync()?;
+        assert!(!ro.exists(), "{r:?}");
+        assert_eq!(x.kept("trash"), [("ro.txt".into(), b"ro".to_vec())]);
+        assert!(p.path(Side::Windows, "locked.txt").is_file());
+        assert!(
+            r.skipped.iter().any(|s| s.path == "locked.txt"),
+            "{:?}",
+            r.skipped
+        );
+        drop(lock);
+        let r = x.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert!(!p.path(Side::Windows, "locked.txt").exists());
+        assert_eq!(x.kept("trash").len(), 2);
+        assert!(!p.path(Side::Windows, ".jumelle").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_dry_run_creates_and_moves_nothing() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        let r = p.sync(x.options().dry_run(true))?;
+        assert_eq!(r.to_wsl, 1);
+        assert!(!x.stores.exists());
+        assert_eq!(names(&p.local), ["a"]);
+        // With a .jumelle to move: a dry run leaves it where it is.
+        p.sync(x.in_root())?;
+        let r = p.sync(x.options().dry_run(true))?;
+        assert!(r.is_converged(), "{r:?}");
+        assert!(p.path(Side::Windows, ".jumelle/id").is_file());
+        assert!(!x.stores.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_on_moves_the_folder_store_with_its_identity_and_kept_versions() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a1");
+        p.write(Side::Windows, "b", b"b1");
+        p.sync(x.in_root())?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        p.sync(x.in_root())?;
+        let id = fs::read(p.path(Side::Windows, ".jumelle/id"))?;
+        assert_eq!(kept(p, Side::Windows, "trash").len(), 1);
+        // On: the folder's .jumelle moves into the store, nothing starts over.
+        let r = x.sync()?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert!(!p.path(Side::Windows, ".jumelle").exists());
+        let store = x.store();
+        assert_eq!(fs::read(store.join("id"))?, id);
+        assert_eq!(x.kept("trash"), [("a".into(), b"a1".to_vec())]);
+        // ...and deletions keep propagating (the agreed state was kept).
+        fs::remove_file(p.path(Side::Wsl, "b"))?;
+        assert_eq!(x.sync()?.deleted_windows, 1);
+        assert_eq!(x.kept("trash").len(), 2);
+        // Off again: refused, naming the store; nothing is created in the folder.
+        let text = x.error(x.in_root());
+        assert!(
+            text.contains(&store.display().to_string()) && text.contains("--reset-state"),
+            "{text}"
+        );
+        assert!(!p.path(Side::Windows, ".jumelle").exists());
+        // Another store-dir: refused too, naming where to move it.
+        let elsewhere = p._tmp.path().join("elsewhere");
+        let text = x.error(x.options().windows_store(Some(elsewhere.clone())));
+        assert!(text.contains("store-dir changed"), "{text}");
+        assert!(!elsewhere.exists());
+        // Moving the store as told makes it work.
+        fs::create_dir(&elsewhere)?;
+        user_rename(&store, elsewhere.join(store.file_name().unwrap()))?;
+        let r = p.sync(x.options().windows_store(Some(elsewhere.clone())))?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        // Back in the folder with --reset-state: a first sync that deletes nothing.
+        let r = p.sync(x.in_root().reset_state(true))?;
+        assert!(r.deleted.is_empty(), "{r:?}");
+        assert!(p.path(Side::Windows, ".jumelle/id").is_file());
+        // From then on the folder store is the one (the record is gone).
+        assert!(p.sync(x.in_root())?.is_converged());
+        Ok(())
+    }
+
+    /// A pair switched on with a kept version in its store; returns the store.
+    fn switched_on(x: &Ext) -> io::Result<PathBuf> {
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a1");
+        p.write(Side::Windows, "b", b"b1");
+        x.sync()?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        x.sync()?;
+        assert_eq!(x.kept("trash").len(), 1);
+        Ok(x.store())
+    }
+
+    /// The step the refusal of a switched-off store-dir names, followed literally.
+    #[test]
+    fn switching_off_as_told_brings_the_store_back_into_the_folder() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        let store = switched_on(&x)?;
+        let id = fs::read(store.join("id"))?;
+        let text = x.error(x.in_root());
+        let meta = p.local.join(".jumelle");
+        let step = format!(
+            "move the folder {} itself to {}",
+            store.display(),
+            meta.display()
+        );
+        assert!(text.contains(&step), "{text}");
+        user_rename(&store, &meta)?;
+        let r = p.sync(x.in_root())?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert_eq!(fs::read(meta.join("id"))?, id);
+        assert_eq!(kept(p, Side::Windows, "trash").len(), 1);
+        fs::remove_file(p.path(Side::Wsl, "b"))?;
+        assert_eq!(p.sync(x.in_root())?.deleted_windows, 1);
+        Ok(())
+    }
+
+    /// Moving the content instead and leaving the emptied store folder works too: an
+    /// empty folder holds nothing to lose sight of.
+    #[test]
+    fn an_emptied_old_store_folder_counts_as_moved() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        let store = switched_on(&x)?;
+        let meta = p.local.join(".jumelle");
+        fs::create_dir(&meta)?;
+        for name in names(&store) {
+            user_rename(store.join(&name), meta.join(&name))?;
+        }
+        let r = p.sync(x.in_root())?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert_eq!(kept(p, Side::Windows, "trash").len(), 1);
+        Ok(())
+    }
+
+    /// Other spellings of the same store-dir are no change.
+    #[test]
+    fn another_spelling_of_the_same_store_dir_is_no_change() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        switched_on(&x)?;
+        let shown = x.stores.display().to_string();
+        let mut spellings = vec![
+            format!("{shown}\\"),
+            shown.to_uppercase(),
+            format!(r"\\?\{shown}"),
+        ];
+        if let Some(short) = short_name(&x.stores) {
+            eprintln!("8.3 spelling: {short}");
+            spellings.push(short);
+        }
+        for spelling in spellings {
+            let r = p.sync(x.options().windows_store(Some(PathBuf::from(&spelling))));
+            let r = r.map_err(|e| io::Error::other(format!("{spelling}: {e}")))?;
+            assert!(r.is_converged(), "{spelling}: {r:?}");
+        }
+        assert_eq!(x.kept("trash").len(), 1);
+        Ok(())
+    }
+
+    /// The 8.3 name of `path`, if the volume gives one that differs.
+    fn short_name(path: &Path) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c for %I in (\"{}\") do @echo %~sI",
+                path.display()
+            ))
+            .output()
+            .ok()?;
+        let short = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        if short.contains('"') || !Path::new(&short).is_dir() {
+            return None;
+        }
+        (!short.is_empty() && !short.eq_ignore_ascii_case(&path.display().to_string()))
+            .then_some(short)
+    }
+
+    /// `restore` with store-dir switched off or changed says where the kept versions are,
+    /// as rounds do, instead of listing nothing.
+    #[test]
+    fn restore_with_the_store_switched_off_or_moved_names_the_store() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        let store = switched_on(&x)?;
+        let elsewhere = p._tmp.path().join("elsewhere");
+        for options in [
+            x.in_root(),
+            x.options().windows_store(Some(elsewhere.clone())),
+        ] {
+            let mut connected = p.connect(options)?;
+            let c = connected.session.as_mut().unwrap();
+            let e = c.preserved(None, None).unwrap_err().to_string();
+            assert!(e.contains(&store.display().to_string()), "{e}");
+            let e = c
+                .preserved(Some(Side::Windows), None)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&store.display().to_string()), "{e}");
+            // WSL's own versions do not depend on it.
+            c.preserved(Some(Side::Wsl), None)?;
+            let id = PreservedId::parse(&x.kept_id()).expect("an id");
+            let e = c.restore(Side::Windows, &id, Some("x")).unwrap_err();
+            assert!(e.to_string().contains(&store.display().to_string()), "{e}");
+        }
+        assert!(!p.path(Side::Windows, "x").exists());
+        Ok(())
+    }
+
+    /// The record of the pair's `store-dir`: `<state>/<pair>.store`.
+    fn record(x: &Ext) -> PathBuf {
+        let state = fs::read_dir(&x.state)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "state"))
+            .expect("a state file");
+        state.with_extension("store")
+    }
+
+    #[test]
+    fn a_move_interrupted_at_any_step_completes_at_the_next_sync() -> io::Result<()> {
+        for step in 0..4 {
+            let x = Ext::new();
+            let p = &x.p;
+            p.write(Side::Windows, "a", b"a1");
+            p.write(Side::Windows, "b", b"b1");
+            p.sync(x.in_root())?;
+            fs::remove_file(p.path(Side::Wsl, "a"))?;
+            p.sync(x.in_root())?;
+            let id = fs::read(p.path(Side::Windows, ".jumelle/id"))?;
+            // The state a kill would leave after each step of the move.
+            if step >= 1 {
+                // 1: the record of store-dir is written.
+                fs::write(
+                    record(&x),
+                    format!("jumelle-store 1\n{}\n", x.stores.display()),
+                )?;
+            }
+            if step >= 2 {
+                // 2: the store folder's parents exist.
+                fs::create_dir_all(&x.stores)?;
+            }
+            if step >= 3 {
+                // 3: a binding is written into .jumelle (here a stale one: replaced).
+                fs::write(
+                    p.path(Side::Windows, ".jumelle/root"),
+                    format!("{:016x} {:032x}\n", 1, 2),
+                )?;
+            }
+            let r = x.sync()?;
+            assert!(
+                r.is_converged() && r.deleted.is_empty(),
+                "step {step}: {r:?}"
+            );
+            assert!(!p.path(Side::Windows, ".jumelle").exists(), "step {step}");
+            assert_eq!(fs::read(x.store().join("id"))?, id, "step {step}");
+            assert_eq!(x.kept("trash"), [("a".into(), b"a1".to_vec())]);
+            fs::remove_file(p.path(Side::Wsl, "b"))?;
+            assert_eq!(x.sync()?.deleted_windows, 1, "step {step}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_stores_present_is_refused() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        x.sync()?;
+        // A .jumelle with content appears in the folder (copied back by hand...).
+        p.write(
+            Side::Windows,
+            ".jumelle/id",
+            b"0123456789abcdef0123456789abcdef\n",
+        );
+        let text = x.error(x.options());
+        assert!(text.contains("both"), "{text}");
+        // An empty shell (left by a run that refused) is ignored.
+        fs::remove_file(p.path(Side::Windows, ".jumelle/id"))?;
+        fs::create_dir(p.path(Side::Windows, ".jumelle/trash"))?;
+        assert!(x.sync()?.is_converged());
+        Ok(())
+    }
+
+    #[test]
+    fn a_recreated_folder_is_refused_and_nothing_is_deleted_in_wsl() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        p.write(Side::Windows, "b", b"b");
+        x.sync()?;
+        // Deleted and re-created under the same name, with one new file.
+        user_rename(&p.local, p._tmp.path().join("old-windows"))?;
+        fs::create_dir(&p.local)?;
+        p.write(Side::Windows, "new", b"new");
+        let text = x.error(x.options());
+        assert!(
+            text.contains("NTFS identity") && text.contains("--reset-state"),
+            "{text}"
+        );
+        assert_eq!(listing(&p.remote), ["a", "b"], "nothing was deleted in WSL");
+        // A reset binds the store to the new folder: a first sync, nothing deleted.
+        let id = fs::read(x.store().join("id"))?;
+        let r = p.sync(x.options().reset_state(true))?;
+        assert!(r.deleted.is_empty(), "{r:?}");
+        assert_eq!(listing(&p.local), ["a", "b", "new"]);
+        assert_eq!(fs::read(x.store().join("id"))?, id, "the identity is kept");
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        assert_eq!(x.sync()?.deleted_windows, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_emptied_folder_is_refused_even_for_a_small_tree() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        p.write(Side::Windows, "sub/b", b"b");
+        let ignore = ["build/"];
+        x.p.sync(x.options().ignore(ignore))?;
+        // Everything synced is deleted; only an excluded folder is left.
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        fs::remove_dir_all(p.path(Side::Windows, "sub"))?;
+        p.write(Side::Windows, "build/out.o", b"o");
+        let text = x.error(x.options().ignore(ignore));
+        assert!(text.contains("holds no synced file"), "{text}");
+        let dry = x.error(x.options().ignore(ignore).dry_run(true));
+        assert!(dry.contains("holds no synced file"), "{dry}");
+        // Every file deleted, empty folders left behind (`del /s`): emptied all the same.
+        fs::create_dir_all(p.path(Side::Windows, "sub/deeper"))?;
+        let text = x.error(x.options().ignore(ignore));
+        assert!(text.contains("holds no synced file"), "{text}");
+        assert_eq!(
+            listing(&p.remote),
+            ["a", "sub/b"],
+            "nothing was deleted in WSL"
+        );
+        // Deleting a part is an ordinary deletion.
+        p.write(Side::Windows, "a", b"a");
+        let r = x.p.sync(x.options().ignore(ignore))?;
+        assert_eq!(deleted(&r), [("sub/b", Side::Wsl)], "{r:?}");
+        Ok(())
+    }
+
+    /// The remedies the refusal of an emptied folder names, followed literally.
+    #[test]
+    fn deleting_the_files_in_wsl_as_told_lets_the_next_syncs_through() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        x.sync()?;
+        // The one synced file deleted on Windows: the folder is emptied.
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        let text = x.error(x.options());
+        assert!(text.contains("delete the files in WSL instead"), "{text}");
+        // Done as told: both sides agree that nothing is left.
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        let r = x.sync()?;
+        assert!(r.deleted.is_empty() && r.copied.is_empty(), "{r:?}");
+        let r = x.sync()?;
+        assert!(r.deleted.is_empty() && r.copied.is_empty(), "{r:?}");
+        // And the pair goes on as usual.
+        p.write(Side::Wsl, "new", b"n");
+        assert_eq!(x.sync()?.to_windows, 1);
+        assert_eq!(listing(&p.local), ["new"]);
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_only_some_files_in_wsl_is_still_refused() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        p.write(Side::Windows, "sub/b", b"b");
+        x.sync()?;
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        fs::remove_dir_all(p.path(Side::Windows, "sub"))?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        let text = x.error(x.options());
+        assert!(text.contains("holds no synced file"), "{text}");
+        assert_eq!(listing(&p.remote), ["sub/b"], "nothing was deleted in WSL");
+        // The rest deleted in WSL too (its folder left): through.
+        fs::remove_file(p.path(Side::Wsl, "sub/b"))?;
+        x.sync()?;
+        assert!(listing(&p.local).is_empty() && listing(&p.remote).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reset_state_as_told_copies_the_wsl_files_back() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        p.write(Side::Windows, "sub/b", b"b");
+        x.sync()?;
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        fs::remove_dir_all(p.path(Side::Windows, "sub"))?;
+        let text = x.error(x.options());
+        assert!(text.contains("run again with --reset-state"), "{text}");
+        let r = x.p.sync(x.options().reset_state(true))?;
+        assert!(r.deleted.is_empty(), "{r:?}");
+        assert_eq!(listing(&p.local), ["a", "sub/b"]);
+        assert_eq!(x.sync()?.copied.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_renamed_folder_finds_its_store_after_one_rename() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a1");
+        x.sync()?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        p.write(Side::Wsl, "b", b"b");
+        x.sync()?;
+        let old = x.store();
+        let id = fs::read(old.join("id"))?;
+        // Renamed on its volume: same NTFS identity, another pair key.
+        let renamed = p._tmp.path().join("renamed");
+        user_rename(&p.local, &renamed)?;
+        let q = Pair {
+            _tmp: tempfile::tempdir()?,
+            local: renamed.clone(),
+            remote: p.remote.clone(),
+        };
+        let err = q
+            .connect(x.options())
+            .and_then(|mut c| c.sync())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&old.display().to_string()), "{err}");
+        assert_eq!(names(&x.stores).len(), 1, "no second store");
+        // Renamed as told, the store follows the folder: identity and trash kept.
+        let key = err
+            .split("rename that folder to ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap()
+            .trim()
+            .to_owned();
+        user_rename(&old, &key)?;
+        let r = q.sync(x.options())?;
+        assert!(r.deleted.is_empty(), "{r:?}");
+        assert_eq!(fs::read(x.store().join("id"))?, id);
+        assert_eq!(x.kept("trash"), [("a".into(), b"a1".to_vec())]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_store_is_a_missing_identity() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        x.sync()?;
+        fs::remove_dir_all(x.store())?;
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        let text = x.error(x.options());
+        assert!(
+            text.contains("does not exist") && text.contains("--reset-state"),
+            "{text}"
+        );
+        assert_eq!(listing(&p.remote), ["a"]);
+        assert!(names(&x.stores).is_empty(), "nothing created");
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_in_the_folder_or_through_a_junction_is_refused() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        let inside = p.local.join("sub").join("stores");
+        let text = x.error(x.options().windows_store(Some(inside.clone())));
+        assert!(text.contains("inside the synced Windows folder"), "{text}");
+        assert!(!p.path(Side::Windows, "sub").exists());
+        // Through a junction elsewhere that leads into the folder.
+        let link = p._tmp.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&p.local)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if made {
+            let text = x.error(x.options().windows_store(Some(link.join("stores"))));
+            assert!(text.contains("junction"), "{text}");
+            assert!(!p.path(Side::Windows, "stores").exists());
+        } else {
+            eprintln!("skipped: cannot create a junction here");
+        }
+        assert_eq!(names(&p.local), ["a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_on_another_volume_is_refused() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        let here = p
+            .local
+            .to_string_lossy()
+            .chars()
+            .next()
+            .unwrap()
+            .to_ascii_uppercase();
+        // Any other fixed drive where a folder can be made (none on most CI runners).
+        let other = ('C'..='Z').filter(|d| *d != here).find_map(|d| {
+            let dir = PathBuf::from(format!("{d}:\\")).join(format!(
+                "jumelle-test-{}-{}",
+                std::process::id(),
+                d
+            ));
+            fs::create_dir(&dir).ok().map(|()| dir)
+        });
+        let Some(other) = other else {
+            eprintln!("skipped: no other drive to try");
+            return Ok(());
+        };
+        let result = p.connect(x.options().windows_store(Some(other.join("stores"))));
+        let text = match result.and_then(|mut c| c.sync()) {
+            Ok(r) => {
+                let _ = fs::remove_dir_all(&other);
+                // `subst` drives and the like are the same volume: accepted.
+                assert!(r.is_converged(), "{r:?}");
+                eprintln!("skipped: {} is the same volume", other.display());
+                return Ok(());
+            }
+            Err(e) => e.to_string(),
+        };
+        let leftover = names(&other);
+        let _ = fs::remove_dir_all(&other);
+        assert!(
+            text.contains("same one") || text.contains("network"),
+            "{text}"
+        );
+        assert!(leftover.is_empty(), "nothing created there: {leftover:?}");
+        assert_eq!(names(&p.local), ["a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_external_trash_is_pruned_but_never_the_last_day() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        x.sync()?;
+        let trash = x.store().join("trash");
+        let old = trash.join("20200101T000000Z-abcd");
+        fs::create_dir_all(&old)?;
+        fs::write(old.join("x"), vec![1; 1000])?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        // Over the size limit: the old batch goes, the one of this round stays.
+        let options = x
+            .options()
+            .trash_retention(std::time::Duration::from_secs(365 * 24 * 3600 * 100), 10);
+        let r = p.sync(options.clone())?;
+        assert_eq!(r.deleted_windows, 1, "{r:?}");
+        assert!(!old.exists());
+        assert_eq!(x.kept("trash"), [("a".into(), b"a".to_vec())]);
+        assert!(p.sync(options)?.is_converged());
+        assert_eq!(x.kept("trash").len(), 1, "less than a day old: kept");
+        Ok(())
+    }
+
+    #[test]
+    fn the_metadata_folders_are_still_never_synced() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        x.sync()?;
+        p.write(Side::Wsl, ".jumelle/planted", b"from wsl");
+        p.write(Side::Wsl, "sub/.jumelle/x", b"nested");
+        let r = x.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert!(!p.path(Side::Windows, ".jumelle").exists());
+        assert!(p.read(Side::Windows, "sub/.jumelle/x").is_none());
+        Ok(())
+    }
+
+    /// Runs `git` with no user or system configuration; `None` if git is not installed.
+    fn git(dir: &Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "NUL")
+            .args([
+                "-c",
+                "user.name=jumelle-test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args)
+            .output()
+            .ok()?;
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn a_folder_of_git_repositories_stays_clean() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        for repo in ["alpha", "beta"] {
+            p.write(Side::Windows, &format!("{repo}/README.md"), b"readme\n");
+            p.write(
+                Side::Windows,
+                &format!("{repo}/src/main.rs"),
+                b"fn main() {}\n",
+            );
+            let dir = p.path(Side::Windows, repo);
+            if git(&dir, &["init", "-q"]).is_none() {
+                eprintln!("skipped: git is not installed");
+                return Ok(());
+            }
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-q", "-m", "init"]);
+        }
+        x.sync()?;
+        // An agent edits a file in WSL; the edit comes back; the old version is kept
+        // outside the folder.
+        p.write(
+            Side::Wsl,
+            "alpha/src/main.rs",
+            b"fn main() { println!(); }\n",
+        );
+        x.sync()?;
+        let r = x.sync()?;
+        assert!(r.is_converged(), "{r:?}");
+        assert_eq!(names(&p.local), ["alpha", "beta"]);
+        // `.git` never went to WSL.
+        assert!(!p.path(Side::Wsl, "alpha/.git").exists());
+        let status = |repo: &str| git(&p.path(Side::Windows, repo), &["status", "--porcelain"]);
+        assert_eq!(status("beta").unwrap(), "");
+        assert_eq!(status("alpha").unwrap(), " M src/main.rs\n");
+        git(
+            &p.path(Side::Windows, "alpha"),
+            &["commit", "-q", "-am", "edit"],
+        );
+        assert_eq!(status("alpha").unwrap(), "");
+        assert_eq!(x.kept("trash").len(), 1);
         Ok(())
     }
 }

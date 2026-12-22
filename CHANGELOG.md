@@ -74,6 +74,24 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Added
 
+- `store-dir` in `jumelle.toml` (ADR 0022): keeps the Windows side's `.jumelle` (tree
+  identity, trash, conflicts) in `<store-dir>\<pair>\` instead of the synced folder, for
+  folders of many git repositories. It must be a local NTFS or ReFS folder on the same
+  drive, outside the folder and outside every other registered pair's folder and store,
+  all checked through handles before anything changes. Switching it on moves an existing
+  `.jumelle` there by one rename (under the pair lock, never in a dry run, restartable);
+  switching it off or changing it (another spelling of the same folder is no change) is
+  refused while the old store exists, and so is `restore` for Windows, naming what to
+  move (or `--reset-state`). The store is bound to the folder's NTFS identity, so a
+  re-created, restored or copied folder is refused like a changed tree identity, and a
+  full sync that finds the Windows folder emptied while WSL still holds its files is
+  refused instead of deleting everything in WSL (once they are deleted in WSL too, the
+  next sync records it). Kept Windows versions are then reported by absolute path
+  (`kept` in `--json`, the `conflict` event, `<pair>.conflicts.jsonl`); without the key
+  nothing changes, on disk or in any output, and a registry that cannot be read does not
+  stop such a pair. The WSL side and the protocol are unchanged.
+  `jumelle init` writes it commented out; `jumelle doctor` checks it. The README has a
+  "many repositories in one folder" recipe.
 - `jumelle run [SESSION]` (ADR 0020): keeps a pair in sync in the foreground until Ctrl+C
   (or the end of its input with `--stop-on-eof`), then runs a final flush; exit code `0`
   converged, `1` paths remain unpublished (or the peer was not reachable for the flush),

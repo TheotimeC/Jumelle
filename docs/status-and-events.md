@@ -369,11 +369,30 @@ Each line is one compact JSON object with these common fields, then the event's 
 | `error` | `kind`, `message` | A round or connection failed otherwise. |
 | `cycle-start` | `cycle` | A round starts. |
 | `cycle-end` | `cycle`, `outcome`, `state` (after the round), `duration_ms`, `cause`, `targeted`, `lot`, `changes` (as in `last_cycle`), `conflicts`, `blocked` (totals) | A round ends. |
-| `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`windows`, `wsl` or `null`), `kept` (path of the loser in the conflicts store, relative to the losing side's folder, or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
+| `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`windows`, `wsl` or `null`), `kept` (where the loser is kept, see [Kept locations](#kept-locations), or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
 | `blocked` | `path`, `truncated` (optional), `side`, `reason`, `detail` | A path becomes blocked (once per writer while it stays blocked). Held changes are not listed one by one. |
 | `mass-deletion-held` | `id`, `side`, `count`, `deletions`, `overwrites` | The mass-change guard holds changes back (a new lot, or different counts). A new lot id alone (a held file saved again in WSL) emits no event: read the current id in `status.json`. `count` is `deletions + overwrites`; overwrites are Windows files WSL would replace (ADR 0021, always 0 for `wsl`). The event keeps its name. |
 | `mode-changed` | `mode` | The session's mode changed (`jumelle mode`, ADR 0020). |
 | `events-omitted` | `kind` (`conflict`, `blocked` or `queue`), `count` | More than 100 `conflict` or `blocked` events in one round (the rest are counted here), or events dropped because the writer fell behind. |
+
+## Kept locations
+
+`kept` (in the `conflict` event here, and in `sync --json`'s `deleted[]` and
+`resolved[]`, and in `<pair>.conflicts.jsonl`) says where Jumelle put a version it
+displaced. It has one of two forms:
+
+- **Relative**, the default and every WSL value: `.jumelle/<store>/<batch>/<path>`,
+  relative to the losing side's folder, `/`-separated, for example
+  `.jumelle/trash/20261222T103354Z-e88c/src/main.rs`. `<store>` is `trash` or
+  `conflicts`.
+- **Absolute**, Windows values only when `store-dir` is set (ADR 0022): the Windows path
+  of the version in the external store, `\`-separated, for example
+  `C:\Users\me\.jumelle-stores\5924c97b1b32f5aa417498c7f9f81391\trash\20261222T103354Z-e88c\src\main.rs`.
+
+Relative values always start with `.jumelle/`; absolute ones start with a drive letter
+and `:\` (or `\\?\` if `store-dir` was written that way). Without `store-dir`, values are exactly those of earlier releases.
+Restore IDs (`jumelle restore --list`) do not change with `store-dir`: they stay
+`<store>/<batch>/<path>` on both sides.
 
 ## Evolution
 
