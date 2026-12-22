@@ -11,7 +11,8 @@ detection of ADR 0012 and the `restore` command of ADR 0013; 0.4, unreleased: th
 intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` and
 `approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
 the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and
-`jumelle repair` of ADR 0020; the mass-change guard of ADR 0021).
+`jumelle repair` of ADR 0020; the mass-change guard of ADR 0021; the Windows store outside
+the folder, `store-dir`, of ADR 0022).
 Implemented: the `jumelle` CLI; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
@@ -107,7 +108,7 @@ violate one of them is a bug, whatever its performance benefit.
 | **I4 Confinement** | No write ever happens outside the alpha root or the beta root, nor inside a protected path (`.git` by default), whatever the names the beta side contains. |
 | **I5 Visibility** | Every path that is not converged appears in status with a machine-readable reason. |
 | **I6 Bounded deletion** | No lot deletes more than the configured threshold (count and fraction of the tree) without explicit approval. On the Windows side, existing files a lot would replace with the Linux side's content count with its deletions (ADR 0021). |
-| **I7 Identity** | No reconciliation happens if either root's tree identity differs from the state's. An emptied or re-created root is never read as "everything was deleted". |
+| **I7 Identity** | No reconciliation happens if either root's tree identity differs from the state's. An emptied or re-created root is never read as "everything was deleted". With the Windows store outside the folder (`store-dir`, ADR 0022), the identity is bound to the folder's NTFS identity and a full scan that finds no synced file is refused. |
 | **I8 Crash safety** | Killing any process at any instant, then restarting, preserves I1 and reaches I2. |
 
 ---
@@ -572,6 +573,21 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 > Pruning runs after full, non-dry rounds only, on each side for its own trash.
 > `jumelle restore` (ADR 0013) lists kept versions with IDs `<store>/<batch>/<path>` and
 > copies one back on its own side, create-if-absent; the next sync propagates it.
+>
+> As built (ADR 0022): on the Windows side only, `store-dir` in `jumelle.toml` moves the
+> whole metadata folder (identity, trash, conflicts) to `<store-dir>\<pair>\`, `<pair>`
+> being the stem of the pair's state files: the placement above, outside the root. It
+> must be a local NTFS or ReFS folder on the root's volume, checked through handles, and
+> it must be neither the root, inside it nor containing it, nor inside or around another
+> registered pair's Windows folder or store. It is created one component at a time
+> without following reparse points. There is no fallback to copy + delete: a
+> displacement stays one rename by handle. Switching the option on moves an existing
+> `<root>\.jumelle` there by the same kind of rename, under the pair lock and never in a
+> dry run, restartable at each step. Switching it off or changing the path is refused
+> (unless `--reset-state`) while the old store exists. Pruning, the 24 h rule,
+> `restore`, `doctor` and the daemon work on the store. Kept Windows versions are then
+> reported by absolute Windows path (§12.3). `.jumelle` stays excluded and protected at
+> the root in every mode.
 
 - Per side, on the same volume/filesystem as the root, outside the root.
 - Retention: 7 days and 2 GiB per side by default (oldest first). The conflicts store is
@@ -774,6 +790,16 @@ The path guard, used for every write, rename, trash and conflict placement:
 - Versioned format with explicit migrations; unknown future versions are refused.
 - Tree identity: random 128-bit id written in each root's staging area and in the state.
 
+> As built (ADR 0022): with `store-dir`, the Windows identity is in `<store-dir>\<pair>\id`,
+> next to `root`, the binding to the root's NTFS identity (`"{volume:016x} {file:032x}\n"`:
+> volume serial and 128-bit `FILE_ID_INFO`). A binding that differs or cannot be read is
+> refused like a different identity; `--reset-state` writes it again and keeps the id. The
+> controller records the store-dir a pair uses in `<pair>.store` (`jumelle-store 1`, then
+> the absolute path), so that a run with another store-dir, or none, while the old store
+> exists is refused instead of starting a first sync. A round whose full scan finds no
+> synced file in the Windows folder, nothing unreadable, while the agreed state holds
+> non-excluded files, is refused too (an emptied folder keeps its file id).
+
 > Implemented (ADR 0016) in `jumelle::journal` (pure) and `jumelle::state` (files), as
 > `<pair>.state` (snapshot, format 3: the format of 0.3 plus the last journal sequence it
 > includes and the lots still open; formats 1 and 2 are read as is and rewritten at the
@@ -879,7 +905,9 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > As built, the file is flat (see the README): `windows`, `linux`, `distro`, `mode`
 > (`two-way`, `push-only`, `pull-only`, `paused`; `direction` is the older name and the two
 > are exclusive), `conflicts`, `ignore`, `[watch]`, `[status]`... A session is a name for
-> such a file (`jumelle session add`), not a `[session]` table.
+> such a file (`jumelle session add`), not a `[session]` table. `store-dir` (ADR 0022,
+> config only) puts the Windows side's `.jumelle` content in `<store-dir>\<pair>\`; a
+> leading `~` is the user profile, a relative path is relative to the file (§8.5, §11).
 
 ```toml
 [session]
@@ -944,7 +972,10 @@ compression = "auto"
 > by size (`events-max-size`, `events-keep`). Paths are capped at 1024 bytes, texts at
 > 512, lists at 100 with totals, `status.json` at 256 KiB, and both files escape control
 > and bidirectional characters so they are safe to print raw. Schema evolution is
-> additive within a major version; readers ignore unknown fields.
+> additive within a major version; readers ignore unknown fields. A kept version's
+> location (`kept` in reports, the `conflict` event, `<pair>.conflicts.jsonl`) is
+> `.jumelle/<store>/<batch>/<path>`, relative to the losing side's folder; with
+> `store-dir` (ADR 0022) a Windows one is the absolute Windows path in the store instead.
 
 ---
 
