@@ -759,6 +759,50 @@ fn per_path_events_are_capped_per_round() {
 }
 
 #[test]
+fn a_new_lot_id_alone_emits_no_event() {
+    // WSL saves a held file again in every round: the lot takes a new id each time
+    // (ADR 0021), which status.json shows; the event stream says only when what is
+    // held changes.
+    let dir = tempfile::tempdir().unwrap();
+    let reporter = Reporter::new(
+        SessionInfo::default(),
+        ReporterOptions::default().events(Some(EventLogOptions::default())),
+    );
+    let file = dir.path().join("p.status.json");
+    reporter.attach(file.clone());
+    let held = |n: usize, reason: SkipReason| -> Vec<Skipped> {
+        (0..n)
+            .map(|i| Skipped::new(format!("h{i}"), Side::Windows, reason, ""))
+            .collect()
+    };
+    let round = |lot: u64, skipped: Vec<Skipped>| {
+        let mut report = report_with(skipped, Vec::new());
+        report.held_lot = Some(lot);
+        reporter.round_finished(&report, Standing::of(&report), None);
+    };
+    for lot in [4, 6, 9] {
+        round(lot, held(3, SkipReason::MassOverwrite));
+    }
+    // One more change joins: a new event.
+    let mut more = held(3, SkipReason::MassOverwrite);
+    more.push(Skipped::new(
+        "x",
+        Side::Windows,
+        SkipReason::MassDeletion,
+        "",
+    ));
+    round(11, more);
+    let events_file = reporter.events_file().unwrap();
+    reporter.finish();
+    assert_eq!(read_status(&file).unwrap().held_lots[0].id, Some(11));
+    let ids: Vec<_> = (events_of(&events_file).iter())
+        .filter(|e| e["event"] == "mass-deletion-held")
+        .map(|e| (e["id"].as_u64(), e["deletions"].as_u64()))
+        .collect();
+    assert_eq!(ids, [(Some(4), Some(0)), (Some(11), Some(1))]);
+}
+
+#[test]
 fn sides_are_lowercase_in_json_and_old_names_still_read() {
     assert_eq!(
         serde_json::to_string(&Side::Windows).unwrap(),
