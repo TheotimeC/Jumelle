@@ -85,7 +85,8 @@ enum Command {
         command: route::SessionCommand,
     },
     /// Re-check everything by content, both directions, deleting nothing: every file is
-    /// hashed again, deletions found are held as a lot to approve. Exit codes of sync.
+    /// hashed again, deletions and replacements of Windows files found are held as a lot
+    /// to approve with `jumelle approve`. Refuses --allow-mass-delete. Exit codes of sync.
     Repair(SyncArgs),
     /// Write a commented jumelle.toml in the current directory.
     Init(InitArgs),

@@ -837,8 +837,10 @@ pub fn busy_here(command: &str, e: io::Error) -> io::Error {
 /// (the saved Windows hash cache is ignored and replaced) and deletes nothing: every
 /// deletion it finds is held back as a lot to approve (`jumelle approve <lot-id>`).
 /// Renames still apply (nothing is lost by a rename). Runs here only: a session the
-/// daemon hosts must be stopped or taken over first.
+/// daemon hosts must be stopped or taken over first. `--allow-mass-delete` is refused:
+/// repair applies no deletion, approved or not.
 pub fn repair(args: &SyncArgs) -> io::Result<u8> {
+    refuse_mass_approval_on_repair(args)?;
     let r = config::resolve(args)?;
     if let Some(name) = hosted_session(&r)? {
         return Err(io::Error::new(
@@ -852,6 +854,20 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
         ));
     }
     repair_here(r, &engine::wsl)
+}
+
+/// `jumelle repair --allow-mass-delete`: an error (exit code 2) rather than a flag
+/// silently ignored.
+fn refuse_mass_approval_on_repair(args: &SyncArgs) -> io::Result<()> {
+    if args.allow_mass_delete {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "jumelle repair deletes and replaces nothing, so --allow-mass-delete does not \
+             apply to it: run repair without it, then apply the lot it holds with `jumelle \
+             approve <lot-id>`",
+        ));
+    }
+    Ok(())
 }
 
 /// The round of `jumelle repair`, on the pair opened by `open`.
@@ -896,6 +912,18 @@ pub(crate) fn repair_here(r: Resolved, open: engine::Connect<'_>) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_refuses_allow_mass_delete() {
+        let args = SyncArgs {
+            allow_mass_delete: true,
+            ..SyncArgs::default()
+        };
+        let e = repair(&args).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("--allow-mass-delete"), "{e}");
+        assert!(refuse_mass_approval_on_repair(&SyncArgs::default()).is_ok());
+    }
 
     #[test]
     fn a_local_trigger_waits_for_the_round_not_for_wsl_to_start() {
