@@ -85,7 +85,8 @@ enum Command {
         command: route::SessionCommand,
     },
     /// Re-check everything by content, both directions, deleting nothing: every file is
-    /// hashed again, deletions found are held as a lot to approve. Exit codes of sync.
+    /// hashed again, deletions and replacements of Windows files found are held as a lot
+    /// to approve with `jumelle approve`. Refuses --allow-mass-delete. Exit codes of sync.
     Repair(SyncArgs),
     /// Write a commented jumelle.toml in the current directory.
     Init(InitArgs),
@@ -119,10 +120,12 @@ enum Command {
     ///
     /// Example: `jumelle resolve Cargo.lock --keep alpha`.
     Resolve(decide::ResolveArgs),
-    /// Apply the deletions the mass-deletion guard held back, by the lot id the sync
-    /// reported: only those whose files both sides still hold as they were; anything
-    /// changed since is synced as usual. Exit codes as for sync; 2 if the lot is not the
-    /// one waiting (unknown, applied or superseded by a newer sync).
+    /// Apply the changes the mass-change guard held back (deletions, and overwrites of
+    /// Windows files), by a lot id a sync or `jumelle conflicts` printed: those it listed
+    /// whose files both sides still hold as they were then. The others (changed since, or
+    /// held later) stay held under the lot's current id, which the output names. Exit
+    /// codes as for sync; 2 if the id was never issued to the waiting lot, or nothing it
+    /// listed still waits as it was.
     Approve(decide::ApproveArgs),
 }
 

@@ -41,18 +41,33 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   `MassOverwrite`, `jumelle approve <lot-id>` to apply them. An agent that rewrites
   many files in WSL at once (a formatter, a code generator, a branch switch inside WSL)
   now stops for approval where 0.3 applied it; raise `mass-delete` if that is expected.
-  The WSL side still counts deletions only; new files and renames never count.
+  The WSL side still counts deletions only; new files and renames never count. A branch
+  switch in WSL past the limit leaves Windows partly switched until you approve: new
+  files and renames land, edits and deletions wait.
+- **Held changes stay held until approved** (ADR 0021). In 0.3 a held deletion was
+  applied by any later round that found it under the limit, a `watch` round over one
+  folder included, and a later sync holding a different set replaced the lot. Now a
+  held change stays held, path by path, in every later round, whatever the limit and
+  whatever WSL does to the file, until `jumelle approve`, `jumelle resolve` or
+  `--allow-mass-delete` applies it, or there is nothing left to apply. Changes held
+  later join the lot, under a new id; `jumelle approve` with an older id applies what
+  it listed and is unchanged since, and leaves the rest held (exit code `1`). Held
+  changes do not count toward the limit of other changes.
 - **`--allow-mass-delete` on `jumelle watch` (and `run`) covers the first full round
   only** (ADR 0021). In 0.3 it approved every mass deletion for the whole `watch`, after
   every reconnection. Now later rounds, in the same connection or after a reconnection,
-  hold mass changes for `jumelle approve <lot-id>`. `jumelle sync --allow-mass-delete`
-  is unchanged.
+  hold mass changes for `jumelle approve <lot-id>`, and the first full round itself
+  must start within 10 minutes of the start of `run` or `watch`. `jumelle sync
+  --allow-mass-delete` is unchanged; `jumelle repair --allow-mass-delete`, which 0.3
+  accepted and ignored, is refused (exit code `2`).
 - **The trash keeps the last 24 hours whatever its size** (ADR 0021): the size limit
-  (2 GiB) no longer deletes a batch less than a day old, so the trash can exceed it for
-  up to a day after a large round. The age limit is unchanged.
-- **The decisions file is written as format 2** (`<pair>.decisions`, new in 0.4: only a
-  0.4 pre-release wrote format 1, which is still read). An earlier build refuses
-  format 2 as written by a newer Jumelle and lists no held lot or frozen conflict.
+  (2 GiB) no longer deletes a batch less than a day old, so for up to a day the trash
+  has no size cap: a large round, or an agent rewriting a large file again and again,
+  can grow it. The age limit is unchanged.
+- **The decisions file is written as format 3** (`<pair>.decisions`, new in 0.4: only
+  0.4 pre-releases wrote formats 1 and 2, which are still read; their held lot keeps its
+  id). An earlier build refuses format 3 as written by a newer Jumelle and lists no held
+  lot or frozen conflict.
 - Everything else in `--json`, `jumelle.toml` and the CLI is added, not changed: readers
   that ignore unknown fields need no change.
 
@@ -102,8 +117,7 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - `jumelle repair`: re-hashes every file on both sides and reconciles them in the pair's
   mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot
   for `jumelle approve`, and later syncs keep them held whatever their mass-deletion
-  limit, also when a later round holds other deletions: the new lot lists them too, and
-  approving it approves every deletion it lists.
+  limit, as every held lot (ADR 0021). It refuses `--allow-mass-delete`.
 - `status.json` per folder pair (SPEC §12.3, ADR 0018), next to its state in
   `%LOCALAPPDATA%\jumelle\state`: state (`synced`, `syncing`, `pending`, `conflict`,
   `error`, `offline`), mode, counts (`queued_to_windows` and `queued_to_wsl`: queued
@@ -134,10 +148,11 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   limited to that file; the other version goes to `.jumelle/conflicts/` first. Refused
   (exit code 2) if either side changed the file since it was reported; through the
   daemon, exit code 1 when no answer came in time.
-- `jumelle approve <lot-id>`: applies the changes the mass-change guard held, only
-  where both sides still hold what they held; an id that is not the waiting lot is
-  refused (exit code 2), and so is a lot that changes a side the session's mode does
-  not write (the lot keeps waiting under its id). Held changes say which lot to
+- `jumelle approve <lot-id>`: applies the changes the mass-change guard held that the id
+  listed, only where both sides still hold what they held, and says how many it left
+  held under the lot's current id; an id the waiting lot was never given, or under
+  which nothing still waits as it was, is refused (exit code 2), and so is an approval
+  that would change a side the session's mode does not write (the lot keeps waiting). Held changes say which lot to
   approve, and the report's JSON has `held_lot`. Lot ids are never reused. `resolve` and
   `approve` update `status.json`.
 - New files in the state folder: `<pair>.decisions` (held lot and frozen conflicts) and
@@ -247,9 +262,19 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   gains `counts.held_overwrites` and `held_lots[].deletions`/`.overwrites`
   (`counts.held_deletions` now counts deletions only); the `mass-deletion-held` event and
   `conflicts --json` gain `deletions` and `overwrites`; `jumelle conflicts` and
-  `jumelle status` print both counts. The decisions file is format 2.
+  `jumelle status` print both counts. The decisions file is format 3.
+- A held change stays held by path in every later round, full or targeted, until it is
+  approved, resolved, applied by `--allow-mass-delete` or no longer a change the guard
+  counts; held changes do not count toward the limit of the round's other changes; new
+  held changes join the waiting lot, which a round never replaces with a subset. Each
+  held change records the lot id at which its current version was first held; the lot
+  takes a new id only when its content changes, and `jumelle approve <id>` applies the
+  changes held at or before that id that are unchanged. The `mass-deletion-held` event
+  follows the held counts, not the id (status.json shows the current id). The separate
+  repair-pinned lot is gone: every lot is sticky.
 - `--allow-mass-delete` on `jumelle run` and `jumelle watch` approves the first full round
-  only, in whichever connection it happens; a round that fails before it starts applying
+  only, in whichever connection it happens, if it starts within 10 minutes of the start
+  of the command; a round that fails before it starts applying
   approved changes does not use it, one that starts applying them does, even if it fails
   later. `jumelle status` points to `jumelle approve <lot-id>` for a held lot.
 - Trash pruning never deletes, for size, a batch less than 24 hours old (one dated in

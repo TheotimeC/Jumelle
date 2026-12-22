@@ -497,8 +497,10 @@ pub enum Event {
         /// See [`Blocked::detail`].
         detail: String,
     },
-    /// The mass-change guard held changes back (new, or a different count or lot):
-    /// deletions, and on Windows overwrites (the name is kept from before ADR 0021).
+    /// The mass-change guard held changes back (a new lot, or different counts):
+    /// deletions, and on Windows overwrites (the name is kept from before ADR 0021). A new
+    /// lot id alone (a held change took a new version) emits no event: status.json shows
+    /// the current id.
     MassDeletionHeld {
         /// See [`HeldLot::id`].
         id: Option<u64>,
@@ -1492,7 +1494,10 @@ impl Shared {
         );
         for lot in &held {
             let before = inner.held.iter().find(|l| l.side == lot.side);
-            let key = |l: &HeldLot| (l.id, l.deletions, l.overwrites);
+            // Not the id: it changes whenever a held change takes a new version (ADR
+            // 0021), possibly every round while an agent edits a held file; status.json
+            // always shows the current one.
+            let key = |l: &HeldLot| (l.deletions, l.overwrites);
             if before.is_none_or(|b| key(b) != key(lot)) {
                 inner.emit(Event::MassDeletionHeld {
                     id: lot.id,
