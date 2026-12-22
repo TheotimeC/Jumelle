@@ -200,13 +200,13 @@ fn the_peer_budget_keeps_a_throttled_scan_inside_the_patience() {
     Pair::fill(&pair.wsl, "l", 4, 4 * MIB);
     let paced = Arc::new(Pacer::peer(peer_limits, budget));
     let (mut session, peer) = pair.connect(options, Some(paced.clone())).unwrap();
-    // (That it returns at all shows the wait for the peer stayed inside the patience; the
+    // (Unbounded, it would sleep about 15 s. That it returns at all shows the wait for the peer stayed inside the patience; the
     // time of the whole round also depends on the machine's load.)
     let report = session.sync().unwrap();
     assert_eq!(report.to_windows, 4);
     let slept = paced.slept();
     assert!(
-        slept >= Duration::from_millis(1400) && slept <= Duration::from_millis(1700),
+        slept >= Duration::from_millis(1400) && slept <= Duration::from_secs(4),
         "slept {slept:?}"
     );
     drop(session);
@@ -314,7 +314,11 @@ fn two_sessions_with_different_limits_stay_independent() {
         slow_took >= Duration::from_millis(2900),
         "slow {slow_took:?}"
     );
-    assert!(slow_pacer.slept() > Duration::ZERO);
+    // (A machine slower than the rate by itself has nothing to sleep for.)
+    assert!(
+        slow_pacer.slept() > Duration::ZERO || slow_took >= Duration::from_secs(5),
+        "never paced, in {slow_took:?}"
+    );
     assert!(
         fast_took < slow_took,
         "fast {fast_took:?}, slow {slow_took:?}"

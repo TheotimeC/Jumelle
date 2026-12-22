@@ -400,7 +400,8 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        rename_retrying(&temp, path)
+        // Longer than for a status file: giving up here fails a whole round.
+        rename_waiting(&temp, path, STATE_PATIENCE)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -917,12 +918,22 @@ impl<D: Disk> StateStore<D> {
 /// has open without sharing deletion (an antivirus scanning the state just written, most
 /// readers) fails until it is closed: retry for half a second.
 pub(crate) fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
-    let mut attempt = 0;
+    rename_waiting(from, to, Duration::from_millis(500))
+}
+
+/// How long the agreed state waits for a program holding one of its files: an antivirus
+/// on a loaded machine can take more than half a second.
+const STATE_PATIENCE: Duration = Duration::from_secs(3);
+
+/// [`rename_retrying`] for up to `patience`.
+fn rename_waiting(from: &Path, to: &Path, patience: Duration) -> io::Result<()> {
+    let mut waited = Duration::ZERO;
     loop {
         match std::fs::rename(from, to) {
-            Err(e) if held_open(&e) && attempt < 20 => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(25));
+            Err(e) if held_open(&e) && waited < patience => {
+                const STEP: Duration = Duration::from_millis(25);
+                std::thread::sleep(STEP);
+                waited += STEP;
             }
             r => return r,
         }
@@ -1081,7 +1092,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(60));
                     drop(reader);
                 });
-                rename_retrying(&from, &to).unwrap();
+                rename_waiting(&from, &to, STATE_PATIENCE).unwrap();
             });
             assert_eq!(std::fs::read(&to).unwrap(), b"new");
         }
