@@ -3,7 +3,11 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-22
+
+Upgrading from 0.4.0: run the new `install.ps1`, which stops the daemon and starts it
+again. Sessions, settings and the agreed state stay as they are, and the 0.4.0 peer works
+(the wire protocol is unchanged).
 
 ### Changed
 
