@@ -1880,6 +1880,114 @@ mod tests {
         assert_eq!(a.deleted_windows, 3);
     }
 
+    /// Review finding: a targeted (watch) round that held other deletions replaced the lot
+    /// `jumelle repair` held with an unpinned one, and the repair-held deletion was then
+    /// applied by the next full round under the threshold, unapproved.
+    #[test]
+    fn a_round_that_holds_other_deletions_keeps_the_repair_held_ones() {
+        use crate::decisions::{Decided, Decisions, HeldChange, HeldRound, held_round};
+        let mut files: Vec<(String, u8)> = vec![("a".into(), 1)];
+        files.extend((0..5).map(|i| (format!("big/f{i}"), 1)));
+        files.extend((0..20).map(|i| (format!("z{i}"), 1)));
+        let refs: Vec<(&str, u8)> = files.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+        let base = tree(&refs, &[]);
+        let without = |gone: &[&str]| {
+            let mut t = base.clone();
+            t.files.retain(|p, _| !gone.contains(&p.as_str()));
+            t
+        };
+        let mut decisions = Decisions::default();
+        let state = |c: &Case, path: &str| {
+            let of = |t: &Tree| match t.files.get(path) {
+                Some(v) => Some(Entry::File(*v)),
+                None if t.dirs.contains(path) => Some(Entry::Dir),
+                None => None,
+            };
+            [of(&c.windows), of(&c.wsl)]
+        };
+        let rules = Rules::new::<&str>(Policy::AlphaWins, &[]).unwrap();
+        let round = |case: &mut Case, decisions: &mut Decisions, repair: bool, id: u64| {
+            case.pinned = decisions.held.as_ref().and_then(|h| h.pinned());
+            let actions = case.run();
+            let decided = Decided::new(case.scope.as_ref(), None, std::iter::empty());
+            let held: HeldRound = held_round(
+                decisions.held.as_ref(),
+                &actions,
+                case.scope.is_none(),
+                case.direction,
+                &decided,
+                |p| state(case, p),
+                repair,
+            );
+            decisions.record_round(&rules, &actions, &held, || id, 0, &decided);
+            (actions, held)
+        };
+
+        // WSL deleted a; `jumelle repair` (threshold 0) holds it as lot 7, pinned.
+        let mut case = Case::new(Some(&base), base.clone(), without(&["a"]));
+        case.mass = MassDelete {
+            count: 0,
+            fraction: 0.0,
+        };
+        let (a, _) = round(&mut case, &mut decisions, true, 7);
+        assert_eq!(a.deleted_windows, 0);
+        let lot = decisions.held.clone().unwrap();
+        assert!(lot.pinned && lot.id == 7 && lot.paths.len() == 1, "{lot:?}");
+
+        // A watch round over big/ only, where the agent deleted every file (more than
+        // the limit of 3): a new lot, which keeps a (outside its scope) and stays pinned.
+        case.mass = MassDelete {
+            count: 3,
+            fraction: 0.0,
+        };
+        case.wsl = without(&["a", "big/f0", "big/f1", "big/f2", "big/f3", "big/f4"]);
+        let mut scope = Scope::default();
+        scope.add_deep("big");
+        case.scope = Some(scope);
+        let (a, held) = round(&mut case, &mut decisions, false, 12);
+        assert_eq!(a.held.len(), 5);
+        assert_eq!(held.change, HeldChange::New);
+        let lot = decisions.held.clone().unwrap();
+        let listed: Vec<&str> = lot.paths.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(listed[0], "a", "{listed:?}");
+        assert!(
+            lot.pinned && lot.id == 12 && lot.paths.len() == 6,
+            "{lot:?}"
+        );
+
+        // The agent puts big/ back: a full round under the threshold still holds a.
+        case.scope = None;
+        case.wsl = without(&["a"]);
+        let (a, _) = round(&mut case, &mut decisions, false, 13);
+        assert!(a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!(a.held.len(), 1);
+        let lot = decisions.held.clone().unwrap();
+        assert!(lot.pinned && lot.paths.len() == 1, "{lot:?}");
+
+        // A pull-only round (writes WSL only, so it neither applies nor sees a's deletion
+        // on Windows as its own) with --allow-mass-delete keeps the lot as it is.
+        case.direction = Direction::ToWsl;
+        case.allow = true;
+        let (a, held) = round(&mut case, &mut decisions, false, 14);
+        assert!(a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!(held.change, HeldChange::Same);
+        assert!(
+            decisions
+                .held
+                .as_ref()
+                .is_some_and(|h| h.pinned && h.id == 13)
+        );
+
+        // Approved: applied, and the lot is gone.
+        case.direction = Direction::Both;
+        case.allow = false;
+        case.approved = decisions.held.as_ref().map(|h| h.approved());
+        let (a, held) = round(&mut case, &mut decisions, false, 15);
+        assert_eq!(displaced(&a.displace_windows), [("a", Store::Trash)]);
+        assert_eq!(held.change, HeldChange::Clear);
+        assert!(decisions.held.is_none());
+    }
+
     #[test]
     fn held_deletions_are_listed_and_an_approval_exempts_only_unchanged_ones() {
         let files: Vec<(String, u8)> = (0..6).map(|i| (format!("f{i}"), 1)).collect();

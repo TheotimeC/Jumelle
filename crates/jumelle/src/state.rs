@@ -459,9 +459,16 @@ pub(crate) struct StateStore<D> {
     /// were skipped so as never to reuse one, which a record appended there would read as
     /// a gap): the next write starts again from a snapshot.
     rebase: bool,
+    /// The journal on disk does not name the snapshot on disk (a compaction cut short, or
+    /// an older Jumelle rewrote the snapshot; see [`open_fresh`](Self::open_fresh)): a
+    /// record appended to it would not be read.
+    foreign: bool,
     /// Lots without a commit, as the files hold them: a compaction writes them in the
     /// snapshot, until a full round recovers and closes them.
     open: Vec<OpenLot>,
+    /// The lots a full round's recovery keeps open (see [`keep_open`](Self::keep_open)),
+    /// until the round's commit.
+    keep: Option<Vec<u64>>,
     /// The journal is compacted into a new snapshot when a commit would make it larger
     /// than this, or than the snapshot.
     pub compact_at: u64,
@@ -518,7 +525,9 @@ impl<D: Disk> StateStore<D> {
             snapshot_len,
             snapshot_id: snapshot_id(snapshot.as_deref()),
             rebase: false,
+            foreign: false,
             open: Vec::new(),
+            keep: None,
             compact_at: 1 << 20,
         };
         let Some(base) = base else {
@@ -584,7 +593,10 @@ impl<D: Disk> StateStore<D> {
     /// folder that changed mid-session; a newer format is not an error here). The next
     /// write starts again from the state in memory: a first-sync intent (which forgets the
     /// state when replayed) appended after the records already there, so that the files
-    /// keep describing the old state until it is written; or a snapshot.
+    /// keep describing the old state until it is written; or a snapshot. If the journal
+    /// does not name the snapshot (its records are not read), the intent starts it again
+    /// instead, under a header naming the snapshot: appended to the old journal, it would
+    /// be ignored with it, and an interrupted reset would load the old state again.
     pub(crate) fn open_fresh(disk: D) -> io::Result<Self> {
         Self::fresh(disk, false)
     }
@@ -609,23 +621,30 @@ impl<D: Disk> StateStore<D> {
             }
             read_decisions(&mut disk)?;
         }
-        let base_seq = snapshot
+        let base = snapshot
             .as_deref()
-            .and_then(|b| decode_snapshot(b).ok().flatten())
-            .map_or(0, |s| s.seq);
+            .and_then(|b| decode_snapshot(b).ok().flatten());
+        let base_seq = base.as_ref().map_or(0, |s| s.seq);
         let decoded = journal
             .as_deref()
             .and_then(|b| journal::decode(b, base_seq).ok())
             .unwrap_or_default();
+        let id = snapshot_id(snapshot.as_deref());
+        // Without a snapshot the journal is never read: its records only count numbers.
+        let foreign = base.is_some()
+            && decoded.raw_end > 0
+            && !(decoded.version == journal::VERSION && decoded.snapshot == id);
         Ok(Self {
             disk,
             next_seq: base_seq.max(decoded.last_seq) + 1,
             end: decoded.end,
             raw_end: decoded.raw_end,
-            snapshot_id: snapshot_id(snapshot.as_deref()),
+            snapshot_id: id,
             snapshot_len: snapshot.map_or(0, |b| b.len() as u64),
             rebase: true,
+            foreign,
             open: Vec::new(),
+            keep: None,
             compact_at: 1 << 20,
         })
     }
@@ -737,6 +756,10 @@ impl<D: Disk> StateStore<D> {
         if self.rebase {
             match base {
                 Some(saved) => self.compact(saved)?,
+                // A journal that names another snapshot is not read: started again under
+                // a header naming the snapshot (the intent keeps the next number, read
+                // even after the gap, see `journal::decode`).
+                None if self.foreign => self.end = 0,
                 // Appended after every counted record: replayed, it forgets the state.
                 None => self.end = self.raw_end,
             }
@@ -753,6 +776,8 @@ impl<D: Disk> StateStore<D> {
             });
         }
         let lot = self.append(&records, true)?;
+        // Written after the header of a journal this store started, or of one it reads.
+        self.foreign = false;
         if first {
             self.open.clear();
         } else if let Some(Record::Intent(intent)) = records.into_iter().next() {
@@ -781,11 +806,19 @@ impl<D: Disk> StateStore<D> {
         .map(drop)
     }
 
+    /// After a full round's recovery: of the open lots after the ones its commit closes
+    /// (see [`journal::Recovery`]), only `open` stay open. The next commit closes the
+    /// others too, with a snapshot (a commit record closes the lots up to an id only).
+    pub(crate) fn keep_open(&mut self, open: &[OpenLot]) {
+        self.keep = Some(open.iter().map(|l| l.lot).collect());
+    }
+
     /// Ends a round: `entries` are what it settled, `next` the resulting state. Closes lot
-    /// `lot` (if the round wrote an intent) and the open lots up to `closes`. Compacts
-    /// into a new snapshot (which keeps the lots still open) after a first sync, after a
-    /// failed write, or when the journal grows past [`compact_at`](Self::compact_at) and
-    /// the snapshot's size.
+    /// `lot` (if the round wrote an intent), the open lots up to `closes`, and those its
+    /// recovery did not keep open (see [`keep_open`](Self::keep_open)). Compacts into a
+    /// new snapshot (which keeps the lots still open) after a first sync, after a failed
+    /// write, when lots after `closes` are closed, or when the journal grows past
+    /// [`compact_at`](Self::compact_at) and the snapshot's size.
     pub(crate) fn commit(
         &mut self,
         first: bool,
@@ -794,14 +827,21 @@ impl<D: Disk> StateStore<D> {
         entries: &[Change],
         next: &Saved,
     ) -> io::Result<()> {
-        if !first && !self.rebase && entries.is_empty() && lot.is_none() && closes == 0 {
-            return Ok(());
-        }
         // What the round's state no longer holds open, whether or not the files get to
         // say so (a failed write makes the next one a snapshot of this).
         self.open.retain(|l| Some(l.lot) != lot && l.lot > closes);
+        let mut trimmed = false;
+        if let Some(keep) = self.keep.take() {
+            let kept = self.open.len();
+            self.open.retain(|l| keep.contains(&l.lot));
+            trimmed = self.open.len() != kept;
+        }
+        if !first && !self.rebase && !trimmed && entries.is_empty() && lot.is_none() && closes == 0
+        {
+            return Ok(());
+        }
         let size = self.end + journal::COMMIT_OVERHEAD + journal::entries_len(entries);
-        if first || self.rebase || size > self.compact_at.max(self.snapshot_len) {
+        if first || self.rebase || trimmed || size > self.compact_at.max(self.snapshot_len) {
             return self.compact(next);
         }
         let record = Record::Commit {
@@ -827,6 +867,7 @@ impl<D: Disk> StateStore<D> {
         self.snapshot_len = bytes.len() as u64;
         self.snapshot_id = snapshot_id(Some(&bytes));
         self.rebase = false;
+        self.foreign = false;
         // Not flushed: see above.
         let header = journal::header(&self.snapshot_id);
         match self.disk.write_journal(0, &header, false) {
@@ -856,7 +897,10 @@ fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
 
 /// An in-memory [`Disk`] for tests and the simulation, with crash injection: after
 /// `crash_in` more operations, the next one fails as a crash would leave it (a journal
-/// write cut after a seeded number of bytes, a snapshot left as it was).
+/// write cut after a seeded number of bytes, a snapshot left as it was). With
+/// `power_cut`, the crash is a power cut: the journal is left as it was at its last
+/// flush (`flushed`), every write not flushed since lost. The snapshot and the decisions
+/// file are always flushed before they replace the old ones.
 #[cfg(any(test, feature = "fuzzing"))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemDisk {
@@ -870,15 +914,26 @@ pub(crate) struct MemDisk {
     /// Every write, and the flushed ones.
     pub writes: usize,
     pub syncs: usize,
+    /// The next crash is a power cut.
+    pub power_cut: bool,
+    /// The journal as of its last flush (what a power cut leaves). A test that writes
+    /// `journal` itself sets it too.
+    pub flushed: Option<Vec<u8>>,
+    /// Snapshots written.
+    pub snapshots: usize,
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
 impl MemDisk {
-    /// True if this operation is the crash.
+    /// True if this operation is the crash (after a power cut, the journal is back to its
+    /// last flush).
     pub(crate) fn tick(&mut self) -> bool {
         match &mut self.crash_in {
             Some(0) => {
                 self.crash_in = None;
+                if self.power_cut {
+                    self.journal = self.flushed.clone();
+                }
                 true
             }
             Some(n) => {
@@ -903,6 +958,10 @@ impl Disk for MemDisk {
 
     fn write_journal(&mut self, offset: u64, bytes: &[u8], sync: bool) -> io::Result<()> {
         let crash = self.tick();
+        if crash && self.power_cut {
+            // Not flushed: none of it reached the disk.
+            return Err(crashed());
+        }
         let journal = self.journal.get_or_insert_with(Vec::new);
         journal.resize(offset as usize, 0);
         if crash {
@@ -913,7 +972,10 @@ impl Disk for MemDisk {
         }
         journal.extend_from_slice(bytes);
         self.writes += 1;
-        self.syncs += usize::from(sync);
+        if sync {
+            self.syncs += 1;
+            self.flushed = self.journal.clone();
+        }
         Ok(())
     }
 
@@ -924,6 +986,7 @@ impl Disk for MemDisk {
         self.snapshot = Some(bytes.to_vec());
         self.writes += 1;
         self.syncs += 1;
+        self.snapshots += 1;
         Ok(())
     }
 
@@ -1262,6 +1325,83 @@ mod tests {
         assert_eq!(reopen(&disk).1.saved, Some(next));
     }
 
+    /// The intent is flushed before `begin` returns (SPEC §11): a power cut at any later
+    /// point keeps it, so the interrupted round is recovered and its lot id never issued
+    /// again. Review finding: nothing failed if it was written without a flush.
+    #[test]
+    fn the_intent_survives_a_power_cut_right_after_it() {
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let t = [dir_entry("t")];
+        for base in [Some(sample()), None] {
+            let mut s = store.clone();
+            let syncs = s.disk_mut().syncs;
+            let first = base.is_none();
+            let i = Intent {
+                first,
+                ..intent(&t)
+            };
+            let lot = s.begin(base.as_ref(), i, &[]).unwrap();
+            assert!(s.disk_mut().syncs > syncs, "the intent was not flushed");
+            // Progress (not flushed), then the power goes during the next write.
+            s.progress(lot, &t).unwrap();
+            s.disk_mut().power_cut = true;
+            s.disk_mut().crash_in = Some(0);
+            assert!(s.progress(lot, &t).is_err());
+            let (again, loaded) = reopen(s.disk_mut());
+            assert!(again.next_seq() > lot, "lot {lot} could be issued again");
+            if first {
+                assert_eq!(loaded.saved, None, "the reset was lost");
+            } else {
+                assert_eq!(loaded.saved, Some(sample()), "unflushed progress kept");
+                let open: Vec<u64> = loaded.open.iter().map(|l| l.lot).collect();
+                assert_eq!(open, [lot], "the interrupted round is not recovered");
+            }
+        }
+    }
+
+    #[test]
+    fn a_recovery_closes_the_lots_after_one_it_keeps_open() {
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        // Lots interrupted one after the other: the first targets a path a scan cannot
+        // read, the others do not.
+        let mut lots = Vec::new();
+        for path in ["held/x", "a", "b", "c"] {
+            let (mut again, _) = reopen(store.disk_mut());
+            lots.push(
+                again
+                    .begin(Some(&sample()), intent(&[dir_entry(path)]), &[])
+                    .unwrap(),
+            );
+            store = again;
+        }
+        let (mut store, loaded) = reopen(store.disk_mut());
+        assert_eq!(loaded.open.len(), 4);
+        // A full round's recovery keeps only the first open; its commit (here with nothing
+        // else to record) closes the others, though they come after it.
+        let recovery = journal::recover_lots(
+            loaded.open,
+            &mut sample().agreed,
+            &crate::settle::View::default(),
+            &crate::settle::View::default(),
+            &["held"],
+        );
+        assert_eq!(recovery.open.len(), 1);
+        store.keep_open(&recovery.open);
+        store
+            .commit(false, None, recovery.closes, &[], &sample())
+            .unwrap();
+        let (mut store, loaded) = reopen(store.disk_mut());
+        let open: Vec<u64> = loaded.open.iter().map(|l| l.lot).collect();
+        assert_eq!(open, [lots[0]]);
+        // The next commit keeps it open, without rewriting anything.
+        let writes = store.disk_mut().writes;
+        store.commit(false, None, 0, &[], &sample()).unwrap();
+        assert_eq!(store.disk_mut().writes, writes);
+        assert_eq!(reopen(store.disk_mut()).1.open.len(), 1);
+    }
+
     #[test]
     fn open_lots_are_kept_through_compactions_until_a_full_round_closes_them() {
         let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
@@ -1550,6 +1690,61 @@ mod tests {
         let (_, loaded) = reopen(moved.disk_mut());
         assert_eq!(loaded.saved, Some(sample()));
         assert_eq!(loaded.open.len(), 1);
+    }
+
+    /// Review finding: the first-sync intent of `--reset-state` was appended to a journal
+    /// that names another snapshot (a compaction cut short, or a journal left by a
+    /// downgrade to 0.3), so it was ignored with that journal and an interrupted reset
+    /// loaded the old state again.
+    #[test]
+    fn an_interrupted_reset_forgets_the_state_whatever_journal_it_finds() {
+        let first = Intent {
+            first: true,
+            ..Intent::default()
+        };
+        let t = [dir_entry("t")];
+        let mut next = sample();
+        journal::apply(&mut next.agreed, &t);
+        // A compaction cut by a power cut between the snapshot and the journal (whose new
+        // header was not flushed): the journal names the old snapshot.
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
+        // (A skipped number makes the commit a compaction.)
+        store.raise_next_seq(store.next_seq() + 1);
+        store.disk_mut().crash_in = Some(1);
+        store.disk_mut().power_cut = true;
+        store.commit(false, Some(lot), 0, &t, &next).unwrap();
+        let cut = store.into_disk();
+        let (_, loaded) = reopen(&cut);
+        assert_eq!(loaded.saved, Some(next.clone()));
+        assert!(loaded.note.is_some_and(|n| n.contains("another snapshot")));
+        // This build's state, then Jumelle 0.3 rewrote the snapshot (its own format, which
+        // numbers nothing) and left the journal, whose numbers are past the snapshot's.
+        let (mut store, _) = StateStore::open(MemDisk::default()).unwrap();
+        store.commit(true, None, 0, &[], &sample()).unwrap();
+        for _ in 0..3 {
+            let lot = store.begin(Some(&sample()), intent(&t), &[]).unwrap();
+            store.commit(false, Some(lot), 0, &[], &sample()).unwrap();
+        }
+        let downgraded = MemDisk {
+            snapshot: Some(encode_v1(&next)),
+            ..store.into_disk()
+        };
+        assert_eq!(reopen(&downgraded).1.saved, Some(next.clone()));
+        for disk in [cut, downgraded] {
+            let mut fresh = StateStore::open_fresh(disk).unwrap();
+            let lot = fresh.begin(None, first.clone(), &[]).unwrap();
+            // Interrupted there: the state is forgotten, and the lot's number counts.
+            let (again, loaded) = reopen(fresh.disk_mut());
+            assert_eq!(loaded.saved, None, "the old state came back");
+            assert!(again.next_seq() > lot);
+            // Its commit writes the new state.
+            fresh.commit(true, Some(lot), 0, &[], &sample()).unwrap();
+            assert_eq!(reopen(fresh.disk_mut()).1.saved, Some(sample()));
+            // A crash cutting the intent leaves the old state, unchanged (nothing was
+            // done: the round stops when its intent cannot be written).
+        }
     }
 
     /// A store with a snapshot and lots 2..=5 in its journal (each committed).

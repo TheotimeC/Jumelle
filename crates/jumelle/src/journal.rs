@@ -408,7 +408,11 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
                     // Ignored; only its number counts.
                 } else if seq <= snapshot_seq && out.records.is_empty() {
                     // Already in the snapshot (compaction stopped before truncating).
-                } else if seq != expected {
+                } else if seq != expected
+                    // A first-sync intent (`--reset-state`) forgets the state: it needs
+                    // none of the records before it, and keeps its number after a gap.
+                    && !(seq > expected && matches!(&record, Record::Intent(i) if i.first))
+                {
                     stop(
                         &mut out,
                         Stop::Gap {
@@ -418,7 +422,7 @@ pub(crate) fn decode(bytes: &[u8], snapshot_seq: u64) -> Result<Decoded, Newer> 
                     );
                 } else {
                     out.records.push((seq, record));
-                    expected += 1;
+                    expected = seq.saturating_add(1);
                     fresh_end = Some(offset + RECORD_OVERHEAD + body.len());
                 }
             }
@@ -662,7 +666,7 @@ pub(crate) fn agreed_state(agreed: &Agreed, path: &str) -> State {
     }
 }
 
-fn view_state(view: &View, path: &str) -> State {
+pub(crate) fn view_state(view: &View, path: &str) -> State {
     match view.files.get(path) {
         Some(v) => Some(Entry::File(*v)),
         None if view.dirs.contains(path) => Some(Entry::Dir),
@@ -706,17 +710,21 @@ pub(crate) struct Recovery {
     pub last: u64,
     /// The round's commit closes every open lot up to this id (0: none).
     pub closes: u64,
-    /// The lots still open after the commit, oldest first.
+    /// The lots still open after the commit, oldest first: only those with a target the
+    /// scans could not read (the commit also closes the others after `closes`, see
+    /// [`StateStore::keep_open`](crate::state::StateStore::keep_open)).
     pub open: Vec<OpenLot>,
 }
 
 /// Recovery of the open lots in a full round, after the scans, the identity check and
 /// the holding of unreadable paths (see [`recover`]); also decides which lots the round's
 /// commit closes. A lot with a target at or below a path a scan could not read (`""`:
-/// the whole tree) stays open, with every lot after it (a commit closes the lots up to
-/// an id): that path is held at its agreed entry, so the round could neither confirm nor
-/// decide the target, and a later full round that reads it recovers it. Recording a
-/// target later is as safe as now: it is recorded only once both scans show it.
+/// the whole tree) stays open: that path is held at its agreed entry, so the round could
+/// neither confirm nor decide the target, and a later full round that reads it recovers
+/// it. Recording a target later is as safe as now: it is recorded only once both scans
+/// show it. Every other lot is closed, also those after a lot kept open (a commit record
+/// closes the lots up to an id: the store then writes a snapshot instead), so that a
+/// path that stays unreadable keeps only its own lots open, not every later one.
 pub(crate) fn recover_lots(
     open: Vec<OpenLot>,
     agreed: &mut Agreed,
@@ -736,13 +744,10 @@ pub(crate) fn recover_lots(
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     };
-    let kept = open
-        .iter()
-        .position(|l| l.targets.iter().any(|(path, _)| held(path)));
-    let (closes, open) = match kept {
-        Some(i) => (open[i].lot - 1, open[i..].to_vec()),
-        None => (last, Vec::new()),
-    };
+    let open: Vec<OpenLot> = (open.into_iter())
+        .filter(|l| l.targets.iter().any(|(path, _)| held(path)))
+        .collect();
+    let closes = open.first().map_or(last, |l| l.lot - 1);
     Recovery {
         entries,
         last,
@@ -1367,8 +1372,18 @@ mod tests {
                 unreadable,
             );
             assert_eq!((r.last, r.closes), (8, 4), "{unreadable:?}");
-            assert_eq!(r.open, open[1..].to_vec());
+            assert_eq!(r.open, open[1..2].to_vec());
         }
+        // Review finding: lots after one kept open used to stay open too, all their
+        // targets carried in every snapshot and checked again every full round, for as
+        // long as the path stayed unreadable (a WSL folder made unreadable, then rounds
+        // interrupted). Only the lots with a target there stay open.
+        let mut more = open.clone();
+        more.extend((10..20).map(|n| lot(n, &["e"])));
+        more.push(lot(21, &["d/y"]));
+        let r = recover_lots(more.clone(), &mut Agreed::default(), &both, &both, &["d"]);
+        assert_eq!((r.last, r.closes), (21, 4));
+        assert_eq!(r.open, vec![more[1].clone(), more[13].clone()]);
         // A sibling with the same prefix is not below it.
         let r = recover_lots(
             open.clone(),

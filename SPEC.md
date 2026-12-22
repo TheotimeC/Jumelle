@@ -575,6 +575,14 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
 > usual and, like every other deletion, counted against the threshold. Another id is
 > refused (exit 2). `--allow-mass-delete` still approves a whole run. Lot ids are never
 > reused, even after damage to the journal (see §11).
+>
+> A lot `jumelle repair` held is *pinned*: a later round holds its deletions whatever the
+> threshold, and a round never drops one of them that it did not apply while both sides
+> still hold what they held then. A round that holds other deletions (a watch round over
+> other folders, a mode that does not write that side, a round whose plan for the path
+> changed with its mode, an `--allow-mass-delete` round that did not delete it) makes a
+> new lot that lists them with its own and stays pinned; `jumelle approve <lot-id>`
+> approves every deletion the lot lists, as for any lot.
 
 ---
 
@@ -669,8 +677,11 @@ The path guard, used for every write, rename, trash and conflict placement:
 > includes and the lots still open; formats 1 and 2 are read as is and rewritten at the
 > first write) and `<pair>.journal` (format 2: its header names the snapshot it follows by
 > that snapshot's checksum; a journal naming another snapshot, such as one left by a
-> downgrade to 0.3 and an upgrade, is ignored and the next write rebases; a format-1
-> journal is replayed only on a format-2 snapshot). Journal records carry *agreed entries* (a path and the state both
+> downgrade to 0.3 and an upgrade, is ignored and the next write rebases (`--reset-state`,
+> with no state to write, starts the journal again under a header naming the snapshot, so
+> that its first-sync intent is read even if the round is interrupted; such an intent is
+> read even after a gap in the numbers); a format-1 journal is replayed only on a format-2
+> snapshot). Journal records carry *agreed entries* (a path and the state both
 > sides held there), each written only once true, so any prefix of the journal is a safe
 > agreed state. Granularity: one **intent per round** (its sequence number is the lot
 > id), flushed before the plan reaches the peer and before the first Windows action; it
@@ -683,7 +694,8 @@ The path guard, used for every write, rename, trash and conflict placement:
 > per file. Restart: a lot without a commit is open; the next full round, after the
 > identity check (I7), records each of its targets that both scans show and leaves every
 > other path at its entry; a lot with a target at or below a path the scan could not read
-> stays open (with every later lot) until a full round can read it; so the reconciliation redoes or undoes what remains (a version
+> stays open until a full round can read it (only such lots: the round's commit closes
+> every other one, writing a snapshot when they come after a lot kept open); so the reconciliation redoes or undoes what remains (a version
 > moved aside whose replacement never landed is "modified against deleted" and is copied
 > again); nothing is ever moved or deleted by recovery itself (I1), and every deletion it
 > leads to passes the mass-deletion guard again (I6). Reading stops at the first torn,

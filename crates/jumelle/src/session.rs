@@ -9,7 +9,7 @@ use crate::{
     apply::{Applied, LocalPlan, apply},
     conflict_rules::Rules,
     decisions::{
-        Decided, Decisions, FrozenRecord, HeldChange, HeldLotRecord, held_change, lot_pinned,
+        Decided, Decisions, FrozenRecord, HeldChange, HeldLotRecord, HeldRound, held_round,
     },
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     lock::{PairLock, acquire as acquire_lock},
@@ -867,10 +867,11 @@ impl Session {
                 recovery.open.len()
             );
             closes = recovery.closes;
-            if let Some(store) = &mut self.store
-                && let Err(e) = store.progress(recovery.last, &recovery.entries)
-            {
-                trace!("controller", "recovery not journaled: {e}");
+            if let Some(store) = &mut self.store {
+                if let Err(e) = store.progress(recovery.last, &recovery.entries) {
+                    trace!("controller", "recovery not journaled: {e}");
+                }
+                store.keep_open(&recovery.open);
             }
             self.open_lots = recovery.open;
         }
@@ -959,15 +960,23 @@ impl Session {
         let (early, now) = Early::new(&actions, &targets);
         // Held deletions other than the waiting lot's make a new lot: its id is the
         // sequence number of this round's intent, written even if nothing else changes.
-        let held = held_change(
+        let decided = Decided::new(scope, only, scan_skipped.iter().map(String::as_str));
+        let held = held_round(
             self.decisions.held.as_ref(),
-            &actions.held,
+            &actions,
             scope.is_none(),
             options.direction,
-            &actions.queued,
+            &decided,
+            |path| {
+                [
+                    journal::view_state(&windows, path),
+                    journal::view_state(&wsl, path),
+                ]
+            },
+            self.options.hold_for_approval,
         );
         let lot = match &mut self.store {
-            Some(store) if !actions.is_empty() || held == HeldChange::New => {
+            Some(store) if !actions.is_empty() || held.change == HeldChange::New => {
                 let intent = Intent {
                     first,
                     mass_approved: actions.mass_approved,
@@ -1051,8 +1060,7 @@ impl Session {
             }
         }
         self.saved = Some(next);
-        let decided = Decided::new(scope, only, scan_skipped.iter().map(String::as_str));
-        self.record_decisions(&decided, &rules, &actions, held, lot, &mut report);
+        self.record_decisions(&decided, &rules, &actions, &held, lot, &mut report);
         if let Some(file) = &self.state_file {
             log_conflicts(file, &rules, &actions, &report, [&windows, &wsl]);
         }
@@ -1087,7 +1095,7 @@ impl Session {
         decided: &Decided<'_>,
         rules: &Rules,
         actions: &crate::reconcile::Actions,
-        held: HeldChange,
+        held: &HeldRound,
         lot: Option<u64>,
         report: &mut SyncReport,
     ) {
@@ -1097,11 +1105,6 @@ impl Session {
         // Without a journal lot (no state folder), ids continue after every id issued,
         // those of a store this session used before included: never backwards.
         let issued = self.decisions.last_lot;
-        let pinned = lot_pinned(
-            self.decisions.held.as_ref(),
-            &actions.held,
-            self.options.hold_for_approval,
-        );
         let memory_lots = &mut self.memory_lots;
         let new_id = || {
             lot.unwrap_or_else(|| {
@@ -1111,7 +1114,7 @@ impl Session {
         };
         let changed = self
             .decisions
-            .record_round(rules, actions, held, new_id, created, pinned, decided)
+            .record_round(rules, actions, held, new_id, created, decided)
             || self.decisions_dirty;
         if changed {
             self.decisions_dirty = match &mut self.store {

@@ -20,8 +20,9 @@
 //!
 //! Faults: a crash stops the round at a random point (before or after the intent is
 //! written, between any two actions, after the last action, inside the commit or the
-//! compaction), possibly cutting the journal write in progress at any byte; the state is
-//! then read back from the disk, as a restarted controller would, and the next full round
+//! compaction), possibly cutting the journal write in progress at any byte, and half the
+//! time as a power cut (the journal loses what the round wrote without flushing it); the
+//! state is then read back from the disk, as a restarted controller would, and the next full round
 //! recovers the interrupted lot. A concurrent change lands between the scan and the
 //! apply, and an executor may then race with it (a displacement finds nothing to preserve,
 //! or preserves another version; a move renames another version); a crash part way
@@ -46,6 +47,11 @@
 //!   except where *hidden* entries (excluded or unsyncable content, which no scan lists)
 //!   keep a folder from being removed: that folder is released from the agreed state
 //!   ([`released_folders`]), as the controller does, and reported;
+//! * **settings files**: no action writes a protected path on Windows, whatever the
+//!   conflict rule, the mode or the round;
+//! * **repair-held deletions**: a deletion `jumelle repair` held is applied only by an
+//!   approval of a lot that lists it (or the option) while both sides hold what they held
+//!   then, also after the lot that held it was replaced;
 //! * **I6**: no side loses more files than the threshold unless approved: by the option,
 //!   or as a held deletion approved by its lot whose path both sides still hold as held
 //!   (the intent records `mass_approved` only then);
@@ -73,6 +79,9 @@
 //! * **propagation**: from a clean converged state, changes made on one side only are
 //!   mirrored exactly by one round (except paths reported).
 //!
+//! Each test counts what it exercised on its own and checks coverage floors (per 1000
+//! seeds) so that a generator change cannot make a check vacuous.
+//!
 //! A failing seed is printed; rerun it with `JUMELLE_RECONCILE_SEED=<seed>`.
 //! `JUMELLE_RECONCILE_SEEDS=<n>` runs more seeds (ignored test `reconcile_sim_long`), with
 //! `JUMELLE_RECONCILE_STEPS=<n>` steps each (default 50).
@@ -81,10 +90,7 @@ use crate::{
     Direction, Side, SkipReason, Skipped, SyncReport,
     apply::{Applied, NOT_EMPTY},
     conflict_rules::Rules,
-    decisions::{
-        Approved, Decided, Decisions, FrozenRecord, HeldChange, held_change, lot_pinned,
-        mode_refuses,
-    },
+    decisions::{Approved, Decided, Decisions, FrozenRecord, HeldChange, held_round, mode_refuses},
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
     protocol::{DisplaceReply, MoveReply},
@@ -106,7 +112,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-/// What the runs exercised, printed by the tests (`--nocapture`).
+/// What the runs of one test exercised, printed by the tests (`--nocapture`). Each test
+/// counts on its own, so that one test's counts never satisfy another's floors.
 #[derive(Default)]
 struct Stats {
     rounds: AtomicUsize,
@@ -156,49 +163,32 @@ struct Stats {
     /// Deletions of a pinned lot that a later round held again instead of applying.
     pinned_kept: AtomicUsize,
     damaged: AtomicUsize,
+    /// Crashes that were power cuts: the journal lost what was not flushed.
+    power_cuts: AtomicUsize,
+    /// Snapshots written (compactions, first syncs, rebases).
+    compactions: AtomicUsize,
+    /// Rounds checked for writes to protected paths on Windows (all of them).
+    protected_checked: AtomicUsize,
+    /// Rounds in which a protected path differed between the sides (a write on Windows
+    /// was possible, and refused).
+    protected_contested: AtomicUsize,
+    /// Repair-held deletions (also of lots replaced since) checked in later rounds.
+    repair_held_checked: AtomicUsize,
+    /// Rounds of the mode scenario, its mode switches and triggers, its queue checks
+    /// and the paths they queued.
+    mode_rounds: AtomicUsize,
+    switches: AtomicUsize,
+    triggers: AtomicUsize,
+    queue_checks: AtomicUsize,
+    queued_paths: AtomicUsize,
 }
 
-static STATS: Stats = Stats {
-    rounds: AtomicUsize::new(0),
-    first_sync_compared: AtomicUsize::new(0),
-    actions: AtomicUsize::new(0),
-    displaced_trash: AtomicUsize::new(0),
-    displaced_conflicts: AtomicUsize::new(0),
-    moves: AtomicUsize::new(0),
-    rmdirs: AtomicUsize::new(0),
-    conflicts: AtomicUsize::new(0),
-    mass_held: AtomicUsize::new(0),
-    crashes: AtomicUsize::new(0),
-    refused_concurrent: AtomicUsize::new(0),
-    one_sided_checked: AtomicUsize::new(0),
-    released: AtomicUsize::new(0),
-    crash_early: AtomicUsize::new(0),
-    crash_apply: AtomicUsize::new(0),
-    crash_commit: AtomicUsize::new(0),
-    torn: AtomicUsize::new(0),
-    lots_recovered: AtomicUsize::new(0),
-    lots_kept_open: AtomicUsize::new(0),
-    unreadable: AtomicUsize::new(0),
-    partial_applied: AtomicUsize::new(0),
-    timer_records: AtomicUsize::new(0),
-    raced: AtomicUsize::new(0),
-    checked_true: AtomicUsize::new(0),
-    entries_recovered: AtomicUsize::new(0),
-    progress_records: AtomicUsize::new(0),
-    lots_held: AtomicUsize::new(0),
-    approvals: AtomicUsize::new(0),
-    approved_deletions: AtomicUsize::new(0),
-    frozen: AtomicUsize::new(0),
-    resolves: AtomicUsize::new(0),
-    resolves_refused: AtomicUsize::new(0),
-    approvals_refused: AtomicUsize::new(0),
-    frozen_kept_unreadable: AtomicUsize::new(0),
-    approvals_refused_mode: AtomicUsize::new(0),
-    lots_kept_queued: AtomicUsize::new(0),
-    repairs: AtomicUsize::new(0),
-    pinned_kept: AtomicUsize::new(0),
-    damaged: AtomicUsize::new(0),
-};
+impl Stats {
+    /// Counters for one test run, shared by its worker threads.
+    fn leaked() -> &'static Self {
+        Box::leak(Box::default())
+    }
+}
 
 /// The tree identities of the simulated roots.
 const IDS: ([u8; 16], [u8; 16]) = ([1; 16], [2; 16]);
@@ -632,6 +622,12 @@ struct World {
     /// What watchers would have reported since the last round.
     hints: Pending,
     log: Vec<String>,
+    /// What the test counts.
+    stats: &'static Stats,
+    /// Every deletion `jumelle repair` held, with what both sides held then, while both
+    /// sides still hold it: kept whatever happens to the lot that held it (a later lot
+    /// must keep it, ADR 0017), so that a deletion that lost its protection is caught.
+    repair_held: BTreeMap<(Side, String), [Option<Entry>; 2]>,
 }
 
 /// What a watcher reports for one change.
@@ -689,7 +685,7 @@ impl Round {
 }
 
 impl World {
-    fn new(rng: &mut Rng) -> Self {
+    fn new(rng: &mut Rng, stats: &'static Stats) -> Self {
         const POLICIES: [Policy; 3] = [Policy::AlphaWins, Policy::BetaWins, Policy::Freeze];
         const PATTERNS: &[&str] = &["a", "b/", "c/**", "/A", "**/b", "*/c"];
         let policy = POLICIES[rng.below(3)];
@@ -727,6 +723,8 @@ impl World {
             next_id: 1,
             hints: Pending::default(),
             log: vec![format!("policy {policy:?}, rules {patterns:?}")],
+            stats,
+            repair_held: BTreeMap::new(),
         }
     }
 
@@ -976,7 +974,7 @@ impl World {
             && let Err(why) = self.decisions.waiting_lot(named)
         {
             // Refused before any scan, with the session's own rule: nothing changes.
-            count(&STATS.approvals_refused, 1);
+            count(&self.stats.approvals_refused, 1);
             self.refused = true;
             self.log.push(format!("approve {named}: refused ({why})"));
             return Ok(Actions::default());
@@ -986,12 +984,21 @@ impl World {
             && let Some(why) = mode_refuses(held, round.direction)
         {
             // Refused before any scan, as `Session::approve` does: nothing changes.
-            count(&STATS.approvals_refused_mode, 1);
+            count(&self.stats.approvals_refused_mode, 1);
             self.refused = true;
             self.log.push(format!("approve: refused ({why})"));
             return Ok(Actions::default());
         }
         let lot_before = self.decisions.held.clone();
+        let stats = self.stats;
+        // A repair-held deletion is the deletion repair held while both sides hold what
+        // they held then; once either side changes the path, it is another question.
+        {
+            let ((w, wd), (l, ld)) = (self.w.view(None), self.l.view(None));
+            self.repair_held.retain(|(_, path), states| {
+                [scanned(&w, &wd, path), scanned(&l, &ld, path)] == *states
+            });
+        }
         let resolving = round.resolve.as_ref().map(|(path, keep)| {
             let record = self.decisions.frozen.get(path).cloned();
             (path.clone(), *keep, record)
@@ -1024,7 +1031,7 @@ impl World {
             .filter_map(|p| self.decisions.frozen.get(p).cloned())
             .collect();
         if !unreadable.is_empty() {
-            count(&STATS.unreadable, 1);
+            count(&self.stats.unreadable, 1);
             self.log.push(format!("  unreadable {unreadable:?}"));
             let mut w = View {
                 files: wf,
@@ -1063,9 +1070,9 @@ impl World {
             let held: Vec<&str> = unreadable.iter().map(String::as_str).collect();
             let recovery =
                 journal::recover_lots(lots, agreed, &view(&wf, &wd), &view(&lf, &ld), &held);
-            count(&STATS.lots_recovered, ids.len() - recovery.open.len());
-            count(&STATS.lots_kept_open, recovery.open.len());
-            count(&STATS.entries_recovered, recovery.entries.len());
+            count(&self.stats.lots_recovered, ids.len() - recovery.open.len());
+            count(&self.stats.lots_kept_open, recovery.open.len());
+            count(&self.stats.entries_recovered, recovery.entries.len());
             self.log.push(format!(
                 "  recovered {ids:?}: {:?}, closes {}, still open {:?}",
                 recovery.entries,
@@ -1073,6 +1080,7 @@ impl World {
                 recovery.open.iter().map(|l| l.lot).collect::<Vec<_>>()
             ));
             (recovered, closes, recovered_lot) = (recovery.entries, recovery.closes, recovery.last);
+            self.store.keep_open(&recovery.open);
             self.open = recovery.open;
         }
         let agreed = self.agreed.clone();
@@ -1095,12 +1103,12 @@ impl World {
                 return Err(format!("resolve of {path}, which is not frozen"));
             };
             if !record.still_holds(&wf, &lf, agreed.as_ref()) {
-                count(&STATS.resolves_refused, 1);
+                count(&self.stats.resolves_refused, 1);
                 self.refused = true;
                 self.log.push(format!("resolve {path}: refused (changed)"));
                 return Ok(Actions::default());
             }
-            count(&STATS.resolves, 1);
+            count(&self.stats.resolves, 1);
         }
         let approved: Option<Approved> = if round.approve {
             self.decisions.held.as_ref().map(|h| h.approved())
@@ -1108,11 +1116,11 @@ impl World {
             None
         };
         if approved.is_some() {
-            count(&STATS.approvals, 1);
+            count(&self.stats.approvals, 1);
         }
         let pinned: Option<Approved> = self.decisions.held.as_ref().and_then(|h| h.pinned());
         if round.repair {
-            count(&STATS.repairs, 1);
+            count(&self.stats.repairs, 1);
         }
         let inputs = Inputs {
             agreed: agreed.as_ref(),
@@ -1142,6 +1150,42 @@ impl World {
             allow_mass_delete: round.allow,
         };
         let mut actions = reconcile(&inputs);
+        // Settings files come from Windows (SPEC §9, ADR 0007): whatever the rule, mode
+        // or round, no action writes a protected path on Windows.
+        count(&stats.protected_checked, 1);
+        let contested =
+            (wf.keys().chain(lf.keys())).any(|p| protection.covers(p) && wf.get(p) != lf.get(p));
+        count(&stats.protected_contested, usize::from(contested));
+        if let Some(p) = (actions.displace_windows.iter().map(|d| d.path.as_str()))
+            .chain((actions.move_windows.iter()).flat_map(|m| [m.from.as_str(), m.to.as_str()]))
+            .chain(actions.rmdir_windows.iter().map(String::as_str))
+            .chain(actions.mkdir_windows.iter().map(String::as_str))
+            .chain(actions.pull.iter().map(|(p, _)| p.as_str()))
+            .find(|p| protection.covers(p))
+        {
+            return Err(format!("a protected path is written on Windows: {p}"));
+        }
+        // Every deletion `jumelle repair` held, also of a lot replaced since: applied only
+        // by an approval of a lot that holds it (or the option), never by the threshold.
+        for ((side, path), states) in &self.repair_held {
+            count(&stats.repair_held_checked, 1);
+            let approved_here =
+                (approved.as_ref()).is_some_and(|a| a.get(&(*side, path.clone())) == Some(states));
+            if round.allow || approved_here {
+                continue;
+            }
+            let displaced = match side {
+                Side::Windows => &actions.displace_windows,
+                Side::Wsl => &actions.displace_wsl,
+            };
+            if displaced.iter().any(|d| &d.path == path) {
+                return Err(format!(
+                    "a deletion repair held was applied unapproved: {path} on {side:?} (the \
+                     lot waiting: {:?})",
+                    self.decisions.held
+                ));
+            }
+        }
         // A deletion `jumelle repair` held is applied by an approval (or the option) only:
         // while both sides hold what they held then, a round keeps it, whatever the
         // threshold (a normal round would apply those below it).
@@ -1168,29 +1212,29 @@ impl World {
                     .iter()
                     .any(|h| h.side == held_side && &h.path == path)
                 {
-                    count(&STATS.pinned_kept, 1);
+                    count(&self.stats.pinned_kept, 1);
                 }
             }
         }
-        count(&STATS.rounds, 1);
-        count(&STATS.actions, action_count(&actions));
-        count(&STATS.conflicts, actions.conflicts.len());
+        count(&self.stats.rounds, 1);
+        count(&self.stats.actions, action_count(&actions));
+        count(&self.stats.conflicts, actions.conflicts.len());
         count(
-            &STATS.rmdirs,
+            &self.stats.rmdirs,
             actions.rmdir_windows.len() + actions.rmdir_wsl.len(),
         );
         count(
-            &STATS.moves,
+            &self.stats.moves,
             actions.move_windows.len() + actions.move_wsl.len(),
         );
         for d in actions.displace_windows.iter().chain(&actions.displace_wsl) {
             match d.store {
-                Store::Trash => count(&STATS.displaced_trash, 1),
-                Store::Conflicts => count(&STATS.displaced_conflicts, 1),
+                Store::Trash => count(&self.stats.displaced_trash, 1),
+                Store::Conflicts => count(&self.stats.displaced_conflicts, 1),
             }
         }
         count(
-            &STATS.mass_held,
+            &self.stats.mass_held,
             actions
                 .skipped
                 .iter()
@@ -1204,7 +1248,7 @@ impl World {
             && ld == self.l.dirs_of_unprotected(&protection)
         {
             let p = plan(&wf, &lf, round.direction, &protection);
-            count(&STATS.first_sync_compared, 1);
+            count(&self.stats.first_sync_compared, 1);
             if (&p.pull, &p.push, &p.conflicts, &p.skipped)
                 != (
                     &actions.pull,
@@ -1252,7 +1296,7 @@ impl World {
                 };
                 let counted = deletions.iter().filter(|p| !exempt(p)).count();
                 let approved_here = deletions.len() - counted;
-                count(&STATS.approved_deletions, approved_here);
+                count(&self.stats.approved_deletions, approved_here);
                 if !round.allow && counted > limit {
                     return Err(format!(
                         "I6: {counted} unapproved deletions on {side}, limit {limit}"
@@ -1289,7 +1333,7 @@ impl World {
                     return Err(format!("frozen {f:?}: sides hold {versions:?}"));
                 }
             }
-            count(&STATS.frozen, actions.frozen.len());
+            count(&self.stats.frozen, actions.frozen.len());
         } else if actions.mass_approved || !actions.held.is_empty() || !actions.frozen.is_empty() {
             return Err("a first sync approved, held or froze something".into());
         }
@@ -1305,12 +1349,15 @@ impl World {
         // The journal, as the controller writes it: recovery, then the intent before any
         // action. A crash may hit any write or fall between any two actions.
         let total = action_count(&actions);
-        let held = held_change(
+        let decided = Decided::new(scope.as_ref(), only, unreadable.iter().map(String::as_str));
+        let held = held_round(
             self.decisions.held.as_ref(),
-            &actions.held,
+            &actions,
             scope.is_none(),
             round.direction,
-            &actions.queued,
+            &decided,
+            |path| [scanned(&wf, &wd, path), scanned(&lf, &ld, path)],
+            round.repair,
         );
         if round.crash {
             // Each action, the recovery, intent and commit writes, the progress batches,
@@ -1319,7 +1366,13 @@ impl World {
             let disk = self.store.disk_mut();
             disk.crash_in = Some(rng.below(events + 1));
             disk.tear = rng.next();
+            // Half the crashes are power cuts: what this round wrote to the journal without
+            // flushing it is lost (what earlier rounds wrote is taken as written back by
+            // the system since).
+            disk.power_cut = rng.chance(50);
+            disk.flushed = disk.journal.clone();
         }
+        let snapshots = self.store.disk_mut().snapshots;
         let first = agreed.is_none();
         let targets = if first {
             Vec::new()
@@ -1329,12 +1382,12 @@ impl World {
         let (mut early, now) = Early::new(&actions, &targets);
         let mut crash: Option<&AtomicUsize> = None;
         if self.store.progress(recovered_lot, &recovered).is_err() {
-            crash = Some(&STATS.crash_early);
+            crash = Some(&self.stats.crash_early);
         }
         let mut lot = None;
         // Held deletions other than the waiting lot's make a new lot, numbered by an
         // intent written even if nothing else changes.
-        if crash.is_none() && (total > 0 || held == HeldChange::New) {
+        if crash.is_none() && (total > 0 || held.change == HeldChange::New) {
             let intent = Intent {
                 first,
                 mass_approved: actions.mass_approved,
@@ -1355,7 +1408,7 @@ impl World {
                     self.max_lot = l;
                     lot = Some(l);
                 }
-                Err(_) => crash = Some(&STATS.crash_early),
+                Err(_) => crash = Some(&self.stats.crash_early),
             }
         }
 
@@ -1410,7 +1463,7 @@ impl World {
                 })?
         };
         if outcome.is_none() && crash.is_none() {
-            crash = Some(&STATS.crash_apply);
+            crash = Some(&self.stats.crash_apply);
         }
         let mut next = None;
         let mut failed = HashSet::new();
@@ -1423,7 +1476,7 @@ impl World {
                     .map(|k| k.path.clone()),
             );
             failed = done_failed;
-            count(&STATS.refused_concurrent, failed.len());
+            count(&self.stats.refused_concurrent, failed.len());
             // As the controller does after `settle`: an unreadable path keeps its entry.
             failed.extend(unreadable.iter().cloned());
             actions.skipped.extend(
@@ -1446,7 +1499,7 @@ impl World {
                 .commit(first, lot, closes, &entries, &saved(n.clone()))
                 .is_err()
             {
-                crash = Some(&STATS.crash_commit);
+                crash = Some(&self.stats.crash_commit);
             }
             next = Some(n);
         }
@@ -1458,22 +1511,25 @@ impl World {
                 no_lot = lot.is_none();
                 lot.unwrap_or(0)
             };
-            let decided = Decided::new(scope.as_ref(), only, unreadable.iter().map(String::as_str));
-            let pinned_now = lot_pinned(self.decisions.held.as_ref(), &actions.held, round.repair);
-            let changed = d.record_round(&rules, &actions, held, new_id, 0, pinned_now, &decided)
+            let changed = d.record_round(&rules, &actions, &held, new_id, 0, &decided)
                 || self.decisions_dirty;
             if no_lot {
                 return Err("a new held lot without an intent".into());
             }
             if changed && self.store.save_decisions(&d).is_err() {
-                crash = Some(&STATS.crash_commit);
+                crash = Some(&self.stats.crash_commit);
             } else {
-                if held == HeldChange::New {
-                    count(&STATS.lots_held, 1);
+                if held.change == HeldChange::New {
+                    count(&self.stats.lots_held, 1);
                     self.max_held = self.max_held.max(lot.unwrap_or(0));
                 }
                 self.decisions = d;
                 self.decisions_dirty = false;
+                if let Some(lot) = self.decisions.held.as_ref().filter(|h| h.pinned) {
+                    for p in &lot.paths {
+                        self.repair_held.insert((p.side, p.path.clone()), p.states);
+                    }
+                }
                 for f in &frozen_unread {
                     if self.decisions.frozen.get(&f.path) != Some(f) {
                         return Err(format!(
@@ -1482,7 +1538,7 @@ impl World {
                             self.decisions.frozen.get(&f.path)
                         ));
                     }
-                    count(&STATS.frozen_kept_unreadable, 1);
+                    count(&self.stats.frozen_kept_unreadable, 1);
                 }
                 // A restricted mode neither applies nor forgets the lot's deletions on the
                 // side it does not write: while all of them stay queued and the guard held
@@ -1507,7 +1563,7 @@ impl World {
                                 self.decisions.held.as_ref().map(|h| h.id)
                             ));
                         }
-                        count(&STATS.lots_kept_queued, 1);
+                        count(&self.stats.lots_kept_queued, 1);
                     }
                 }
             }
@@ -1523,8 +1579,10 @@ impl World {
             round.allow,
             total,
             match crash {
-                Some(c) if std::ptr::eq(c, &STATS.crash_early) => " (crashed before the actions)",
-                Some(c) if std::ptr::eq(c, &STATS.crash_apply) => " (crashed during the apply)",
+                Some(c) if std::ptr::eq(c, &self.stats.crash_early) =>
+                    " (crashed before the actions)",
+                Some(c) if std::ptr::eq(c, &self.stats.crash_apply) =>
+                    " (crashed during the apply)",
                 Some(_) => " (crashed after the actions)",
                 None => "",
             },
@@ -1534,14 +1592,22 @@ impl World {
                 format!(" failed {failed:?}")
             }
         ));
+        count(
+            &stats.compactions,
+            (self.store.disk_mut().snapshots).saturating_sub(snapshots),
+        );
         match crash {
             Some(point) => {
-                count(&STATS.crashes, 1);
+                count(&self.stats.crashes, 1);
                 count(point, 1);
+                count(
+                    &self.stats.power_cuts,
+                    usize::from(self.store.disk_mut().power_cut),
+                );
                 self.hints.merge(&old_hints);
                 // A restarted controller reads the state back from the disk.
                 let (back, open, store, torn, decisions) = self.read_back()?;
-                count(&STATS.torn, usize::from(torn));
+                count(&self.stats.torn, usize::from(torn));
                 check_read_back(
                     back.as_ref(),
                     first,
@@ -1551,7 +1617,7 @@ impl World {
                     next.as_ref(),
                 )?;
                 if !round.concurrent && !first {
-                    count(&STATS.checked_true, 1);
+                    count(&self.stats.checked_true, 1);
                     let (w, l) = (self.w.view(None), self.l.view(None));
                     check_true(
                         back.as_ref(),
@@ -1637,7 +1703,7 @@ impl World {
         let Some(agreed) = &self.agreed else {
             return Vec::new();
         };
-        if frozen && rng.chance(60) {
+        if frozen && rng.chance(80) {
             // Only where no action can meet the hidden file either: no other path in any
             // spelling of it or below one (a creation there clashes with the file the
             // scan missed, which the controller reports as a failure).
@@ -1773,7 +1839,9 @@ impl World {
             }
             bytes[i] ^= 1 << rng.below(8);
         }
-        count(&STATS.damaged, 1);
+        // Damage from outside is on the disk: a later power cut does not undo it.
+        disk.flushed = disk.journal.clone();
+        count(&self.stats.damaged, 1);
         self.log.push(format!(
             "-- damaged the {} at byte {i}",
             ["journal", "journal (truncated)", "snapshot", "decisions"][kind]
@@ -1792,6 +1860,13 @@ impl World {
         } else {
             self.max_lot = floor;
         }
+        // A repair-held deletion is protected by the decisions file: lost with it.
+        let pinned = decisions.held.as_ref().filter(|h| h.pinned);
+        self.repair_held.retain(|(side, path), states| {
+            pinned.is_some_and(|h| {
+                (h.paths.iter()).any(|p| (p.side, &p.path, &p.states) == (*side, path, &*states))
+            })
+        });
         self.agreed = back;
         self.open = open;
         self.store = store;
@@ -1814,6 +1889,7 @@ impl World {
         let (decisions, dirty) = self.store.load_decisions(false).unwrap();
         self.decisions = decisions;
         self.decisions_dirty = dirty;
+        self.repair_held.clear();
     }
 
     /// A file conflict decided by the policy leaves the winner on both sides and the
@@ -1974,9 +2050,9 @@ impl World {
                     && rng.chance(50)
                 {
                     let entries = t.after_apply(a, &applied(&done));
-                    count(&STATS.partial_applied, 1);
+                    count(&self.stats.partial_applied, 1);
                     if !entries.is_empty() {
-                        count(&STATS.progress_records, 1);
+                        count(&self.stats.progress_records, 1);
                         let _ = self.store.progress(lot, &entries);
                     }
                 }
@@ -2101,7 +2177,7 @@ impl World {
             {
                 let entries = t.after_apply(a, &applied(&done));
                 if !entries.is_empty() {
-                    count(&STATS.progress_records, 1);
+                    count(&self.stats.progress_records, 1);
                     if self.store.progress(lot, &entries).is_err() {
                         return Ok(None);
                     }
@@ -2116,8 +2192,8 @@ impl World {
                     && (pending.len() >= self.progress_batch
                         || (pulls_left == 0 && !pending.is_empty())))
             {
-                count(&STATS.progress_records, 1);
-                count(&STATS.timer_records, usize::from(timer));
+                count(&self.stats.progress_records, 1);
+                count(&self.stats.timer_records, usize::from(timer));
                 if self
                     .store
                     .progress(lot, &std::mem::take(&mut pending))
@@ -2147,13 +2223,13 @@ impl World {
             ));
         }
         count(
-            &STATS.released,
+            &self.stats.released,
             (report.skipped.iter())
                 .filter(|k| k.detail == KEPT_FOLDER)
                 .count(),
         );
         count(
-            &STATS.raced,
+            &self.stats.raced,
             (done.displaced.iter().flatten())
                 .filter(|r| matches!(r, DisplaceReply::Gone | DisplaceReply::Unexpected(_)))
                 .count()
@@ -2429,7 +2505,7 @@ fn check_quiescent(world: &World, rng: &mut Rng) -> Result<(), String> {
             },
         )
         .map_err(|e| ctx(&q, e))?;
-    count(&STATS.one_sided_checked, 1);
+    count(&q.stats.one_sided_checked, 1);
     // A protected file edited in WSL is restored from Windows: its WSL version goes to the
     // conflicts store, and the path is reported.
     let conflicts: Vec<&String> = round
@@ -2465,9 +2541,9 @@ fn check_quiescent(world: &World, rng: &mut Rng) -> Result<(), String> {
         .map_err(|e| ctx(&q, format!("propagation: {e}")))
 }
 
-fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
+fn run_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), String> {
     let mut rng = Rng::new(seed);
-    let mut world = World::new(&mut rng);
+    let mut world = World::new(&mut rng, stats);
     for _ in 0..rng.below(6) {
         world.outside(&mut rng, true);
         world.outside(&mut rng, false);
@@ -2521,10 +2597,12 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
             approve: false,
             approve_lot: None,
             resolve: None,
+            // Often while a conflict is frozen: its record must survive a round that cannot
+            // read it.
             unreadable: rng.chance(if world.decisions.frozen.is_empty() {
                 15
             } else {
-                40
+                80
             }),
             repair: false,
         };
@@ -2620,8 +2698,31 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
     Ok(())
 }
 
+// Coverage floors of the general scenario, per 1000 seeds of 50 steps (see `run_seeds`).
+const FLOOR_LOTS_HELD: u64 = 100;
+const FLOOR_APPROVALS: u64 = 60;
+const FLOOR_APPROVALS_REFUSED: u64 = 190;
+const FLOOR_APPROVALS_REFUSED_MODE: u64 = 37;
+const FLOOR_LOTS_KEPT_QUEUED: u64 = 14;
+const FLOOR_REPAIRS: u64 = 680;
+const FLOOR_PINNED_KEPT: u64 = 600;
+const FLOOR_REPAIR_HELD_CHECKED: u64 = 700;
+const FLOOR_FROZEN: u64 = 160;
+const FLOOR_RESOLVES: u64 = 5;
+const FLOOR_RESOLVES_REFUSED: u64 = 11;
+const FLOOR_UNREADABLE: u64 = 1000;
+const FLOOR_FROZEN_KEPT_UNREADABLE: u64 = 7;
+const FLOOR_LOTS_KEPT_OPEN: u64 = 6;
+const FLOOR_CRASHES: u64 = 500;
+const FLOOR_POWER_CUTS: u64 = 240;
+const FLOOR_TORN: u64 = 130;
+const FLOOR_COMPACTIONS: u64 = 3800;
+const FLOOR_DISPLACED_CONFLICTS: u64 = 620;
+const FLOOR_PROTECTED_CONTESTED: u64 = 6400;
+
 /// Runs the seeds on every core; the smallest failing seed is reported.
 fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
+    let stats = Stats::leaked();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
     let failure = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
@@ -2630,7 +2731,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
                 scope.spawn(move || {
                     seeds
                         .filter(|seed| seed % threads == k)
-                        .find_map(|seed| run_seed(seed, steps).err().map(|e| (seed, e)))
+                        .find_map(|seed| run_seed(seed, steps, stats).err().map(|e| (seed, e)))
                 })
             })
             .collect();
@@ -2642,31 +2743,80 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     if let Some((seed, e)) = failure {
         panic!("reconcile simulation failed, JUMELLE_RECONCILE_SEED={seed}\n{e}");
     }
-    let s = &STATS;
+    let s = stats;
     let n = |c: &AtomicUsize| c.load(Relaxed);
-    // Coverage floors: a generator change must not make the decision checks vacuous.
-    // (Counters are shared by the tests of this file, so only lower bounds hold.)
-    if seeds.end - seeds.start >= 100 {
-        for (what, c) in [
-            ("lots held", &s.lots_held),
-            ("approvals", &s.approvals),
-            ("approvals refused (wrong lot id)", &s.approvals_refused),
-            ("approvals refused (mode)", &s.approvals_refused_mode),
-            ("lots kept while queued", &s.lots_kept_queued),
-            ("repairs", &s.repairs),
-            ("repair-held deletions kept", &s.pinned_kept),
-            ("frozen conflicts", &s.frozen),
-            ("resolves", &s.resolves),
-            ("resolves refused", &s.resolves_refused),
-            ("rounds with unreadable paths", &s.unreadable),
+    // Coverage floors: a generator change must not make the checks vacuous or thin. Each
+    // is a count per 1000 seeds of 50 steps, about a third of what the fixed seeds reach.
+    let runs = (seeds.end - seeds.start) * steps as u64 / 50;
+    if runs >= 100 {
+        for (what, c, per_1000) in [
+            ("lots held", &s.lots_held, FLOOR_LOTS_HELD),
+            ("approvals", &s.approvals, FLOOR_APPROVALS),
+            (
+                "approvals refused (wrong lot id)",
+                &s.approvals_refused,
+                FLOOR_APPROVALS_REFUSED,
+            ),
+            (
+                "approvals refused (mode)",
+                &s.approvals_refused_mode,
+                FLOOR_APPROVALS_REFUSED_MODE,
+            ),
+            (
+                "lots kept while queued",
+                &s.lots_kept_queued,
+                FLOOR_LOTS_KEPT_QUEUED,
+            ),
+            ("repairs", &s.repairs, FLOOR_REPAIRS),
+            (
+                "repair-held deletions kept",
+                &s.pinned_kept,
+                FLOOR_PINNED_KEPT,
+            ),
+            (
+                "repair-held deletions checked in later rounds",
+                &s.repair_held_checked,
+                FLOOR_REPAIR_HELD_CHECKED,
+            ),
+            ("frozen conflicts", &s.frozen, FLOOR_FROZEN),
+            ("resolves", &s.resolves, FLOOR_RESOLVES),
+            (
+                "resolves refused",
+                &s.resolves_refused,
+                FLOOR_RESOLVES_REFUSED,
+            ),
+            (
+                "rounds with unreadable paths",
+                &s.unreadable,
+                FLOOR_UNREADABLE,
+            ),
             (
                 "frozen records kept while unreadable",
                 &s.frozen_kept_unreadable,
+                FLOOR_FROZEN_KEPT_UNREADABLE,
+            ),
+            ("lots kept open", &s.lots_kept_open, FLOOR_LOTS_KEPT_OPEN),
+            ("crashes", &s.crashes, FLOOR_CRASHES),
+            ("power cuts", &s.power_cuts, FLOOR_POWER_CUTS),
+            ("torn or damaged journals", &s.torn, FLOOR_TORN),
+            ("compactions", &s.compactions, FLOOR_COMPACTIONS),
+            (
+                "displacements to a conflicts store",
+                &s.displaced_conflicts,
+                FLOOR_DISPLACED_CONFLICTS,
+            ),
+            (
+                "rounds with a protected path contested",
+                &s.protected_contested,
+                FLOOR_PROTECTED_CONTESTED,
             ),
         ] {
+            let floor = (per_1000 * runs / 1000).max(1);
             assert!(
-                n(c) > 0,
-                "the simulation exercised no {what}: the check is vacuous"
+                n(c) as u64 >= floor,
+                "the simulation exercised {} {what}, fewer than {floor}: the check is thin or \
+                 vacuous",
+                n(c)
             );
         }
     }
@@ -2682,7 +2832,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          {} lots kept while a restricted mode queued them, {} repairs ({} held deletions \
          kept unapproved), {} frozen conflicts \
          ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
-         unexpected), {} crashes checked against the trees",
+         unexpected), {} crashes checked against the trees, {} power cuts, {} snapshots \
+         written, {} rounds with a protected path contested, {} repair-held deletions \
+         checked in later rounds",
         n(&s.rounds),
         n(&s.first_sync_compared),
         n(&s.actions),
@@ -2722,6 +2874,10 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.partial_applied),
         n(&s.raced),
         n(&s.checked_true),
+        n(&s.power_cuts),
+        n(&s.compactions),
+        n(&s.protected_contested),
+        n(&s.repair_held_checked),
     );
 }
 
@@ -2767,23 +2923,6 @@ fn reconcile_sim_long() {
 //   neither applied nor reverted by any number of rounds in that mode (crashes
 //   included), and a switch to `two-way` mirrors them (I2 within two rounds);
 // * **I2/I3** on a copy after every step, as in the general scenario.
-
-#[derive(Default)]
-struct ModeStats {
-    rounds: AtomicUsize,
-    switches: AtomicUsize,
-    triggers: AtomicUsize,
-    queue_checks: AtomicUsize,
-    queued_paths: AtomicUsize,
-}
-
-static MODE_STATS: ModeStats = ModeStats {
-    rounds: AtomicUsize::new(0),
-    switches: AtomicUsize::new(0),
-    triggers: AtomicUsize::new(0),
-    queue_checks: AtomicUsize::new(0),
-    queued_paths: AtomicUsize::new(0),
-};
 
 /// The direction of each mode (`Mode::direction`).
 const MODES: [Direction; 4] = [
@@ -2831,8 +2970,8 @@ fn mode_round(
         ..round
     };
     let actions = world.round(rng, round)?;
-    count(&MODE_STATS.rounds, 1);
-    count(&MODE_STATS.queued_paths, actions.queued.len());
+    count(&world.stats.mode_rounds, 1);
+    count(&world.stats.queued_paths, actions.queued.len());
     check_mode_respected(d, &actions)?;
     Ok(actions)
 }
@@ -2900,7 +3039,7 @@ fn check_queue(world: &World, rng: &mut Rng, d: Direction) -> Result<(), String>
             ));
         }
     }
-    count(&MODE_STATS.queue_checks, 1);
+    count(&q.stats.queue_checks, 1);
     // The mode now allows them: two-way rounds converge (I2).
     q.log.push("-- switch to two-way".into());
     q.round(rng, Round::clean(true)).map_err(|e| ctx(&q, e))?;
@@ -2909,9 +3048,9 @@ fn check_queue(world: &World, rng: &mut Rng, d: Direction) -> Result<(), String>
         .map_err(|e| ctx(&q, format!("queued changes not mirrored: {e}")))
 }
 
-fn run_mode_seed(seed: u64, steps: usize) -> Result<(), String> {
+fn run_mode_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), String> {
     let mut rng = Rng::new(seed);
-    let mut world = World::new(&mut rng);
+    let mut world = World::new(&mut rng, stats);
     let fail = |world: &World, e: String| format!("{e}\n{}", world.log.join("\n"));
     let mut mode = MODES[rng.below(4)];
     // A full round is due after a switch to a mode that applies more.
@@ -2928,7 +3067,7 @@ fn run_mode_seed(seed: u64, steps: usize) -> Result<(), String> {
             let next = MODES[rng.below(4)];
             widened |= !next.within(mode);
             world.log.push(format!("-- mode {mode:?} -> {next:?}"));
-            count(&MODE_STATS.switches, 1);
+            count(&world.stats.switches, 1);
             mode = next;
         }
         // The engine runs the full round a wider mode asks for before any trigger.
@@ -2940,7 +3079,7 @@ fn run_mode_seed(seed: u64, steps: usize) -> Result<(), String> {
             _ => (mode, false),
         };
         if full && !widened {
-            count(&MODE_STATS.triggers, 1);
+            count(&world.stats.triggers, 1);
         }
         widened = false;
         let round = Round {
@@ -2968,6 +3107,7 @@ fn run_mode_seed(seed: u64, steps: usize) -> Result<(), String> {
 }
 
 fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
+    let stats = Stats::leaked();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
     let failure = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
@@ -2976,7 +3116,7 @@ fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
                 scope.spawn(move || {
                     seeds
                         .filter(|seed| seed % threads == k)
-                        .find_map(|seed| run_mode_seed(seed, steps).err().map(|e| (seed, e)))
+                        .find_map(|seed| run_mode_seed(seed, steps, stats).err().map(|e| (seed, e)))
                 })
             })
             .collect();
@@ -2988,15 +3128,22 @@ fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     if let Some((seed, e)) = failure {
         panic!("mode simulation failed, JUMELLE_MODES_SEED={seed}\n{e}");
     }
-    let s = &MODE_STATS;
+    let s = stats;
     let n = |c: &AtomicUsize| c.load(Relaxed);
     if seeds.end - seeds.start >= 100 {
         for (what, c) in [
-            ("rounds in a mode", &s.rounds),
+            ("rounds in a mode", &s.mode_rounds),
             ("mode switches", &s.switches),
             ("triggers", &s.triggers),
             ("queue checks", &s.queue_checks),
             ("queued paths", &s.queued_paths),
+            // Counted by this test alone: rounds of the mode scenario crash too.
+            ("crashes", &s.crashes),
+            ("power cuts", &s.power_cuts),
+            (
+                "rounds with a protected path contested",
+                &s.protected_contested,
+            ),
         ] {
             assert!(
                 n(c) > 0,
@@ -3007,8 +3154,8 @@ fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
     eprintln!(
         "mode sim: {} rounds in a mode ({} total with the convergence checks), {} mode \
          switches, {} triggers, {} queue checks, {} paths queued",
+        n(&s.mode_rounds),
         n(&s.rounds),
-        n(&STATS.rounds),
         n(&s.switches),
         n(&s.triggers),
         n(&s.queue_checks),

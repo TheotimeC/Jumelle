@@ -234,6 +234,77 @@ pub(crate) fn lot_pinned(current: Option<&HeldLotRecord>, now: &[HeldPath], repa
     repair || current.is_some_and(|lot| lot.pinned && now.iter().any(|p| lot.paths.contains(p)))
 }
 
+/// What a round does to the held lot, decided before its intent (a new lot takes the
+/// intent's sequence number) and recorded after its commit
+/// ([`Decisions::record_round`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldRound {
+    pub change: HeldChange,
+    /// The deletions the lot holds after the round: those the round held, and those of a
+    /// pinned lot that are still waiting (see [`held_round`]). Sorted.
+    pub paths: Vec<HeldPath>,
+    /// Only an approval applies the new lot (see [`lot_pinned`]).
+    pub pinned: bool,
+}
+
+/// What a round does to the held lot `current`, from its `actions`: see [`held_change`]
+/// for the deletions it held. A lot `jumelle repair` held (pinned) keeps every deletion
+/// the round did not apply and whose path both sides still hold as held (`now` gives
+/// what both scans found at a path; a path outside the round's scope or held unreadable
+/// counts as unchanged, see [`Decided::covers`]), or that is still queued on a side the
+/// mode does not write (as [`held_change`] keeps any lot): a targeted round, a mode that does not
+/// write that side, a round whose plan for the path changed with its mode, or an
+/// `--allow-mass-delete` round that did not delete it neither applies nor forgets such a
+/// deletion. The new lot then holds those deletions with the round's own, and stays
+/// pinned: approving it approves every deletion it lists, as for any lot.
+pub(crate) fn held_round(
+    current: Option<&HeldLotRecord>,
+    actions: &crate::reconcile::Actions,
+    full: bool,
+    direction: Direction,
+    decided: &Decided<'_>,
+    now: impl Fn(&str) -> [State; 2],
+    repair: bool,
+) -> HeldRound {
+    let mut paths = actions.held.clone();
+    if let Some(lot) = current.filter(|lot| lot.pinned) {
+        let deleted = |p: &HeldPath| {
+            let displaced = match p.side {
+                Side::Windows => &actions.displace_windows,
+                Side::Wsl => &actions.displace_wsl,
+            };
+            displaced.iter().any(|d| d.path == p.path)
+        };
+        let queued = |p: &HeldPath| {
+            !direction.allows(p.side)
+                && (actions.queued)
+                    .binary_search_by(|(side, path)| (*side, path.as_str()).cmp(&p.key()))
+                    .is_ok()
+        };
+        for p in &lot.paths {
+            let waiting = !decided.covers(&p.path) || now(&p.path) == p.states || queued(p);
+            if waiting
+                && !deleted(p)
+                && let Err(at) = paths.binary_search_by(|h| h.key().cmp(&p.key()))
+            {
+                paths.insert(at, p.clone());
+            }
+        }
+    }
+    let change = if actions.held.is_empty() && !full {
+        // A targeted round that held nothing: the lot as it was.
+        HeldChange::Keep
+    } else {
+        held_change(current, &paths, full, direction, &actions.queued)
+    };
+    let pinned = lot_pinned(current, &paths, repair);
+    HeldRound {
+        change,
+        paths,
+        pinned,
+    }
+}
+
 /// What a round does to the held lot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeldChange {
@@ -381,17 +452,16 @@ impl Decisions {
     }
 
     /// Records what a committed round decided, after its commit: the change to the held
-    /// lot and the frozen conflicts of `actions` where the round decided (`decided`). True
-    /// if anything changed. The one place both the session and the simulation do it.
-    #[allow(clippy::too_many_arguments)]
+    /// lot (`held`, from [`held_round`]) and the frozen conflicts of `actions` where the
+    /// round decided (`decided`). True if anything changed. The one place both the
+    /// session and the simulation do it.
     pub(crate) fn record_round(
         &mut self,
         rules: &crate::conflict_rules::Rules,
         actions: &crate::reconcile::Actions,
-        held: HeldChange,
+        held: &HeldRound,
         new_id: impl FnOnce() -> u64,
         created: u64,
-        pinned: bool,
         decided: &Decided<'_>,
     ) -> bool {
         let frozen: Vec<FrozenRecord> = (actions.frozen.iter())
@@ -403,11 +473,11 @@ impl Decisions {
             })
             .collect();
         self.record(
-            held,
-            &actions.held,
+            held.change,
+            &held.paths,
             new_id,
             created,
-            pinned,
+            held.pinned,
             frozen,
             |path| decided.covers(path),
         )
