@@ -261,7 +261,7 @@ heartbeat = "5s"                      # status.json rewritten at least this ofte
 
 # No limits unless this table is present (see "Limit what Jumelle uses").
 # [limits]
-# cpu = "25%"                         # share of all logical processors, per side (1% to 100%)
+# cpu = "25%"                         # share of all logical processors (1% to 100%); in WSL, scan and hashing only
 # max-rate = "50MiB/s"                # content hashed plus copied, per side (at least 1MiB/s)
 # priority = "low"                    # or "normal" (default)
 ```
@@ -398,9 +398,13 @@ max-rate = "100MiB/s"   # content hashed plus copied, per side
   does not slow copies to WSL, but on Windows its I/O also waits behind Defender scanning
   the files Jumelle just wrote: a copy of 10 000 files to Windows took 3.5 times as long.
   Fine for a daemon nobody waits on; leave it out for a big first sync you watch.
-- **`cpu`** is Jumelle's own CPU time, as a share of all logical processors of each side
-  (`25%` of 12 processors is 3 processors' worth). On processors with efficiency cores a
-  capped round can need up to about 1.5 times the CPU time it needs uncapped.
+- **`cpu`** is Jumelle's own CPU time, as a share of all logical processors (`25%` of 12
+  processors is 3 processors' worth). On Windows it covers everything Jumelle does. In WSL
+  it covers only the peer's **scanning and hashing**: the CPU the peer spends sending and
+  receiving copies is not counted: copying many small files, the peer can use most of a
+  processor while Windows stays at its share. Use `max-rate` to slow copies in WSL too. On
+  processors with efficiency cores a capped round can need up to about 1.5 times the CPU
+  time it needs uncapped.
 - **`max-rate`** counts the bytes each side reads to hash plus the bytes it copies; with
   `max-rate = "50MiB/s"` a first sync of 1 GiB takes about 40 s (read once to hash, once to
   copy).
@@ -415,7 +419,7 @@ max-rate = "100MiB/s"   # content hashed plus copied, per side
   file being copied and those of the few files read ahead (with their parent folders), and
   the folders a scan is going through until it ends.
 - On the WSL side, `cpu` and `max-rate` slow the peer's scanning and hashing by at most
-  30 s per round; copies both ways are paced from Windows. A peer older than 0.4 ignores
+  30 s per round; copies both ways are paced from Windows, by `max-rate` only. A peer older than 0.4 ignores
   its limits and Jumelle warns once: run `jumelle install-peer`. A modified or hostile
   peer can ignore them too; the Windows-side limits hold whatever the peer does.
 - Not counted: the antivirus scanning the files Jumelle writes (Defender's own process,

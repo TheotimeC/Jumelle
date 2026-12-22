@@ -1023,8 +1023,10 @@ workstation.
 
 ### 13.3 Resource limits (ADR 0023)
 
-`[limits]` in `jumelle.toml` (`cpu`, `max-rate`, `priority`) caps what one session uses
-on each side; absent, nothing changes and nothing is paid. Token buckets with a one-second
+`[limits]` in `jumelle.toml` (`cpu`, `max-rate`, `priority`) caps what one session uses:
+everything it does on Windows, and in WSL the peer's scanning and hashing (`cpu` does not
+count the peer's CPU for copies; `max-rate` paces copies for both sides from Windows).
+Absent, nothing changes and nothing is paid. Token buckets with a one-second
 burst are charged by the worker loops (thread CPU time, content bytes hashed or copied);
 **calm** work (scan, hashing, the pause before the intent, copies that create a file)
 sleeps when a bucket is in debt and runs at background priority with `priority = "low"`;

@@ -1078,6 +1078,7 @@ ignore = [
 # limits slow bursts down, never change what is synced; `workers` above sets the threads.
 # [limits]
 # cpu = "25%"                            # share of all logical processors, over about 1 s
+#                                        # (in WSL: the scan and hashing, not the copies)
 # max-rate = "50MiB/s"                   # file content copied or read for hashing, per side
 # priority = "low"                       # let other programs go first (default "normal")
 "#;

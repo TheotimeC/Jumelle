@@ -184,8 +184,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   replayed and recovered), `ipc_decode` (the daemon's named-pipe frames) and
   `sddl_decode` (the owner and label of whatever holds the daemon's pipe name).
 - Resource limits (ADR 0023): an optional `[limits]` table in `jumelle.toml` with `cpu`
-  (Jumelle's CPU time as a share of all logical processors, per side, `"1%"` to
-  `"100%"`), `max-rate` (content bytes hashed plus copied per second, per side, at least
+  (Jumelle's CPU time as a share of all logical processors, `"1%"` to `"100%"`; in WSL
+  it counts the peer's scan and hashing, not its copies), `max-rate` (content bytes hashed plus copied per second, per side, at least
   `1MiB/s`) and `priority = "low"` (background CPU, I/O and memory priority for the
   worker threads on Windows; nice 10 and the idle I/O class in WSL). Limits make rounds
   longer, never different: steps that move a file aside and replace it never wait, and a
