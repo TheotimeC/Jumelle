@@ -73,6 +73,7 @@ mod events;
 pub mod fuzzing;
 pub mod ipc;
 mod journal;
+mod limits;
 mod lock;
 mod options;
 mod peer;
@@ -99,6 +100,7 @@ mod watch;
 mod wire;
 
 pub use decisions::{FrozenConflict, HeldLot, PendingDecisions};
+pub use limits::{Limits, MIN_RATE, PEER_BUDGET, Priority};
 pub use options::{
     ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Mode, Progress, ProgressFn, Side,
     SyncOptions,

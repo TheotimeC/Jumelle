@@ -12,6 +12,7 @@ use crate::{
         Decided, Decisions, FrozenRecord, HeldChange, HeldLotRecord, HeldRound, held_round,
     },
     journal::{self, Change, Early, Intent, OpenLot, Summary},
+    limits::{PEER_ACK, Worker},
     lock::{PairLock, acquire as acquire_lock},
     plan::Protection,
     protocol::{
@@ -32,7 +33,7 @@ use crate::{
     store::{
         self, Bin, META_DIR, Meta, RestoreError, Restored, list_kept, restore_kept, utc_stamp,
     },
-    transfer::{Outcome, parse, receive_files, send_files},
+    transfer::{Outcome, Pacing, parse, receive_files, send_files},
     transport::Link,
     tree::Tree,
     wire::{self, FrameReader, Idle, SharedWriter, invalid},
@@ -89,6 +90,8 @@ pub struct Session {
     writer: SharedWriter,
     link: Option<Link>,
     broken: bool,
+    /// Whether the peer was checked for applying the limits (once per connection).
+    limits_checked: bool,
     /// See [`Duplex`]; must match what the peer does.
     pub(crate) duplex: Duplex,
 }
@@ -208,6 +211,7 @@ impl Session {
             writer: SharedWriter::new(output),
             link,
             broken: false,
+            limits_checked: false,
             duplex: Duplex::Full,
         };
         if let Err(e) = session.reader.read_magic() {
@@ -241,6 +245,28 @@ impl Session {
     /// The options used by the next [`sync`](Session::sync).
     pub fn options(&self) -> &SyncOptions {
         &self.options
+    }
+
+    /// After the first round of a connection with `[limits]`: a warning, once per run,
+    /// when the peer did not say it applies them (a peer older than 0.4 ignores the
+    /// environment that carries them, ADR 0023). `None` otherwise, and for a session
+    /// whose peer this side did not start.
+    pub fn limits_warning(&mut self) -> Option<String> {
+        if self.limits_checked {
+            return None;
+        }
+        self.limits_checked = true;
+        let pacer = self.options.pacer.as_ref()?;
+        let link = self.link.as_ref()?;
+        if link.stderr_has(PEER_ACK, Duration::from_millis(500)) || !pacer.first_warning() {
+            return None;
+        }
+        Some(format!(
+            "the WSL peer does not apply [limits] ({}): it predates them. Run `jumelle \
+             install-peer` to update it. Until then the Windows side and the rate of copies \
+             are still limited; the WSL side's scanning, CPU and priority are not",
+            pacer.limits().describe()
+        ))
     }
 
     /// Sets the direction of the next rounds (a mode or a trigger of a continuous
@@ -769,6 +795,8 @@ impl Session {
     fn round(&mut self, scope: Option<&Scope>, special: Special<'_>) -> io::Result<SyncReport> {
         let started = Instant::now();
         let options = self.options.clone();
+        // This thread's own CPU time counts too (ADR 0023): calm until the intent.
+        let mut paced = Worker::new(options.pacer.as_deref(), true);
         options.notify(Progress::Started {
             targeted: scope.is_some(),
         });
@@ -805,6 +833,7 @@ impl Session {
             max_entries: options.max_entries,
             workers: options.workers,
             scope: scope.cloned(),
+            pace: options.pacer.clone(),
         };
         // Scan locally while the peer scans its side.
         let (tree, cache, reader) = (&self.tree, &mut self.cache, &mut self.reader);
@@ -987,6 +1016,20 @@ impl Session {
         let (Some(meta), Some((windows_id, wsl_id))) = (meta, ids) else {
             return Err(io::Error::other("tree identities are missing"));
         };
+        // With limits, the copies that replace a file (moved aside before it lands) go
+        // first and are paid for now, before the intent: no sleep may keep a path empty
+        // longer (ADR 0023).
+        let mut actions = actions;
+        let pacing = match &options.pacer {
+            Some(pacer) => {
+                let urgent = order_copies(&mut actions, &windows, &wsl, self.duplex);
+                paced.settle();
+                pacer.prepay(urgent.bytes, urgent.bytes);
+                urgent.calm_from
+            }
+            None => (0, 0),
+        };
+        drop(paced);
         // The intent, flushed before any action on either side (SPEC §11, ADR 0016).
         let targets = if first {
             Vec::new()
@@ -1052,6 +1095,7 @@ impl Session {
             &meta,
             &options,
             recorder.as_ref(),
+            pacing,
         )?;
         for ((path, _), outcome) in actions.push.iter().zip(&done.copied[1]) {
             if matches!(outcome, Some((SkipReason::Changed, _))) {
@@ -1107,11 +1151,12 @@ impl Session {
         }
         trace!(
             "controller",
-            "round done: {} copied, {} deleted, {} resolved, {} skipped",
+            "round done: {} copied, {} deleted, {} resolved, {} skipped; paced {:?} in all",
             report.copied.len(),
             report.deleted.len(),
             report.resolved.len(),
-            report.skipped.len()
+            report.skipped.len(),
+            options.pacer.as_ref().map(|p| p.slept())
         );
         report.elapsed = started.elapsed();
         Ok(report)
@@ -1233,7 +1278,17 @@ fn execute(
     meta: &Meta,
     options: &SyncOptions,
     recorder: Option<&Recorder>,
+    (pull_calm, push_calm): (usize, usize),
 ) -> io::Result<Done> {
+    let pacer = options.pacer.as_deref();
+    let pull_pacing = Pacing {
+        pacer,
+        calm_from: pull_calm,
+    };
+    let push_pacing = Pacing {
+        pacer,
+        calm_from: push_calm,
+    };
     let displace: Vec<WireDisplace> = actions
         .displace_wsl
         .iter()
@@ -1280,7 +1335,7 @@ fn execute(
     let reader = &mut *reader;
     let (applied, pulled) = std::thread::scope(|s| -> io::Result<(Applied, Vec<Outcome>)> {
         let sender = s.spawn(|| match duplex {
-            Duplex::Full => send_files(tree, &outgoing, writer, options.workers),
+            Duplex::Full => send_files(tree, &outgoing, writer, options.workers, push_pacing),
             Duplex::Half => Ok(()),
         });
         // Copies to Windows are journaled at least every `PROGRESS_INTERVAL` too, so that
@@ -1314,6 +1369,7 @@ fn execute(
                 reader,
                 options.durability,
                 options.workers,
+                pull_pacing,
                 &|i| {
                     let (path, version) = &actions.pull[i];
                     if let Some(r) = recorder {
@@ -1344,7 +1400,7 @@ fn execute(
         result.and_then(|r| sent.map(|()| r))
     })?;
     if duplex == Duplex::Half {
-        send_files(tree, &outgoing, writer, options.workers)?;
+        send_files(tree, &outgoing, writer, options.workers, push_pacing)?;
         trace!("controller", "half-duplex send done");
     }
     let displaced: Vec<DisplaceOutcome> = reader.list(displace.len())?;
@@ -1376,6 +1432,51 @@ fn execute(
         ],
         copied: [pulled, peer_failures(pushed, actions.push.len())?],
     })
+}
+
+/// What [`order_copies`] found: the bytes of the urgent copies, and where each direction's
+/// calm copies start (pulls, pushes).
+struct Urgent {
+    bytes: u64,
+    calm_from: (usize, usize),
+}
+
+/// Orders the copies of a paced round (ADR 0023): first those that replace something
+/// on their destination (a file or folder there is moved aside or removed before the copy
+/// lands, so the path stays empty until it does), then the others, each group smallest
+/// first, so small edits land early during a large copy. The replacing copies run urgent:
+/// never slept on, paid before the intent. Over a half-duplex stream the pulls run before
+/// any push, so while a push replaces something every pull is urgent too.
+fn order_copies(
+    actions: &mut crate::reconcile::Actions,
+    windows: &View,
+    wsl: &View,
+    duplex: Duplex,
+) -> Urgent {
+    let replaces =
+        |side: &View, path: &str| side.files.contains_key(path) || side.dirs.contains(path);
+    let sort = |list: &mut Vec<Entry>, side: &View| -> usize {
+        list.sort_by(|(a, va), (b, vb)| {
+            (!replaces(side, a), va.len, a).cmp(&(!replaces(side, b), vb.len, b))
+        });
+        list.iter().take_while(|(p, _)| replaces(side, p)).count()
+    };
+    let pull_urgent = sort(&mut actions.pull, windows);
+    let push_urgent = sort(&mut actions.push, wsl);
+    let pull_calm = if duplex == Duplex::Half && push_urgent > 0 {
+        actions.pull.len()
+    } else {
+        pull_urgent
+    };
+    let bytes = actions.pull[..pull_calm]
+        .iter()
+        .chain(&actions.push[..push_urgent])
+        .map(|(_, v)| v.len)
+        .sum();
+    Urgent {
+        bytes,
+        calm_from: (pull_calm, push_urgent),
+    }
 }
 
 /// How often, at least, the entries of files published on Windows are journaled while
@@ -2121,5 +2222,58 @@ mod tests {
         let (third, peer) = connect_with(&windows, &wsl, plain)?;
         drop(third);
         peer.join().expect("peer panicked")
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use crate::{reconcile::Actions, tree::Version};
+
+    fn v(len: u64) -> Version {
+        Version { len, hash: [0; 32] }
+    }
+
+    fn view(files: &[&str], dirs: &[&str]) -> View {
+        View {
+            files: files.iter().map(|f| (f.to_string(), v(1))).collect(),
+            dirs: dirs.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    fn names(list: &[Entry]) -> Vec<&str> {
+        list.iter().map(|(p, _)| p.as_str()).collect()
+    }
+
+    /// Copies that replace something on their destination go first and run urgent; the
+    /// rest follows, smallest first; over half duplex every pull is urgent while a push
+    /// replaces something (ADR 0023).
+    #[test]
+    fn replacing_copies_go_first_then_the_smallest() {
+        let mut actions = Actions::default();
+        actions.pull = vec![
+            ("new-big".into(), v(900)),
+            ("edited".into(), v(500)),
+            ("new-small".into(), v(3)),
+            ("was-a-folder".into(), v(7)),
+        ];
+        actions.push = vec![("b".into(), v(20)), ("a".into(), v(10))];
+        let windows = view(&["edited"], &["was-a-folder"]);
+        let wsl = view(&[], &[]);
+        let urgent = order_copies(&mut actions, &windows, &wsl, Duplex::Full);
+        assert_eq!(
+            names(&actions.pull),
+            ["was-a-folder", "edited", "new-small", "new-big"]
+        );
+        assert_eq!(names(&actions.push), ["a", "b"]);
+        assert_eq!(urgent.calm_from, (2, 0));
+        assert_eq!(urgent.bytes, 507);
+
+        let mut half = actions.clone();
+        let wsl = view(&["b"], &[]);
+        let urgent = order_copies(&mut half, &windows, &wsl, Duplex::Half);
+        assert_eq!(names(&half.push), ["b", "a"]);
+        assert_eq!(urgent.calm_from, (4, 1));
+        assert_eq!(urgent.bytes, 900 + 500 + 3 + 7 + 20);
     }
 }

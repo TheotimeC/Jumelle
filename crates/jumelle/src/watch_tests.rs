@@ -110,6 +110,7 @@ impl Harness {
                         to_controller,
                         Duplex::Full,
                         Some(tap),
+                        None,
                     )
                 }));
                 let writer = Arc::new(Mutex::new(Some(to_peer)));
@@ -137,6 +138,8 @@ impl Harness {
                         latency: r.latency,
                     },
                     WatchEvent::Disconnected { .. } => Seen::Disconnected,
+                    // No peer started by this side: no limits warning.
+                    WatchEvent::Warning(_) => return,
                 };
                 let _ = tx.send(seen);
             })
