@@ -63,9 +63,13 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 > Windows files through `/mnt/c` (including Jumelle's own state in `%LOCALAPPDATA%` and
 > your Startup folder), which goes around everything Jumelle checks. In that distribution
 > set `[interop]` `enabled=false` and `[automount]` `enabled=false` in `/etc/wsl.conf`,
-> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`; do not
-> give the agent root there (or run it in a container with no Windows mounts).
-> `jumelle doctor` warns while interop is on or a Windows drive is mounted
+> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`. Run the
+> agent as a user that is not root, in none of the `sudo`, `wheel`, `admin`, `docker`,
+> `lxd`, `incus`, `libvirt` and `disk` groups, with no sudo rule, and without access to
+> `/var/run/docker.sock` (or in a container with no Windows mounts): root mounts a drive
+> whatever `wsl.conf` says, and Docker can reach them too.
+> `jumelle doctor` warns while interop is on, a Windows drive is mounted, or the default
+> WSL user has one of these rights
 > ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
 
 <div align="center">
@@ -594,8 +598,12 @@ figures, caveats and public sources:
 - **Something is slow or stuck**: set `JUMELLE_TRACE=1` (and `WSLENV=JUMELLE_TRACE/u` to
   trace the peer too) to print each phase with timings. A session that makes no progress
   for `idle-timeout` (120 s) is stopped with an explanation; a peer that only sends
-  keepalives without answering, after 15 times that (30 min). Stopping (Ctrl+C, `daemon
-  stop`) cuts a peer that keeps the session waiting for 30 s.
+  keepalives without answering, after 15 times that (30 min). A first scan of a very
+  large WSL folder (millions of files, or hashing hundreds of GiB) can exceed that and
+  then never completes, since each new peer starts hashing again: raise `idle-timeout`,
+  or set it to `"none"`, for such a tree. Stopping (Ctrl+C, `daemon
+  stop`) cuts a peer that keeps the round in progress waiting for 30 s, or the final
+  flush for 5 minutes; a second Ctrl+C stops at once.
 - **Many skipped "changed during the copy"**: a build or editor was writing at that
   moment; the next pass copies them.
 - **"kept: it still holds entries that are not synced"**: a folder was deleted on one side

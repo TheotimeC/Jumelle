@@ -74,7 +74,7 @@ first word that names no registered session is the Windows folder.
 
 - Ctrl+C (or Ctrl+Break) stops after a **final flush** in the session's mode; a second
   Ctrl+C stops at once (the next sync recovers the round). A peer that keeps the session
-  waiting for 30 s after the first Ctrl+C is stopped, as with `daemon stop`. Closing the console window or
+  waiting after the first Ctrl+C is stopped, with the bounds of `daemon stop`. Closing the console window or
   logging off starts the same flush, but Windows ends the process after a few seconds.
   With `--stop-on-eof` the end of standard input stops it the same way: a launcher that
   starts `jumelle run` with a pipe as its input stops it by exiting.
@@ -144,10 +144,14 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
   reported (`state: error`, the log). A pair another process owns is left alone and tried
   again later (`host: "waiting ..."`).
 - `jumelle daemon stop` stops every session with a final flush in parallel, then the
-  daemon. A session whose peer keeps it waiting (no answer, only keepalives, or a blocked
-  pipe) for 30 s after the stop has its peer stopped: its round fails, it reports that no
-  final flush ran, and the next sync recovers the round from the journal. A round that
-  makes progress is never cut. Exit code: the worst session's, 0 all converged, 1 paths may remain unpublished
+  daemon. The round in progress may keep waiting for its peer for 30 s in total after the
+  stop, and the final flush for 5 minutes (at most 15 × `idle-timeout`). Waiting is the
+  time spent waiting for the peer's answers, all waits added up (keepalives do not end a
+  wait, so a peer still scanning or hashing a large folder is waited for), and in writes
+  it had not read yet. Past that the peer is stopped: the round fails, the session
+  reports that the final flush did not run, and the next sync recovers the round from the
+  journal. The clients (`daemon stop`, `session remove`, `take-over`) wait up to 10
+  minutes, which covers both bounds. Exit code: the worst session's, 0 all converged, 1 paths may remain unpublished
   in at least one (not converged, peer not reachable, or no flush ran because the session
   was waiting or restarting), 2 a final flush failed. The daemon stops in every case.
 - `jumelle daemon status`: exit 0 running, 1 none, 2 a daemon of another version (stop and

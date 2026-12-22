@@ -81,8 +81,13 @@ last one cut short.
   (`tail -F`) reopens by name. Lines are never rewritten. A reader that keeps the file open
   without sharing deletion (most Windows programs) blocks the rename: the lines go on to
   `events.jsonl`, which grows past the limit, the rotated files stay as they are, and the
-  next batch tries again. A transient `events.0.jsonl` may exist while a rotation is
-  completed.
+  next batch tries again. A rotation first renames `events.jsonl` to `events.0.jsonl`,
+  then shifts the older files and renames `.0` to `.1`. If it stops in between (a reader
+  holds a rotated file), `events.0.jsonl` stays, holding the lines that came just before
+  the current file's (newer than `.1`), and older files may have a gap in their numbers;
+  the writer finishes that rotation when it opens the log again, filling the gap instead
+  of deleting the oldest file. A reader that wants all of the history reads `.<keep>` …
+  `.1`, then `.0` if present, then `events.jsonl`.
 
 **Untrusted text.** Paths, details and error messages may come from the WSL side, which is
 untrusted. Both files:

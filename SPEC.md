@@ -291,9 +291,14 @@ Rules:
 - Stopping either way does a final flush and refuses to report success if paths remain
   unpublished (exit code 1). A stop is read before every round, also while rounds run back
   to back. A round in progress finishes first, unless the peer keeps the session waiting
-  (a blocked read or write, or keepalives without an answer) for 30 s after the stop: the
-  peer is then stopped, the round fails (recovered by the next sync from the journal) and
-  the stop reports that no final flush ran. A round that makes progress is never cut.
+  for 30 s in total after the stop; the final flush then has 5 minutes of waiting of its
+  own (at most 15 × `idle_timeout`). Waiting is the time spent waiting for the peer's
+  answers and in writes it had not read yet, all waits added up however short (so a
+  large push the peer drains slowly counts too). Keepalives prove the peer alive, not
+  that it progresses, so a peer still scanning or hashing before its manifest counts as
+  waiting too: past the bound the peer is stopped, the round fails (recovered by the next
+  sync from the journal) and the stop reports that the final flush did not run. A second
+  Ctrl+C ends at once. The daemon's clients wait up to 10 minutes for a stop.
 
 > As built (ADR 0020; reference `docs/daemon-ipc.md`). `jumelle run [SESSION]` and
 > `jumelle watch` (its 0.3 name) and each daemon session run one engine loop under a
@@ -484,7 +489,9 @@ Hints are never the source of truth; they only say where to look first.
   `max_delay`. Keepalives and hints prove the peer alive, not that it makes progress:
   while the controller waits for an answer (a reply, a manifest, the `PONG`), they may
   put it off for 15 × `idle_timeout` at most (30 min by default; never with
-  `idle-timeout = "none"`), then the round fails. A read or write blocked for
+  `idle-timeout = "none"`), then the round fails. A first scan of a very large tree that
+  takes longer never completes (the peer's hash cache dies with it), so the error names
+  `idle-timeout` and `"none"`. A read or write blocked for
   `idle_timeout` stops the peer as before.
 
 ---
@@ -651,12 +658,23 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
   When the Linux side is hostile, in that distribution's `/etc/wsl.conf` set `[interop]`
   `enabled=false` and `[automount]` `enabled=false`, mount no Windows drive from
   `/etc/fstab` (or set `[automount]` `mountFsTab=false`), then `wsl --terminate <distro>`;
-  keep the agent from root there (root can edit `wsl.conf` and mount), or run the agent in
-  a container with neither interop nor Windows mounts. `jumelle doctor` reads
-  `/etc/wsl.conf`, the `WSLInterop` registration, `/proc/mounts` and `/etc/fstab` inside
-  the distribution (system files only, nothing from the tree runs) and warns while interop
-  is on or a Windows drive is mounted (or comes back at the next start). The distribution
-  reports its own state, so the check is advice: an agent with root there can lie to it.
+  keep the agent from root there, or run the agent in a container with neither interop
+  nor Windows mounts. `wsl.conf` binds nobody who can become root: root can edit it, or
+  mount a drive with `drvfs` whatever it says. So can a member of `sudo`, `wheel`,
+  `admin` or `root`, and the container, VM and disk groups (`docker`, `lxd`, `incus`,
+  `incus-admin`, `libvirt`, `disk`) and Docker's socket are root-equivalent (with Docker
+  Desktop the socket can also mount the Windows drives into a container): the agent's
+  user must be none of these.
+  `jumelle doctor` reads `/etc/wsl.conf`, the `WSLInterop` registration, `/proc/mounts`,
+  `/etc/fstab`, the default user's `id` and whether it may write to
+  `/var/run/docker.sock` inside the distribution (system files and a permission test
+  only: nothing from the tree runs, no sudo, no mount). It warns while interop is on, a
+  Windows drive is mounted (or comes back at the next start), or that user is root, in
+  one of those groups or can use the socket; its "no drive mounted" line says that this
+  holds only for programs that cannot mount one, and its user line claims no known route,
+  not safety. Not checked: sudo rules naming the user, setuid programs, an agent running
+  as another user. The distribution reports its own state, so the check is advice: an agent with
+  root there can lie to it.
 
 ### 9.2 Alpha side (trusted tree, untrusted names coming from beta)
 
@@ -691,7 +709,8 @@ The path guard, used for every write, rename, trash and conflict placement:
 - No peer can hold a round forever: a read or write blocked for `idle_timeout` stops the
   peer process; keepalives and hints may put an awaited answer off for 15 ×
   `idle_timeout` at most (§7); a stop cuts a connection whose peer has kept the session
-  waiting for 30 s (§5.4). A cut round is recovered by the next one, like a crash (§11).
+  waiting for 30 s in total, or 5 minutes during the final flush (§5.4). A cut round is
+  recovered by the next one, like a crash (§11).
 - The decoder is fuzzed (§14.6).
 
 ---

@@ -467,3 +467,178 @@ fn a_stop_cuts_a_round_its_peer_keeps_waiting() {
         "cut before the grace"
     );
 }
+
+/// What the relay in front of [`relayed_peer`] does with what the controller sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relay {
+    Pass,
+    /// Each chunk waits this long: a peer that answers late.
+    Delay(Duration),
+    /// Nothing gets through: a peer that stalled.
+    Hold,
+}
+
+/// Opens sessions to an in-process peer behind a relay, with a real process standing for
+/// `wsl.exe`: when a stop cuts the link (stops the process), the connection ends.
+fn relayed_peer(
+    windows: PathBuf,
+    wsl: PathBuf,
+    relay: Arc<Mutex<Relay>>,
+) -> impl FnMut() -> io::Result<Session> + Send + 'static {
+    use std::io::{Read, Write};
+    move || {
+        let mut child = crate::transport::long_running_child()?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let link = crate::transport::Link::new(child, stderr.expect("piped"));
+        let (from_peer, peer_out) = io::pipe()?;
+        let (controller_in, to_controller) = io::pipe()?;
+        let (from_controller, controller_out) = io::pipe()?;
+        let (peer_in, mut to_peer) = io::pipe()?;
+        let to_controller = Arc::new(Mutex::new(Some(to_controller)));
+        let dead = Arc::new(AtomicBool::new(false));
+        let root = wsl.clone();
+        std::thread::spawn(move || serve(&root, peer_in, peer_out));
+        let (relay, gone) = (relay.clone(), dead.clone());
+        std::thread::spawn(move || {
+            let (mut from, mut buf) = (from_controller, vec![0u8; 64 << 10]);
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                loop {
+                    if gone.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match *relay.lock().unwrap() {
+                        Relay::Pass => break,
+                        Relay::Delay(d) => {
+                            std::thread::sleep(d);
+                            break;
+                        }
+                        Relay::Hold => {}
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if to_peer.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+        });
+        let out = to_controller.clone();
+        std::thread::spawn(move || {
+            let (mut from, mut buf) = (from_peer, vec![0u8; 64 << 10]);
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                let mut out = out.lock().unwrap();
+                let written = out.as_mut().map(|w| w.write_all(&buf[..n]));
+                if !matches!(written, Some(Ok(()))) {
+                    return;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            if let Some(mut out) = stdout {
+                let _ = io::copy(&mut out, &mut io::sink());
+            }
+            dead.store(true, Ordering::SeqCst);
+            to_controller.lock().unwrap().take();
+        });
+        Session::open(
+            &windows,
+            Box::new(controller_in),
+            Box::new(controller_out),
+            SyncOptions::default(),
+            Some(link),
+            None,
+        )
+    }
+}
+
+/// Runs a session against [`relayed_peer`] with a short stop grace; returns the folders,
+/// the relay, the control, the startup round's arrival and the thread.
+#[allow(clippy::type_complexity)]
+fn relayed_engine(
+    final_flush_wait: Duration,
+) -> (
+    tempfile::TempDir,
+    Arc<Mutex<Relay>>,
+    Control,
+    JoinHandle<io::Result<Option<SyncReport>>>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (windows, wsl) = (tmp.path().join("windows"), tmp.path().join("wsl"));
+    fs::create_dir(&windows).unwrap();
+    fs::create_dir(&wsl).unwrap();
+    let mut options = WatchOptions::default();
+    options.events = false;
+    options.poll_interval = Duration::from_secs(3600);
+    options.rescan = None;
+    options.stop_grace = Duration::from_millis(300);
+    options.final_flush_wait = final_flush_wait;
+    let relay = Arc::new(Mutex::new(Relay::Pass));
+    let control = Control::new(Mode::TwoWay);
+    let (tx, started) = mpsc::channel();
+    let connect = relayed_peer(windows, wsl, relay.clone());
+    let handle = control.clone();
+    let thread = std::thread::spawn(move || {
+        run(connect, &options, &handle, move |event| {
+            if let WatchEvent::Round(r) = event {
+                let _ = tx.send(r.cause);
+            }
+        })
+    });
+    assert_eq!(started.recv_timeout(WAIT).ok(), Some(RoundCause::Startup));
+    (tmp, relay, control, thread)
+}
+
+fn join_within(
+    thread: JoinHandle<io::Result<Option<SyncReport>>>,
+) -> io::Result<Option<SyncReport>> {
+    let started = Instant::now();
+    while !thread.is_finished() && started.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !thread.is_finished() {
+        std::mem::forget(thread);
+        panic!("the session did not stop in {WAIT:?}");
+    }
+    thread.join().unwrap()
+}
+
+/// The stop grace is for the round in progress: a final flush whose peer answers late
+/// (as while it rescans a large folder) runs to the end.
+#[test]
+fn a_final_flush_with_a_slow_peer_is_not_cut_by_the_stop_grace() {
+    let (tmp, relay, control, thread) = relayed_engine(Duration::from_secs(300));
+    write(&tmp.path().join("windows"), "last", "x");
+    *relay.lock().unwrap() = Relay::Delay(Duration::from_millis(1500));
+    control.shutdown();
+    let report = join_within(thread)
+        .expect("the final flush ran")
+        .expect("a report");
+    assert_eq!(report.to_wsl, 1);
+    assert_eq!(read(&tmp.path().join("wsl"), "last").as_deref(), Some("x"));
+}
+
+/// ... but it has a bound of its own: a peer that stalls cannot keep `daemon stop`
+/// waiting forever.
+#[test]
+fn a_final_flush_whose_peer_stalls_is_cut_after_its_own_bound() {
+    let (tmp, relay, control, thread) = relayed_engine(Duration::from_millis(500));
+    write(&tmp.path().join("windows"), "last", "x");
+    *relay.lock().unwrap() = Relay::Hold;
+    let started = Instant::now();
+    control.shutdown();
+    let e = join_within(thread).expect_err("the flush was cut");
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert_eq!(read(&tmp.path().join("wsl"), "last"), None);
+}
+
+/// Every wait counts, however short: a peer that answers each request a little under a
+/// second late cannot stretch a stop forever.
+#[test]
+fn a_final_flush_whose_peer_answers_each_request_late_is_cut_too() {
+    let (tmp, relay, control, thread) = relayed_engine(Duration::from_secs(1));
+    write(&tmp.path().join("windows"), "last", "x");
+    *relay.lock().unwrap() = Relay::Delay(Duration::from_millis(900));
+    control.shutdown();
+    let e = join_within(thread).expect_err("the flush was cut");
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+}

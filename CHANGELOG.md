@@ -75,8 +75,9 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   heartbeat stopped is not taken as owned by another process; a command the daemon could
   not start before its caller stopped waiting is dropped (answered as timed out), never
   run later. `daemon start` warns when the running daemon is another version. Stopping
-  cuts a peer that keeps the session waiting for 30 s (a round that makes progress is
-  never cut); the next sync recovers the interrupted round. No autostart is installed; the README lists per-user ways to start it at
+  cuts a peer that keeps the round in progress waiting for 30 s in total, or the final
+  flush for 5 minutes (keepalives alone, as while a peer rescans, count as waiting); the
+  next sync recovers the interrupted round. No autostart is installed; the README lists per-user ways to start it at
   logon.
 - Sessions: `jumelle session add|remove|list` name `jumelle.toml` files in
   `%LOCALAPPDATA%\jumelle\sessions.json`; `--session NAME` (or a positional session)
@@ -94,8 +95,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   go through the daemon when it runs the pair, with the output and exit codes they have
   without it. Without the daemon, the triggers, `resolve` and `approve` run a round of
   their own and take the pair lock: a foreground `jumelle run` refuses them, and cannot
-  have its mode changed. The daemon's replies and the new `--json` outputs are documented
-  in [docs/daemon-ipc.md](docs/daemon-ipc.md).
+  have its mode changed. `sync`, `repair` and `doctor` ask the daemon whether it runs the
+  pair only to say so; a daemon that does not answer within 2 seconds is left to the pair
+  lock. The daemon's replies and the new `--json` outputs are documented in
+  [docs/daemon-ipc.md](docs/daemon-ipc.md).
 - `jumelle repair`: re-hashes every file on both sides and reconciles them in the pair's
   mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot
   for `jumelle approve`, and later syncs keep them held whatever their mass-deletion
@@ -152,12 +155,16 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   messages (a broken line continuation in 0.3.0).
 - A missing or mistyped `--distro` shows the message of `wsl.exe` instead of raw bytes
   (`sync`, `run`, `watch`, `doctor`).
-- `--reset-state` is no longer forgotten by `watch` when its first connection attempt
-  fails (WSL still starting).
+- `--reset-state` is no longer forgotten by `run`/`watch` when the first connection
+  fails before the reset was written (WSL still starting, a peer lost before the first
+  round started): it applies until a round has written its first-sync intent, and is not
+  repeated after that, so an interrupted first round is recovered from the journal.
 - A connection that fails after `wsl.exe` started no longer leaks a thread and a process
   handle.
 - A peer can no longer hold a round forever by sending keepalives without answering: a
-  wait for an answer fails after 15 times `idle-timeout` (30 minutes by default).
+  wait for an answer fails after 15 times `idle-timeout` (30 minutes by default). A first
+  scan of a very large WSL folder that takes longer needs a larger `idle-timeout` (or
+  `"none"`); the error says so.
 - Saving the state is retried when another program (an antivirus) briefly holds the file
   just written: the retry did not recognise that error.
 
@@ -183,7 +190,12 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   there can start Windows programs as the user, outside every guard. It also warns while
   Windows drives are mounted there (by default `C:` at `/mnt/c`, writable). SPEC §9.1 and
   the README say to turn both off where an untrusted agent runs: `[interop]` and
-  `[automount]` in `/etc/wsl.conf`, and no Windows drive in `/etc/fstab`.
+  `[automount]` in `/etc/wsl.conf`, and no Windows drive in `/etc/fstab`. Since root can
+  mount a drive whatever `wsl.conf` says, it also warns when the default WSL user is root,
+  in a group that can become root or drive containers (`sudo`, `wheel`, `admin`, `root`,
+  `docker`, `lxd`, `incus`, `incus-admin`, `libvirt`, `disk`), or can write to Docker's socket
+  (root-equivalent, and able to reach the drives through Docker Desktop); its "no drive
+  mounted" line states that condition.
 - `read_events` skips lines over 1 MiB and reads at most 256 MiB of a file.
 - Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec
   vulnerability or unsound advisory, a yanked crate, a licence that is not compatible with
