@@ -508,8 +508,9 @@ impl SyncOptions {
 
     /// How long and how much the trash (`.jumelle/trash/` on each side) keeps: batches
     /// older than `max_age` are deleted, then the oldest ones until at most `max_bytes`
-    /// remain. Pruned after full rounds. Default 7 days and 2 GiB. The conflicts store is
-    /// never pruned.
+    /// remain, except that a batch of the last 24 hours is never deleted for size (so the
+    /// trash may exceed `max_bytes` for a day). Pruned after full rounds. Default 7 days
+    /// and 2 GiB. The conflicts store is never pruned.
     pub fn trash_retention(mut self, max_age: Duration, max_bytes: u64) -> Self {
         self.trash_max_age = max_age;
         self.trash_max_bytes = max_bytes;

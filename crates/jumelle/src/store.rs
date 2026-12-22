@@ -150,6 +150,11 @@ pub(crate) enum Outcome {
     Unexpected,
 }
 
+/// Trash batches younger than this are never deleted for size by [`Meta::prune_trash`]
+/// (only for their age): a constant of the controller and of the peer alike, so the wire
+/// protocol does not carry it.
+pub(crate) const KEEP_RECENT: Duration = Duration::from_secs(24 * 3600);
+
 /// What [`Meta::prune_trash`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PruneStats {
@@ -341,8 +346,11 @@ impl Meta {
     }
 
     /// Deletes trash batches older than `max_age`, then the oldest ones until the trash
-    /// holds at most `max_bytes` of regular files. The newest batch is only deleted for its
-    /// age, never for size, so a large round keeps what it just displaced. Entries whose
+    /// holds at most `max_bytes` of regular files. A batch less than [`KEEP_RECENT`] old
+    /// (24 hours), or dated in the future (the clock was moved back), and the newest batch
+    /// are only deleted for their age, never for size: a round that displaces many files
+    /// (an agent rewriting a tree) cannot push the versions of the last day out of the
+    /// trash, at the cost of a trash that may exceed `max_bytes` for a day. Entries whose
     /// name is not a batch name, and entries that are not folders, are left alone. The
     /// conflicts store is never touched.
     ///
@@ -377,8 +385,10 @@ impl Meta {
         let mut total: u64 = batches.iter().map(|b| b.2).sum();
         let newest = batches.len().saturating_sub(1);
         for (i, (time, name, bytes)) in batches.iter().enumerate() {
-            let expired = now.duration_since(*time).is_ok_and(|age| age > max_age);
-            let over = total > max_bytes && i != newest;
+            let age = now.duration_since(*time).ok();
+            let expired = age.is_some_and(|age| age > max_age);
+            let recent = age.is_none_or(|age| age < KEEP_RECENT);
+            let over = total > max_bytes && i != newest && !recent;
             if !expired && !over {
                 continue;
             }
