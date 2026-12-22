@@ -255,6 +255,12 @@ events = false                        # true: write events.jsonl (or --events)
 events-max-size = "8MiB"              # rotate events.jsonl above this size
 events-keep = 3                       # rotated files kept
 heartbeat = "5s"                      # status.json rewritten at least this often (max 5s)
+
+# No limits unless this table is present (see "Limit what Jumelle uses").
+# [limits]
+# cpu = "25%"                         # share of all logical processors, per side (1% to 100%)
+# max-rate = "50MiB/s"                # content hashed plus copied, per side (at least 1MiB/s)
+# priority = "low"                    # or "normal" (default)
 ```
 
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
@@ -294,6 +300,46 @@ cache file is ignored. The receiving side checks every copy against the expected
 a stale entry cannot produce a wrong file: the copy is refused and redone on the next
 pass. Turn the cache off with `--no-hash-cache` or `hash-cache = false`; deleting the
 folder is always safe.
+
+### Limit what Jumelle uses
+
+By default Jumelle uses what it can: a first sync of a big tree, or an agent rewriting
+thousands of files, keeps every worker busy. On a laptop, beside your editor and builds:
+
+```toml
+workers = 4             # threads per side: bounds the peak (and memory in flight)
+
+[limits]
+priority = "low"        # yield the CPU and disk to everything else
+cpu = "25%"             # at most a quarter of the machine, averaged over a second
+max-rate = "100MiB/s"   # content hashed plus copied, per side
+```
+
+- **`priority = "low"`** lets everything else go first. Windows: background mode for
+  Jumelle's worker threads (low CPU, I/O and memory priority). WSL: nice 10 and the idle
+  I/O class (which WSL 2's virtual disk does not honour today). Alone on the machine it
+  does not slow copies to WSL, but on Windows its I/O also waits behind Defender scanning
+  the files Jumelle just wrote: a copy of 10 000 files to Windows took 3.5 times as long.
+  Fine for a daemon nobody waits on; leave it out for a big first sync you watch.
+- **`cpu`** is Jumelle's own CPU time, as a share of all logical processors of each side
+  (`25%` of 12 processors is 3 processors' worth). On processors with efficiency cores a
+  capped round can need up to about 1.5 times the CPU time it needs uncapped.
+- **`max-rate`** counts the bytes each side reads to hash plus the bytes it copies; with
+  `max-rate = "50MiB/s"` a first sync of 1 GiB takes about 40 s (read once to hash, once to
+  copy).
+- Limits make rounds longer, never different. Steps that move a file aside and replace it
+  never wait, and a stop (`Ctrl+C`, `jumelle daemon stop`) lifts the limits for the final
+  flush. Each daemon session has its own limits.
+- On the WSL side, `cpu` and `max-rate` slow the peer's scanning and hashing by at most
+  30 s per round; copies both ways are paced from Windows. A peer older than 0.4 ignores
+  its limits and Jumelle warns once: run `jumelle install-peer`. A modified or hostile
+  peer can ignore them too; the Windows-side limits hold whatever the peer does.
+- Not counted: the antivirus scanning the files Jumelle writes (Defender's own process,
+  5 to 7 times Jumelle's CPU for a copy of small files to Windows; a limit only spreads it
+  over a longer time), and the WSL VM's own work.
+- There is no memory limit: memory grows with the number of files (about 1.1 KiB each on
+  Windows, 0.6 KiB in WSL), which `max-entries` bounds, not with file sizes. Figures:
+  [docs/measurements](docs/measurements/2026-12-22-resource-limits.md).
 
 ## 🔄 What a sync does
 

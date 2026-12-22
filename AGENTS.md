@@ -101,7 +101,8 @@ change touches reconcile, planner, apply or state, it must come with simulation 
   network. Return typed errors.
 - `unsafe` only in platform modules (`jumelle::publish`, `jumelle::events::windows`,
   `jumelle::scan::ntfs`, `jumelle::store`, `jumelle::status::alive`,
-  `jumelle::ipc::windows`, the `jumelle-sparse-lab` experiment's `fsx`; `jumelle-fs` and
+  `jumelle::ipc::windows`, `jumelle::limits::os` (thread CPU time and thread priority for
+  `[limits]`, ADR 0023), the `jumelle-sparse-lab` experiment's `fsx`; `jumelle-fs` and
   `jumelle-transport` in the prototypes), each block with a `// SAFETY:` comment
   explaining the invariant.
 

@@ -11,7 +11,8 @@ detection of ADR 0012 and the `restore` command of ADR 0013; 0.4, unreleased: th
 intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` and
 `approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
 the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and
-`jumelle repair` of ADR 0020; the mass-change guard of ADR 0021).
+`jumelle repair` of ADR 0020; the mass-change guard of ADR 0021; the resource limits of
+ADR 0023).
 Implemented: the `jumelle` CLI; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
@@ -292,7 +293,8 @@ Rules:
   unpublished (exit code 1). A stop is read before every round, also while rounds run back
   to back. A round in progress finishes first, unless the peer keeps the session waiting
   for 30 s in total after the stop; the final flush then has 5 minutes of waiting of its
-  own (at most 15 × `idle_timeout`). Waiting is the time spent waiting for the peer's
+  own (at most 15 × `idle_timeout`). With `[limits]` (§13.3), both bounds grow by the
+  peer's sleep budget (30 s at most), and a stop lifts the controller's pacing at once. Waiting is the time spent waiting for the peer's
   answers and in writes it had not read yet, all waits added up however short (so a
   large push the peer drains slowly counts too). Keepalives prove the peer alive, not
   that it progresses, so a peer still scanning or hashing before its manifest counts as
@@ -739,7 +741,9 @@ The path guard, used for every write, rename, trash and conflict placement:
 - No peer can hold a round forever: a read or write blocked for `idle_timeout` stops the
   peer process; keepalives and hints may put an awaited answer off for 15 ×
   `idle_timeout` at most (§7); a stop cuts a connection whose peer has kept the session
-  waiting for 30 s in total, or 5 minutes during the final flush (§5.4). A cut round is
+  waiting for 30 s in total, or 5 minutes during the final flush (§5.4). The peer's own
+  pacing (§13.3) is bounded per round and those bounds grow by it, so a peer that only
+  obeys its limits is never cut; one that ignores them gains nothing. A cut round is
   recovered by the next one, like a crash (§11).
 - The decoder is fuzzed (§14.6).
 
@@ -904,9 +908,10 @@ file = ".jumelleignore"        # at the alpha root, gitignore syntax
 use_gitignore = false           # honour the project's .gitignore files too
 protected = [".git"]            # always excluded, cannot be negated
 
-[limits]
-max_file_size = "2GiB"
-mass_delete = { count = 1000, fraction = 0.2 }
+[limits]                        # as built: resource limits only (§13.3, ADR 0023);
+cpu = "25%"                     # max-file-size and mass-delete are top-level keys
+max-rate = "50MiB/s"
+priority = "low"
 
 [performance]
 alpha_workers = 8
@@ -975,6 +980,23 @@ workstation.
   a shared or loaded machine can be compared. Runs whose canary exceeds 1.5× its baseline are
   discarded.
 - Results are committed under `docs/measurements/` with the machine description.
+
+### 13.3 Resource limits (ADR 0023)
+
+`[limits]` in `jumelle.toml` (`cpu`, `max-rate`, `priority`) caps what one session uses
+on each side; absent, nothing changes and nothing is paid. Token buckets with a one-second
+burst are charged by the worker loops (thread CPU time, content bytes hashed or copied);
+**calm** work (scan, hashing, the pause before the intent, copies that create a file)
+sleeps when a bucket is in debt and runs at background priority with `priority = "low"`;
+**urgent** work (displacements and the copies that replace a displaced file, the journal)
+never sleeps, so no crash window grows: its bytes are prepaid before the intent (at most
+30 s of the rate) and anything past that is charged as it arrives. The controller paces
+every copy for both sides. The peer receives its limits in `JUMELLE_PEER_LIMITS` (through
+`WSLENV`, no protocol change), acknowledges them on stderr, and paces its scan and
+hashing within a sleep budget of 30 s per round (a 0.3.0 peer ignores them: one warning).
+A stop lifts the pacing; priority stays. A hostile peer can ignore its limits; the
+Windows side's hold regardless. Memory has no limit: it grows with entries, bounded by
+`max-entries`, and with `workers`.
 
 ---
 
