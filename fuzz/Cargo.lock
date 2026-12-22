@@ -303,6 +303,7 @@ dependencies = [
  "getrandom",
  "ignore",
  "jumelle-path",
+ "libc",
  "postcard",
  "rustix",
  "serde",
