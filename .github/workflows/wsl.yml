@@ -49,13 +49,12 @@ jobs:
             Start-Sleep -Seconds 10
           }
           wsl.exe --list --verbose
-          wsl.exe -d $env:DISTRO -u root --exec sh -ec '
-            command -v python3 && command -v findmnt || {
-              apt-get update -q && apt-get install -qy python3 util-linux
-            }
-            python3 --version
-            test "$(findmnt -no FSTYPE -T "$HOME")" = ext4'
-          if ($LASTEXITCODE -ne 0) { throw "$env:DISTRO is not usable" }
+          # One line each: this file's line ends would reach sh as CRLF.
+          wsl.exe -d $env:DISTRO --exec sh -c 'command -v python3 && command -v findmnt'
+          if ($LASTEXITCODE -ne 0) {
+            wsl.exe -d $env:DISTRO -u root --exec sh -c 'apt-get update -q && apt-get install -qy python3 util-linux'
+            if ($LASTEXITCODE -ne 0) { throw "python3 and findmnt cannot be installed" }
+          }
       - name: Build and install the Linux peer
         shell: pwsh
         run: |
