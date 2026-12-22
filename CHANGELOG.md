@@ -54,7 +54,9 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   `daemon start` does not keep its caller's output pipe open. A pair whose `status.json`
   heartbeat stopped is not taken as owned by another process; a command the daemon could
   not start before its caller stopped waiting is dropped (answered as timed out), never
-  run later. No autostart is installed; the README lists per-user ways to start it at
+  run later. `daemon start` warns when the running daemon is another version. Stopping
+  cuts a peer that keeps the session waiting for 30 s (a round that makes progress is
+  never cut); the next sync recovers the interrupted round. No autostart is installed; the README lists per-user ways to start it at
   logon.
 - Sessions: `jumelle session add|remove|list` name `jumelle.toml` files in
   `%LOCALAPPDATA%\jumelle\sessions.json`; `--session NAME` (or a positional session)
@@ -77,7 +79,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - `jumelle repair`: re-hashes every file on both sides and reconciles them in the pair's
   mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot
   for `jumelle approve`, and later syncs keep them held whatever their mass-deletion
-  limit.
+  limit, also when a later round holds other deletions: the new lot lists them too, and
+  approving it approves every deletion it lists.
 - `status.json` per folder pair (SPEC §12.3, ADR 0018), next to its state in
   `%LOCALAPPDATA%\jumelle\state`: state (`synced`, `syncing`, `pending`, `conflict`,
   `error`, `offline`), mode, counts (`queued_to_windows` and `queued_to_wsl`: queued
@@ -99,8 +102,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - `jumelle conflicts [--json]`: lists conflicts frozen by their policy (id, both sizes and
   hashes, the deciding rule) and deletions held by the mass-deletion guard (lot id,
   side, count), from the saved state as a session would load it, without WSL; exit code
-  1 if a conflict is frozen. A conflict has one id everywhere: `conflicts --json`,
-  `status.json` and `events.jsonl`. A frozen conflict is kept through a round that cannot
+  1 if a conflict is frozen; a warning on stderr if the saved state or decisions are
+  damaged. A conflict has one id everywhere: `conflicts --json`, `status.json` and
+  `events.jsonl`. The JSON is documented in
+  [docs/status-and-events.md](docs/status-and-events.md). A frozen conflict is kept through a round that cannot
   read its path (too large, locked, unreadable in WSL) and decided again once it can.
 - `jumelle resolve <path> --keep alpha|beta`: resolves a frozen conflict in a round
   limited to that file; the other version goes to `.jumelle/conflicts/` first. Refused
@@ -118,12 +123,23 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - `--json` reports list `queued`; round causes `mode`, `flush`, `checkpoint`, `pull-now`,
   `resolve`, `approve`, `final-flush`; event `mode-changed`.
 - Fuzz targets `decisions_decode`, `journal_decode` (the journal of the agreed state,
-  replayed and recovered) and `ipc_decode` (the daemon's named-pipe frames).
+  replayed and recovered), `ipc_decode` (the daemon's named-pipe frames) and
+  `sddl_decode` (the owner and label of whatever holds the daemon's pipe name).
 
 ### Fixed
 
 - `jumelle doctor` no longer prints a run of spaces in the middle of its peer-version
   messages (a broken line continuation in 0.3.0).
+- A missing or mistyped `--distro` shows the message of `wsl.exe` instead of raw bytes
+  (`sync`, `run`, `watch`, `doctor`).
+- `--reset-state` is no longer forgotten by `watch` when its first connection attempt
+  fails (WSL still starting).
+- A connection that fails after `wsl.exe` started no longer leaks a thread and a process
+  handle.
+- A peer can no longer hold a round forever by sending keepalives without answering: a
+  wait for an answer fails after 15 times `idle-timeout` (30 minutes by default).
+- Saving the state is retried when another program (an antivirus) briefly holds the file
+  just written: the retry did not recognise that error.
 
 ### Security
 
@@ -140,10 +156,14 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - A session's config is refused, when added and before each start, where the WSL side
   could rewrite it: on a share (`\\wsl$`, `\\wsl.localhost`, any UNC or device path) or
   inside another registered pair's Windows folder unless it is named `jumelle.toml`; so
-  is a pair whose Windows folder would hold another session's config.
+  is a pair whose Windows folder would hold another session's config. Folders are compared
+  by their real location (junctions, symbolic links, `subst` drives, 8.3 names, `\\?\`
+  paths).
 - `jumelle doctor` warns when WSL interop is enabled in the distribution: a process
-  there can start Windows programs as the user, outside every guard. SPEC §9.1 and the
-  README say to disable it where an untrusted agent runs.
+  there can start Windows programs as the user, outside every guard. It also warns while
+  Windows drives are mounted there (by default `C:` at `/mnt/c`, writable). SPEC §9.1 and
+  the README say to turn both off where an untrusted agent runs: `[interop]` and
+  `[automount]` in `/etc/wsl.conf`, and no Windows drive in `/etc/fstab`.
 - `read_events` skips lines over 1 MiB and reads at most 256 MiB of a file.
 - Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec
   vulnerability or unsound advisory, a yanked crate, a licence that is not compatible with
@@ -166,6 +186,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - `wsl.exe` (the peer) runs in a hidden console of its own: Ctrl+C reaches only Jumelle,
   which can still flush over it, and no console window opens for a background session.
 - `direction` in `jumelle.toml` is now the older name of `mode`; setting both is an error.
+- The "already running" message says what may own the pair (the daemon, a `run` or
+  `watch`, another command) and points to `jumelle flush` and `jumelle run --take-over`.
 - The agreed state is now a snapshot plus a journal (ADR 0016): `<pair>.state` (format 3)
   and a new `<pair>.journal` (format 2) in the state folder. Each sync writes and flushes
   an intent before it changes either side, records changes as they land (copies to
@@ -189,7 +211,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   The release workflow checks the tag against the versions of both `jumelle-cli` and
   `jumelle`.
 - A nightly job runs the real Windows ↔ WSL suite on a hosted Windows runner, without its
-  two heavy cases (`.github/workflows/wsl.yml`).
+  two heavy cases (`.github/workflows/wsl.yml`), and another the long simulations
+  (`.github/workflows/simulation.yml`). The simulation also models power cuts.
 
 ## [0.3.0] - 2026-12-18
 
