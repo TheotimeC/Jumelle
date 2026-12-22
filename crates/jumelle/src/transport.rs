@@ -400,11 +400,17 @@ pub(crate) struct Breaker {
 }
 
 impl Breaker {
-    /// How long the session has been waiting for the peer: a read or write blocked, or an
-    /// answer that keepalives alone have been putting off. `None` while it is not waiting.
-    pub(crate) fn stalled_for(&self) -> Option<Duration> {
-        let blocked = self.activity.as_ref().and_then(|a| a.stalled_for());
-        blocked.max(self.waiting.elapsed())
+    /// Time the session has spent waiting for an answer from the peer so far, all waits
+    /// together (keepalives and hints do not end a wait). Never decreases.
+    pub(crate) fn waited(&self) -> Duration {
+        self.waiting.total()
+    }
+
+    /// How long the write in progress has been blocked (the peer does not read), if one
+    /// is.
+    pub(crate) fn write_blocked_for(&self) -> Option<Duration> {
+        let since = lock(&self.activity.as_ref()?.blocked)[1]?;
+        Some(since.elapsed())
     }
 
     /// Stops the peer process, which closes the connection: the blocked read or write

@@ -300,26 +300,47 @@ pub(crate) struct FrameReader {
 /// a hint, which prove the other side alive but not that it makes progress. Shared with
 /// whoever may have to stop a session whose peer never answers.
 #[derive(Default)]
-pub(crate) struct Waiting(Mutex<Option<Instant>>);
+pub(crate) struct Waiting(Mutex<WaitClock>);
+
+#[derive(Default)]
+struct WaitClock {
+    /// Since when the current wait lasts.
+    since: Option<Instant>,
+    /// Time spent in the waits that ended.
+    done: Duration,
+}
 
 impl Waiting {
-    fn slot(&self) -> MutexGuard<'_, Option<Instant>> {
+    fn clock(&self) -> MutexGuard<'_, WaitClock> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// An answer is awaited from now on.
     pub fn begin(&self) {
-        *self.slot() = Some(Instant::now());
+        let mut clock = self.clock();
+        if let Some(since) = clock.since.replace(Instant::now()) {
+            clock.done += since.elapsed();
+        }
     }
 
     /// The answer came (or the wait ended otherwise).
     pub fn end(&self) {
-        *self.slot() = None;
+        let mut clock = self.clock();
+        if let Some(since) = clock.since.take() {
+            clock.done += since.elapsed();
+        }
     }
 
     /// How long the current wait has lasted; `None` when nothing is awaited.
     pub fn elapsed(&self) -> Option<Duration> {
-        self.slot().map(|since| since.elapsed())
+        self.clock().since.map(|since| since.elapsed())
+    }
+
+    /// Time spent waiting so far, in all waits together (the current one included):
+    /// never decreases.
+    pub fn total(&self) -> Duration {
+        let clock = self.clock();
+        clock.done + clock.since.map_or(Duration::ZERO, |since| since.elapsed())
     }
 }
 

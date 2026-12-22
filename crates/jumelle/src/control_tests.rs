@@ -630,3 +630,15 @@ fn a_final_flush_whose_peer_stalls_is_cut_after_its_own_bound() {
     assert!(started.elapsed() >= Duration::from_millis(500));
     assert_eq!(read(&tmp.path().join("wsl"), "last"), None);
 }
+
+/// Every wait counts, however short: a peer that answers each request a little under a
+/// second late cannot stretch a stop forever.
+#[test]
+fn a_final_flush_whose_peer_answers_each_request_late_is_cut_too() {
+    let (tmp, relay, control, thread) = relayed_engine(Duration::from_secs(1));
+    write(&tmp.path().join("windows"), "last", "x");
+    *relay.lock().unwrap() = Relay::Delay(Duration::from_millis(900));
+    control.shutdown();
+    let e = join_within(thread).expect_err("the flush was cut");
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+}

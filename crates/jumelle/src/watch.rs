@@ -65,9 +65,10 @@ pub struct WatchOptions {
     /// controller scanning.
     pub min_full_gap: Duration,
     /// How long, in total, the round in progress when a stop arrives may keep waiting
-    /// for the peer before the connection is cut (default 30 s). Waiting means a read or
-    /// write blocked for over a second, or an answer that only keepalives put off: a peer
-    /// still scanning or hashing before its manifest waits the same way, so it is cut too.
+    /// for the peer before the connection is cut (default 30 s). Waiting is the time spent
+    /// waiting for the peer's answers, all waits added up however short (keepalives do not
+    /// end a wait: a peer still scanning or hashing before its manifest is waited for
+    /// too), plus writes the peer leaves unread for over a second.
     /// The peer process is then stopped and the round fails, to be recovered by the next
     /// one.
     pub stop_grace: Duration,
@@ -257,8 +258,8 @@ struct Armed {
     watched: bool,
 }
 
-/// A wait shorter than this is ordinary flow (a pipe that was full for a moment), not a
-/// peer keeping the session waiting.
+/// A write blocked for less than this is ordinary flow (a pipe that was full for a
+/// moment), not a peer keeping the session waiting.
 const STALL_MIN: Duration = Duration::from_secs(1);
 
 /// Disarms the connection it was made for when dropped.
@@ -346,7 +347,10 @@ impl StopToken {
         let token = self.clone();
         let watcher = move || {
             let tick = Duration::from_millis(100);
-            let (mut waited, mut flushing) = (Duration::ZERO, false);
+            // Every wait for an answer counts, however short (a peer answering each
+            // request just in time adds them up); a blocked write only past `STALL_MIN`.
+            let mut base = armed.breaker.waited();
+            let (mut writes, mut flushing) = (Duration::ZERO, false);
             let mut last = Instant::now();
             loop {
                 std::thread::sleep(tick);
@@ -357,11 +361,16 @@ impl StopToken {
                 let step = now.duration_since(last);
                 last = now;
                 if !flushing && token.0.final_flush.load(Ordering::SeqCst) {
-                    (waited, flushing) = (Duration::ZERO, true);
+                    (base, writes, flushing) = (armed.breaker.waited(), Duration::ZERO, true);
                 }
-                if armed.breaker.stalled_for().is_some_and(|d| d >= STALL_MIN) {
-                    waited += step;
+                if armed
+                    .breaker
+                    .write_blocked_for()
+                    .is_some_and(|d| d >= STALL_MIN)
+                {
+                    writes += step;
                 }
+                let waited = armed.breaker.waited().saturating_sub(base) + writes;
                 let limit = if flushing { armed.flush } else { armed.grace };
                 if waited >= limit {
                     armed.breaker.cut();

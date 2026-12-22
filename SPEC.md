@@ -292,8 +292,9 @@ Rules:
   unpublished (exit code 1). A stop is read before every round, also while rounds run back
   to back. A round in progress finishes first, unless the peer keeps the session waiting
   for 30 s in total after the stop; the final flush then has 5 minutes of waiting of its
-  own (at most 15 × `idle_timeout`). Waiting means a read or write blocked for over a
-  second, or an answer that only keepalives put off. Keepalives prove the peer alive, not
+  own (at most 15 × `idle_timeout`). Waiting is the time spent waiting for the peer's
+  answers, all waits added up however short, plus writes the peer leaves unread for over
+  a second. Keepalives prove the peer alive, not
   that it progresses, so a peer still scanning or hashing before its manifest counts as
   waiting too: past the bound the peer is stopped, the round fails (recovered by the next
   sync from the journal) and the stop reports that the final flush did not run. A second

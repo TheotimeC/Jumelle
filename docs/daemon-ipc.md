@@ -145,9 +145,10 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
   again later (`host: "waiting ..."`).
 - `jumelle daemon stop` stops every session with a final flush in parallel, then the
   daemon. The round in progress may keep waiting for its peer for 30 s in total after the
-  stop, and the final flush for 5 minutes (at most 15 × `idle-timeout`). Waiting means no
-  answer (only keepalives, as while a peer still scans or hashes a large folder) or a pipe
-  blocked for over a second. Past that the peer is stopped: the round fails, the session
+  stop, and the final flush for 5 minutes (at most 15 × `idle-timeout`). Waiting is the
+  time spent waiting for the peer's answers, all waits added up (keepalives do not end a
+  wait, so a peer still scanning or hashing a large folder is waited for), plus writes it
+  leaves unread for over a second. Past that the peer is stopped: the round fails, the session
   reports that the final flush did not run, and the next sync recovers the round from the
   journal. The clients (`daemon stop`, `session remove`, `take-over`) wait up to 10
   minutes, which covers both bounds. Exit code: the worst session's, 0 all converged, 1 paths may remain unpublished
