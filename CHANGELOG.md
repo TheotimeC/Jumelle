@@ -75,6 +75,28 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Added
 
+- **`jumelle up`** and **`jumelle down`** (ADR 0024): one command keeps a Windows folder in
+  sync with WSL in the background, now and after each logon. It picks the distribution
+  (never Docker's), installs or updates the peer, writes a short settings file in
+  `%LOCALAPPDATA%\jumelle\sessions\`, keeps replaced files in a `store-dir` outside the
+  project, registers the session, starts the daemon and waits for the first sync. Run
+  again, it applies edited settings. It refuses a whole drive, the user profile, the WSL
+  home folder, `/mnt/c`, a non-empty WSL folder nobody named, and folders that overlap a
+  session's.
+- **`jumelle isolate`** (ADR 0024): closes a distribution's access to the Windows drives
+  and programs (`/etc/wsl.conf`), restarts it and reports what is still open; `--undo`.
+- **Changes are copied at once** (ADR 0025): a running session no longer waits 100 ms
+  (up to 1 s while anything else kept changing) before it copies a saved file. An edit
+  reaches the other side in 20 to 45 ms on a quiet machine instead of 130 to 240, and in
+  30 to 60 ms instead of 750 while a log is being written elsewhere in the tree. Many changes at once, and files
+  still being written, are batched as before. `instant = false` in `[watch]` restores the
+  old pace. A file that could not be read is tried again after 0.1 s instead of 1 s.
+- A round over a few folders takes the same time whatever the size of the tree (it went
+  over the whole agreed state: 60 ms with 40 000 files).
+- `jumelle-latency`, a benchmark of the time from a write to its copy.
+- `install.ps1` in the Windows archive installs or upgrades Jumelle for the current user,
+  stopping and restarting the daemon. The archive also holds `jumelle-background.exe`,
+  which starts the daemon at logon without a console window.
 - `store-dir` in `jumelle.toml` (ADR 0022): keeps the Windows side's `.jumelle` (tree
   identity, trash, conflicts) in `<store-dir>\<pair>\` instead of the synced folder, for
   folders of many git repositories. It must be a local NTFS or ReFS folder on the same
@@ -201,6 +223,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Fixed
 
+- `jumelle doctor` no longer asks forever to restart a distribution that is isolated
+  already while another one has interop on or Docker Desktop shares mounts: it tells
+  WSL's VM-wide registration from the distribution's own, and lists the Windows files
+  Docker containers open to WSL apart from the drives.
 - `jumelle doctor` no longer prints a run of spaces in the middle of its peer-version
   messages (a broken line continuation in 0.3.0).
 - A missing or mistyped `--distro` shows the message of `wsl.exe` instead of raw bytes

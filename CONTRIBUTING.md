@@ -122,6 +122,7 @@ cargo run -p jumelle-cli -- install-peer --from target\x86_64-unknown-linux-musl
 $env:JUMELLE_TEST_PEER = '/home/<you>/.local/bin/jumelle-peer'   # absolute Linux path
 $env:JUMELLE_TEST_DISTRO = 'Ubuntu'   # distribution to use; default Ubuntu (not docker-desktop)
 cargo test --release -p jumelle --test wsl -- --ignored --test-threads=2
+cargo test -p jumelle-cli --test up -- --ignored   # `jumelle up` to `jumelle down`
 ```
 
 Pass the same distribution to `install-peer` (`--distro`) as to `JUMELLE_TEST_DISTRO`.
@@ -148,6 +149,13 @@ cargo build --release -p jumelle-bench
 Each run prints a canary (fixed CPU and I/O tasks). Compare two runs only when their
 canaries are within 1.5× of each other, and use the median of at least three runs. Commit
 results under `docs/measurements/` with the machine description.
+
+`jumelle-latency` measures the time from a write to its copy under a running `watch`, in
+both directions (about a minute; `--jumelle` picks the build to compare):
+
+```powershell
+.\target\release\jumelle-latency.exe --peer /home/<you>/.local/bin/jumelle-peer --files 1000
+```
 
 Stress tests and the comparison with tar, robocopy, rsync and cp (Windows only; slow: the
 full set takes about an hour and needs ~10 GiB free on both sides):

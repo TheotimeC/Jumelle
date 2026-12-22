@@ -38,7 +38,7 @@ in `docs/adr/`.
 ```
 crates/jumelle/             library: scan, plan, transfer, publish, protocol, peer, transports
 crates/jumelle-path/        the one place where names and paths are parsed and checked
-crates/jumelle-cli/         the `jumelle` binary (sync, run/watch, daemon, session, status, decisions...)
+crates/jumelle-cli/         the `jumelle` binary (up/down, sync, run/watch, daemon, session, status, isolate...)
 crates/jumelle-bench/       benchmark harness (Windows + WSL, records a canary)
 crates/jumelle-core/       prototype: pure reconcile/planner logic for the agreed state
 crates/jumelle-proto/      prototype: framing, codec, flow control
