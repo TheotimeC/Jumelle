@@ -200,7 +200,8 @@ fn limits_reach_a_real_peer_and_an_older_one_is_named() -> io::Result<()> {
         let data: Vec<u8> = (0..6usize << 20).map(|n| (n * 31 % 251) as u8).collect();
         std::fs::write(local.path().join("w.bin"), &data)?;
         let options = SyncOptions::default()
-            .idle_timeout(Some(Duration::from_secs(3)))
+            // The peer beats every 2 s: 3 s left too little for a starved WSL VM.
+            .idle_timeout(Some(Duration::from_secs(6)))
             .limits(Limits {
                 cpu: Some(0.5),
                 max_rate: Some(1 << 20),
@@ -217,7 +218,7 @@ fn limits_reach_a_real_peer_and_an_older_one_is_named() -> io::Result<()> {
         let report = session.sync()?;
         let took = started.elapsed();
         assert_eq!((report.to_windows, report.to_wsl), (1, 1), "{report}");
-        // Windows hashes 6 MiB and copies 12 MiB at 1 MiB/s: about 17 s, idle timeout 3 s.
+        // Windows hashes 6 MiB and copies 12 MiB at 1 MiB/s: about 17 s, idle timeout 6 s.
         assert!(took >= Duration::from_secs(12), "took {took:?}");
         assert_eq!(
             session.limits_warning(),

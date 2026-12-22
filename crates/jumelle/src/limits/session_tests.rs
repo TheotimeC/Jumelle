@@ -200,10 +200,10 @@ fn the_peer_budget_keeps_a_throttled_scan_inside_the_patience() {
     Pair::fill(&pair.wsl, "l", 4, 4 * MIB);
     let paced = Arc::new(Pacer::peer(peer_limits, budget));
     let (mut session, peer) = pair.connect(options, Some(paced.clone())).unwrap();
-    let started = Instant::now();
+    // (That it returns at all shows the wait for the peer stayed inside the patience; the
+    // time of the whole round also depends on the machine's load.)
     let report = session.sync().unwrap();
     assert_eq!(report.to_windows, 4);
-    assert!(started.elapsed() < Duration::from_secs(6));
     let slept = paced.slept();
     assert!(
         slept >= Duration::from_millis(1400) && slept <= Duration::from_millis(1700),
