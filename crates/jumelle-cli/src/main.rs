@@ -336,6 +336,14 @@ pub fn progress(quiet: bool, verbose: bool) -> impl Fn(&Progress<'_>) + Send + S
 
 fn run_sync(args: &SyncArgs) -> io::Result<u8> {
     let r = config::resolve(args)?;
+    // The pair lock would refuse it anyway; say who holds the pair and what to run. A
+    // daemon that cannot be asked is left to the lock.
+    if let Ok(Some(name)) = route::hosted_session(&r) {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            hosted_sync_message(&name),
+        ));
+    }
     let out = Output::of(&r);
     let reporter = engine::reporter(&r, "sync");
     if let Some(reporter) = &reporter
@@ -361,6 +369,25 @@ fn run_sync(args: &SyncArgs) -> io::Result<u8> {
     clear_progress(out);
     print_report(&report, out);
     Ok(if report.is_converged() { 0 } else { 1 })
+}
+
+/// Why `jumelle run` or `watch` does not start on a pair the daemon runs as session
+/// `name`. Only `run` takes `--take-over` (`watch` is its older spelling).
+fn hosted_run_message(name: &str) -> String {
+    format!(
+        "the daemon runs this pair as session `{}`: `jumelle run --take-over` runs it here \
+         instead; `jumelle status`, `flush` and `mode` go through the daemon",
+        printable(name)
+    )
+}
+
+/// Why `jumelle sync` does not run on a pair the daemon runs as session `name`.
+fn hosted_sync_message(name: &str) -> String {
+    format!(
+        "the daemon runs this pair as session `{}`: `jumelle flush` runs a round through it \
+         now; `jumelle run --take-over` runs the pair here instead",
+        printable(name)
+    )
 }
 
 /// The daemon session that runs the pair of `r`, if a daemon runs one.
@@ -391,12 +418,7 @@ fn run_continuous(
         if !take_over {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
-                format!(
-                    "the daemon runs this pair as session `{}`: `jumelle {command} --take-over` \
-                     runs it here instead (`jumelle run --take-over`); `jumelle status`, \
-                     `flush` and `mode` go through the daemon",
-                    printable(&name)
-                ),
+                hosted_run_message(&name),
             ));
         }
         let reply = daemon::request(
@@ -623,6 +645,22 @@ fn more(total: usize, shown: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_pair_messages_name_only_flags_that_exist() {
+        let run = hosted_run_message("app");
+        assert!(run.contains("`jumelle run --take-over`"), "{run}");
+        assert!(!run.contains("watch --take-over"), "{run}");
+        // The flag it names parses, on `run` only.
+        assert!(Cli::try_parse_from(["jumelle", "run", "--take-over"]).is_ok());
+        assert!(Cli::try_parse_from(["jumelle", "watch", "--take-over"]).is_err());
+        let sync = hosted_sync_message("app\u{1b}[2J");
+        assert!(
+            sync.contains("`jumelle flush`") && sync.contains("`jumelle run --take-over`"),
+            "{sync}"
+        );
+        assert!(!sync.contains('\u{1b}'), "{sync}");
+    }
 
     #[test]
     fn watch_accepts_a_wsl_folder_without_a_windows_positional() {

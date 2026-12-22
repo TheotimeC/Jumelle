@@ -616,8 +616,10 @@ impl fmt::Debug for Server {
 }
 
 impl Server {
-    /// Creates the pipe. Fails with [`Error::AddrInUse`] if the name already exists, so
-    /// two daemons never share it and a squatter is reported, not joined.
+    /// Creates the pipe. Fails if the name already exists, so two daemons never share it
+    /// and a squatter is reported, not joined: with [`Error::Squatted`] if its holder
+    /// fails the client checks, [`Error::Refused`] if this user may not even open it, and
+    /// [`Error::AddrInUse`] otherwise (a daemon of this user runs).
     pub fn bind(endpoint: &Endpoint, options: ServerOptions) -> Result<Server, Error> {
         let own = sys::own_identity()?;
         let max = options.max_connections.clamp(1, 200);
@@ -826,13 +828,19 @@ fn verify_server(
 }
 
 /// For [`Server::bind`] when the name exists: [`Error::Squatted`] if the process holding
-/// it fails the client checks, `None` if it passes them or cannot be examined. Opens the
-/// pipe and closes it without sending a byte.
+/// it fails the client checks, [`Error::Refused`] if this user may not open it (another
+/// user's process holds the name with a descriptor that keeps this user out, or a daemon
+/// of this user runs elevated), `None` if it passes the checks or cannot be examined
+/// (busy, gone). Opens the pipe and closes it without sending a byte.
 fn probe(endpoint: &Endpoint, own: &Identity) -> Option<Error> {
     let deadline = Instant::now().checked_add(PROBE_TIMEOUT);
-    let (pipe, pid, server) = sys::connect(endpoint.path(), deadline).ok()?;
+    let (pipe, pid, server) = match sys::connect(endpoint.path(), deadline) {
+        Ok(connected) => connected,
+        Err(e @ Error::Refused(_)) => return Some(e),
+        Err(_) => return None,
+    };
     match verify_server(own, &pipe, pid, &server, endpoint) {
-        Err(e @ Error::Squatted { .. }) => Some(e),
+        Err(e @ (Error::Squatted { .. } | Error::Refused(_))) => Some(e),
         _ => None,
     }
 }

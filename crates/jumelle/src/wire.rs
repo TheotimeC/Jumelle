@@ -96,6 +96,67 @@ pub(crate) fn check_magic(hello: &[u8; 8]) -> io::Result<()> {
     )))
 }
 
+/// Most bytes read after a wrong magic to show the message `wsl.exe` printed instead.
+const MAX_WSL_MESSAGE: u64 = 4096;
+/// Most characters of that message shown.
+const MAX_WSL_MESSAGE_CHARS: usize = 400;
+
+/// [`check_magic`], and when the bytes are text in UTF-16LE (how `wsl.exe` prints its own
+/// messages on the peer's stdout, "the distribution does not exist" for one), reads at
+/// most [`MAX_WSL_MESSAGE`] more bytes of `rest` and reports that message, bounded and
+/// sanitized, instead of the bytes.
+pub(crate) fn check_magic_or_message(hello: &[u8; 8], rest: &mut dyn Read) -> io::Result<()> {
+    let refused = match check_magic(hello) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let utf16_text = hello.as_chunks::<2>().0.iter().all(|[c, high]| {
+        *high == 0 && (c.is_ascii_graphic() || matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+    });
+    if !utf16_text {
+        return Err(refused);
+    }
+    let mut said = hello.to_vec();
+    // A read error keeps what was read before it, which is all there is to show.
+    let _ = rest.take(MAX_WSL_MESSAGE).read_to_end(&mut said);
+    Err(invalid(wsl_message(&said)))
+}
+
+/// The error text for a message `wsl.exe` printed instead of starting the peer.
+fn wsl_message(said: &[u8]) -> String {
+    let text = process_text(said);
+    let text: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_WSL_MESSAGE_CHARS)
+        .collect();
+    format!(
+        "wsl.exe: {} (check --distro, or `distro` in jumelle.toml; `wsl -l` lists \
+         distributions)",
+        crate::report::printable(&text)
+    )
+}
+
+/// What a process printed, as text: `wsl.exe` prints its own messages in UTF-16LE,
+/// programs inside WSL in UTF-8. Trimmed, not sanitized: pass it through
+/// [`printable`](crate::printable) before showing it.
+pub fn process_text(bytes: &[u8]) -> String {
+    let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+    if bytes.len() >= 4 && zeros * 2 >= bytes.len() / 2 {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units).trim().to_owned()
+    } else {
+        String::from_utf8_lossy(bytes).trim().to_owned()
+    }
+}
+
 pub(crate) struct FrameWriter {
     out: BufWriter<Box<dyn Write + Send>>,
     scratch: Vec<u8>,
@@ -374,7 +435,7 @@ impl FrameReader {
     pub fn read_magic(&mut self) -> io::Result<()> {
         let mut hello = [0; 8];
         self.input.read_exact(&mut hello)?;
-        check_magic(&hello)
+        check_magic_or_message(&hello, &mut self.input)
     }
 
     /// Reads the next frame, or `None` on a clean end of stream between frames. Keepalives
@@ -574,6 +635,68 @@ mod tests {
             assert!(text.contains("protocol 4") && text.contains("jumelle install-peer"));
         }
         assert!(check_magic(MAGIC).is_ok());
+    }
+
+    /// What `wsl.exe --distribution NoSuchDistro` printed on stdout (a French Windows),
+    /// as the controller reads it in place of the magic.
+    const WSL_NO_DISTRO: &[u8] = b"I\0l\0 \0n\0\x19\x20e\0x\0i\0s\0t\0e\0 \0a\0u\0c\0u\0n\0e\0 \0\
+        d\0i\0s\0t\0r\0i\0b\0u\0t\0i\0o\0n\0 \0a\0v\0e\0c\0 \0l\0e\0 \0n\0o\0m\0 \0\
+        f\0o\0u\0r\0n\0i\0.\0\r\0\n\0C\0o\0d\0e\0 \0d\0'\0e\0r\0r\0e\0u\0r\0\xa0\0:\0 \0\
+        W\0s\0l\0/\0S\0e\0r\0v\0i\0c\0e\0/\0W\0S\0L\0_\0E\0_\0D\0I\0S\0T\0R\0O\0_\0\
+        N\0O\0T\0_\0F\0O\0U\0N\0D\0\r\0\n\0";
+
+    #[test]
+    fn a_wsl_exe_message_in_place_of_the_magic_is_shown_as_text() {
+        let mut r = FrameReader::new(Box::new(io::Cursor::new(WSL_NO_DISTRO.to_vec())));
+        let e = r.read_magic().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            e.to_string(),
+            "wsl.exe: Il n\u{2019}existe aucune distribution avec le nom fourni. Code \
+             d'erreur : Wsl/Service/WSL_E_DISTRO_NOT_FOUND (check --distro, or `distro` \
+             in jumelle.toml; `wsl -l` lists distributions)"
+        );
+
+        // Bounded: an endless UTF-16 stream is read up to the limit, shown up to its own.
+        let flood: Vec<u8> = b"a\0".repeat(1 << 16);
+        let mut rest = io::Cursor::new(flood[8..].to_vec());
+        let hello: [u8; 8] = flood[..8].try_into().unwrap();
+        let text = check_magic_or_message(&hello, &mut rest)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(rest.position(), MAX_WSL_MESSAGE);
+        assert_eq!(text.matches('a').count(), MAX_WSL_MESSAGE_CHARS, "{text}");
+
+        // Escapes and controls from the stream are neutralised.
+        let mut hostile = Vec::new();
+        for c in "Hello \u{1b}[31mred\u{202e}".encode_utf16() {
+            hostile.extend_from_slice(&c.to_le_bytes());
+        }
+        let mut r = FrameReader::new(Box::new(io::Cursor::new(hostile)));
+        let text = r.read_magic().unwrap_err().to_string();
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text}"
+        );
+        assert!(text.contains("\\u{1b}[31mred\\u{202e}"), "{text}");
+
+        // Bytes that are not UTF-16 text keep the old message; so does UTF-8 text.
+        for other in [&b"\x7fELF\x02\x01\x01\0"[..], b"bash: no"] {
+            let mut r = FrameReader::new(Box::new(io::Cursor::new(other.to_vec())));
+            let text = r.read_magic().unwrap_err().to_string();
+            assert!(text.starts_with("unexpected bytes"), "{text}");
+        }
+    }
+
+    #[test]
+    fn process_text_decodes_utf16_and_utf8() {
+        assert_eq!(
+            process_text(WSL_NO_DISTRO),
+            "Il n\u{2019}existe aucune distribution avec le nom fourni.\r\nCode \
+             d'erreur\u{a0}: Wsl/Service/WSL_E_DISTRO_NOT_FOUND"
+        );
+        assert_eq!(process_text(b"  Ubuntu\n6.6.87\n"), "Ubuntu\n6.6.87");
+        assert_eq!(process_text(b""), "");
     }
 
     #[test]

@@ -284,6 +284,44 @@ The human output starts with `<state>: <command> (pid N), updated <age>` (or
 conflicts, blocked paths, held deletions and the file path. Every string from the file is
 shown through `printable`.
 
+## `jumelle conflicts --json`
+
+```
+jumelle conflicts [--windows PATH] [--wsl PATH] [--config FILE | --session NAME] [--distro NAME] [--json]
+```
+
+Lists what waits for a decision, from the pair's saved decisions and agreed state. It
+takes no lock and starts no peer (it works while a `run` or the daemon owns the pair).
+Exit code `1` if a conflict is frozen, `0` otherwise (held deletions alone are not
+conflicts), `2` on an error. A damaged decisions file or agreed state lists nothing, as a
+session opening the pair would load nothing from it, and prints a warning on stderr.
+
+`--json` prints one JSON object on one line (strings escaped as in `status.json`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `frozen` | array | Conflicts frozen by their policy, by path (see below). |
+| `held` | array | Deletions held back by the mass-deletion guard: at most one lot, one entry per side that holds deletions, Windows first (see below). |
+
+`frozen[]`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | The conflict id: the same as `conflicts[].id` in `status.json` and `id` in the `conflict` event. |
+| `path` | string | The path, relative to both folders. `jumelle resolve` takes it. |
+| `windows` | object | The Windows version: `size` (integer, bytes) and `hash` (string, 64 hex digits of BLAKE3). |
+| `wsl` | object | The WSL version, as `windows`. |
+| `rule` | string | The rule that froze it: `default (freeze)` or `rules[N] "pattern" (freeze)`. |
+
+`held[]`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | integer | The lot id: `jumelle approve <id>` applies it. |
+| `side` | string | Where the deletions would happen: `windows` or `wsl`. |
+| `count` | integer | Held deletions on that side. |
+| `created` | timestamp | When the lot was held (RFC 3339 UTC, as in `status.json`). |
+
 ## `events.jsonl`
 
 Off by default. Turn it on with `[status] events = true` in `jumelle.toml` or `--events`

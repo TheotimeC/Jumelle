@@ -66,8 +66,10 @@ Targets live in `fuzz/` (cargo-fuzz, nightly): `proto_decode`, `path_parse`, and
 the `fuzzing` feature of `jumelle`, `peer_round` (a full or scoped round as the
 controller decodes it), `peer_restore`, `peer_idle`, `saved_files` (state and hash
 cache decoders), `journal_decode` (the journal of the agreed state, replayed and
-recovered), `decisions_decode` (held deletions and frozen conflicts) and `ipc_decode`
-(the daemon's named-pipe frames, as the server and the client decode them).
+recovered), `decisions_decode` (held deletions and frozen conflicts), `ipc_decode`
+(the daemon's named-pipe frames, as the server and the client decode them) and
+`sddl_decode` (the owner and label read from the security descriptor of whatever holds the
+daemon's pipe name).
 
 ```sh
 cargo +nightly fuzz run peer_round                 # needs `cargo install cargo-fuzz`

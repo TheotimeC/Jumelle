@@ -319,7 +319,8 @@ pub fn check_placement(
             .is_some_and(|n| n.eq_ignore_ascii_case(crate::config::CONFIG_FILE))
     };
     for other in others {
-        if !protected(config) && crate::config::relative_to(config, &other.windows_root).is_some() {
+        if !protected(config) && crate::config::inside_folder(config, &other.windows_root).is_some()
+        {
             return Err(RegistryError::Exposed(format!(
                 "the config of session `{}` ({}) is inside the Windows folder of session `{}`, \
                  where the WSL side can change it: move it out, or name it {}",
@@ -331,7 +332,7 @@ pub fn check_placement(
         }
         if let Some(root) = windows_root
             && !protected(&other.config)
-            && crate::config::relative_to(&other.config, root).is_some()
+            && crate::config::inside_folder(&other.config, root).is_some()
         {
             return Err(RegistryError::Exposed(format!(
                 "the Windows folder of session `{}` holds the config of session `{}` ({}), \
@@ -582,5 +583,43 @@ mod tests {
                 .contains("config of session `b`")
         );
         check_placement("a", &root.join("a.toml"), Some(&root.join("a")), &others).unwrap();
+    }
+
+    #[test]
+    fn a_config_reached_through_another_spelling_of_a_pair_is_refused() {
+        let base = std::env::temp_dir().join(format!("jumelle-placed-{}", std::process::id()));
+        let b_root = base.join("b");
+        std::fs::create_dir_all(&b_root).unwrap();
+        let others = [Placed {
+            name: "b".into(),
+            config: base.join("b.toml"),
+            windows_root: b_root.clone(),
+        }];
+        // The canonical (`\\?\C:\...` on Windows) spelling of b's folder.
+        let canonical = std::fs::canonicalize(&b_root).unwrap();
+        let got = check_placement("a", &canonical.join("a.toml"), None, &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        // A junction (or symbolic link) to b's folder.
+        let link = base.join("link");
+        if crate::config::tests::make_dir_link(&link, &b_root) {
+            let got = check_placement("a", &link.join("a.toml"), None, &others);
+            assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+            // A new pair whose folder is the junction would hold b's config... and one
+            // whose folder is b's, reached through the junction, b's own config aside.
+            let got = check_placement(
+                "a",
+                &base.join("a.toml"),
+                Some(&link),
+                &[Placed {
+                    config: b_root.join("b.toml"),
+                    ..others[0].clone()
+                }],
+            );
+            assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        } else {
+            eprintln!("skipped: cannot create a junction or a symbolic link here");
+        }
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

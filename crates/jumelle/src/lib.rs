@@ -114,6 +114,7 @@ pub use watch::{
     Command, CommandError, Control, Round, RoundCause, StopToken, WatchEvent, WatchMode,
     WatchOptions, run, watch,
 };
+pub use wire::process_text;
 
 /// Version of this crate, also reported by `jumelle-peer --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

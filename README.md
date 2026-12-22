@@ -57,12 +57,16 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 ```
 
 > [!IMPORTANT]
-> **Security note: turn WSL interop off where an untrusted agent runs.** By default, any
-> process in a WSL distribution can start Windows programs (`cmd.exe`, `powershell.exe`,
-> `jumelle.exe`) as you, which goes around everything Jumelle checks. In that distribution
-> set `[interop]` `enabled=false` in `/etc/wsl.conf` and run `wsl --terminate <distro>`;
-> do not give the agent root there (or run it in a container). `jumelle doctor` warns
-> while interop is on ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
+> **Security note: turn WSL interop and the Windows drive mounts off where an untrusted
+> agent runs.** By default, any process in a WSL distribution can start Windows programs
+> (`cmd.exe`, `powershell.exe`, `jumelle.exe`) as you, and can read and rewrite your
+> Windows files through `/mnt/c` (including Jumelle's own state in `%LOCALAPPDATA%` and
+> your Startup folder), which goes around everything Jumelle checks. In that distribution
+> set `[interop]` `enabled=false` and `[automount]` `enabled=false` in `/etc/wsl.conf`,
+> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`; do not
+> give the agent root there (or run it in a container with no Windows mounts).
+> `jumelle doctor` warns while interop is on or a Windows drive is mounted
+> ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
 
 <div align="center">
 
@@ -563,10 +567,11 @@ figures, caveats and public sources:
 - **"the ... folder's tree identity (.jumelle/id) is missing / differs"**: one root is not the folder the
   last sync saw (replaced, restored, or the distribution was reinstalled). Check both
   folders, then run `jumelle sync --reset-state` once.
-- **"another jumelle (sync or watch) is already running for this pair of folders"**: only
-  one `sync` or `watch` may own a pair of folders at a time (exit code `2`). The message
-  names the lock file and the process holding it: stop that `watch` (or wait for that
-  `sync`) and run again. The lock is released automatically when the holder exits or is
+- **"another jumelle (...) is already running for this pair of folders"**: only one
+  process (the daemon, a `run` or `watch`, or a command such as `sync`) may own a pair of
+  folders at a time (exit code `2`). The message names the lock file and the process
+  holding it: stop that `run` (or wait for that `sync`) and run again; if it is the
+  daemon, use `jumelle flush` or `jumelle run --take-over`. The lock is released automatically when the holder exits or is
   killed, so there is never a stale lock to delete. `jumelle doctor` reports the same
   error in its dry run while a `watch` runs.
 - **"deletion held back by the mass-deletion guard"**: check that the deletions are

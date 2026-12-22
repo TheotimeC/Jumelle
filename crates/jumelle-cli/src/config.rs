@@ -420,7 +420,7 @@ pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
         .protect([CONFIG_FILE])
         .dry_run(args.dry_run);
     if let Some(path) = &given
-        && let Some(inside) = relative_to(&std::path::absolute(path)?, &pair.windows_root)
+        && let Some(inside) = inside_folder(&std::path::absolute(path)?, &pair.windows_root)
     {
         options = options.protect_path(&inside);
     }
@@ -584,6 +584,52 @@ pub(crate) fn relative_to(path: &Path, root: &Path) -> Option<String> {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// `path` relative to `root`, `/`-separated, if it is inside it, comparing the real
+/// folders: both are canonicalized (junctions, symbolic links, `subst` drives and 8.3
+/// names resolved; a path that does not exist yet through its nearest existing
+/// ancestor), the `\\?\` prefix removed, then compared as [`relative_to`] does. When
+/// canonicalizing fails or finds the path outside, the text comparison (`\\?\` removed
+/// too) still counts: a path is inside if either way says so, the real folders first.
+pub(crate) fn inside_folder(path: &Path, root: &Path) -> Option<String> {
+    let real = match (canonical(path), canonical(root)) {
+        (Some(path), Some(root)) => relative_to(&path, &root),
+        _ => None,
+    };
+    real.or_else(|| relative_to(&without_verbatim(path), &without_verbatim(root)))
+}
+
+/// The canonical form of `path`, `\\?\` removed. For a path that does not exist (yet),
+/// its nearest existing ancestor canonicalized, with the rest appended.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let mut missing = Vec::new();
+    let mut at = path.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            let mut real = without_verbatim(&real);
+            real.extend(missing.iter().rev());
+            return Some(real);
+        }
+        missing.push(at.file_name()?.to_owned());
+        at = at.parent()?;
+    }
+}
+
+/// `\\?\C:\x` as `C:\x` and `\\?\UNC\server\share\x` as `\\server\share\x`, so verbatim
+/// and ordinary spellings of a path compare equal. Other paths are returned as they are.
+fn without_verbatim(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
 }
 
 fn invalid(message: String) -> io::Error {
@@ -844,7 +890,7 @@ fn gitignore_hint(root: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -940,6 +986,99 @@ mod tests {
             relative_to(&std::env::temp_dir().join("other"), &root),
             None
         );
+    }
+
+    #[test]
+    fn inside_folder_compares_real_folders() {
+        let base = std::env::temp_dir().join(format!("jumelle-inside-{}", std::process::id()));
+        let root = base.join("pair");
+        std::fs::create_dir_all(root.join("conf")).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        // The canonical spelling (`\\?\C:\...` on Windows) against the plain one, both ways,
+        // and for a file that does not exist yet.
+        let config = canonical_root.join("conf").join("a.toml");
+        assert_eq!(
+            inside_folder(&config, &root).as_deref(),
+            Some("conf/a.toml")
+        );
+        assert_eq!(
+            inside_folder(&root.join("conf").join("a.toml"), &canonical_root).as_deref(),
+            Some("conf/a.toml")
+        );
+        assert_eq!(
+            inside_folder(&root.join("new").join("deep").join("a.toml"), &root).as_deref(),
+            Some("new/deep/a.toml")
+        );
+        assert_eq!(inside_folder(&base.join("other.toml"), &root), None);
+        assert_eq!(
+            inside_folder(&base.join("pairs").join("a.toml"), &root),
+            None
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                without_verbatim(Path::new(r"\\?\C:\work\a.toml")),
+                PathBuf::from(r"C:\work\a.toml")
+            );
+            assert_eq!(
+                without_verbatim(Path::new(r"\\?\UNC\server\share\a")),
+                PathBuf::from(r"\\server\share\a")
+            );
+            assert_eq!(
+                without_verbatim(Path::new(r"\\?\Volume{x}\a")),
+                PathBuf::from(r"\\?\Volume{x}\a")
+            );
+            // Neither path exists: the text comparison still sees one inside the other.
+            assert_eq!(
+                inside_folder(
+                    Path::new(r"\\?\Q:\jumelle-none\pair\a.toml"),
+                    Path::new(r"Q:\jumelle-none\pair")
+                )
+                .as_deref(),
+                Some("a.toml")
+            );
+        }
+        // A junction (or symbolic link) to the pair's folder: a config reached through it
+        // is inside the pair.
+        let link = base.join("link");
+        if make_dir_link(&link, &root) {
+            assert_eq!(
+                inside_folder(&link.join("conf").join("a.toml"), &root).as_deref(),
+                Some("conf/a.toml")
+            );
+            assert_eq!(
+                inside_folder(&root.join("a.toml"), &link).as_deref(),
+                Some("a.toml")
+            );
+        } else {
+            eprintln!("skipped: cannot create a junction or a symbolic link here");
+        }
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A junction (Windows) or symbolic link (elsewhere) at `link` to the folder
+    /// `target`; false when the system refuses.
+    pub(crate) fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            // `mklink /J` needs no privilege, unlike a symbolic link.
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+                || std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
     }
 
     #[test]

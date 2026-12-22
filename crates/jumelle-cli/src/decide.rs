@@ -4,7 +4,7 @@
 use crate::config::{self, Resolved, SyncArgs, TransportArg};
 use clap::{Args, ValueEnum};
 use jumelle::{PendingDecisions, Session, Side, SyncReport, human_bytes, printable};
-use std::{io, path::PathBuf, time::UNIX_EPOCH};
+use std::{io, path::PathBuf};
 
 /// The folder pair, as for `jumelle restore`.
 #[derive(Args, Clone, Default)]
@@ -102,6 +102,10 @@ impl From<KeepArg> for Side {
 pub fn conflicts(args: &ConflictsArgs) -> io::Result<u8> {
     let r = args.pair.resolve()?;
     let pending = r.pair.pending_decisions(&r.options)?;
+    // The listing (and its JSON) stays as it was; the damage is said on stderr.
+    if let Some(warning) = &pending.warning {
+        eprintln!("warning: {}", printable(warning));
+    }
     let (text, code) = show_pending(&pending, r.json);
     print!("{text}");
     Ok(code)
@@ -120,7 +124,8 @@ pub fn resolve(args: &ResolveArgs) -> io::Result<u8> {
     let (path, keep) = (args.path.as_str(), Side::from(args.keep));
     let (report, code) = decide_here(&r, "resolve", &crate::engine::wsl, |s| {
         run_resolve(s, path, keep)
-    })?;
+    })
+    .map_err(|e| crate::route::busy_here("resolve", e))?;
     crate::print_report(&report, out);
     Ok(code)
 }
@@ -132,7 +137,8 @@ pub fn approve(args: &ApproveArgs) -> io::Result<u8> {
     }
     let r = args.pair.resolve()?;
     let lot = args.lot;
-    let (report, code) = decide_here(&r, "approve", &crate::engine::wsl, |s| run_approve(s, lot))?;
+    let (report, code) = decide_here(&r, "approve", &crate::engine::wsl, |s| run_approve(s, lot))
+        .map_err(|e| crate::route::busy_here("approve", e))?;
     crate::print_report(&report, out);
     Ok(code)
 }
@@ -237,7 +243,8 @@ fn pending_json(p: &PendingDecisions) -> serde_json::Value {
                 "id": h.id,
                 "side": h.side,
                 "count": h.count,
-                "created": h.created.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                // RFC 3339, like every timestamp of status.json and events.jsonl.
+                "created": jumelle::status::Timestamp::from(h.created),
             })
         })
         .collect();
@@ -409,7 +416,16 @@ mod tests {
         assert_eq!(json(&text)["held"][0]["id"], lot);
         // Sides are lowercase, as everywhere else in Jumelle's JSON.
         assert_eq!(json(&text)["held"][0]["side"], "windows");
-        assert!(json(&text)["held"][0]["created"].as_u64().unwrap() > 0);
+        // RFC 3339, as in status.json, and recent.
+        let created = json(&text)["held"][0]["created"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let at = jumelle::status::Timestamp::parse(&created).expect(&created);
+        let age = jumelle::status::Timestamp::now()
+            .millis()
+            .abs_diff(at.millis());
+        assert!(created.ends_with('Z') && age < 600_000, "{created}");
 
         // An unknown lot: refused, with the waiting one named.
         let e = p.with_session(|s| run_approve(s, lot + 100).unwrap_err());
@@ -510,6 +526,40 @@ mod tests {
             std::thread::spawn(move || serve(&root, from_controller, to_controller));
             Session::from_streams(p.root(Side::Windows), from_peer, to_peer, o)
         }
+    }
+
+    #[test]
+    fn repair_writes_only_the_sides_the_pair_mode_allows() {
+        let p = Pair::new();
+        p.write(Side::Windows, "agreed", "base");
+        p.sync();
+        // New on each side since the last round.
+        p.write(Side::Windows, "from-windows", "w");
+        p.write(Side::Wsl, "from-wsl", "l");
+        let mut r = resolved(&p);
+        r.json = true;
+        // Push-only writes Windows only: the Windows file stays queued, WSL's arrives.
+        r.mode = jumelle::Mode::PushOnly;
+        let open = open(&p);
+        crate::route::repair_here(r, &open).unwrap();
+        assert_eq!(
+            p.read(Side::Wsl, "from-windows"),
+            None,
+            "WSL is not written"
+        );
+        assert_eq!(p.read(Side::Windows, "from-wsl").as_deref(), Some("l"));
+        // Pull-only, the other way round.
+        p.write(Side::Wsl, "from-wsl-2", "l2");
+        let mut r = resolved(&p);
+        r.json = true;
+        r.mode = jumelle::Mode::PullOnly;
+        crate::route::repair_here(r, &open).unwrap();
+        assert_eq!(
+            p.read(Side::Windows, "from-wsl-2"),
+            None,
+            "Windows is not written"
+        );
+        assert_eq!(p.read(Side::Wsl, "from-windows").as_deref(), Some("w"));
     }
 
     fn status(p: &Pair) -> jumelle::status::Status {

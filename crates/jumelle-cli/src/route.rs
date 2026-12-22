@@ -185,6 +185,16 @@ impl Trigger {
         }
     }
 
+    /// The direction of the round a trigger runs here, without a daemon (SPEC §5): `flush`
+    /// in the pair's mode, `checkpoint` both ways, `pull-now` Windows to WSL only.
+    fn local_direction(self, mode: Mode) -> Direction {
+        match self {
+            Trigger::Flush => mode.direction(),
+            Trigger::Checkpoint => Direction::Both,
+            Trigger::PullNow => Direction::ToWsl,
+        }
+    }
+
     fn timeout(self, given: Option<Duration>) -> Duration {
         given
             .unwrap_or(match self {
@@ -225,11 +235,7 @@ pub fn trigger(which: Trigger, args: &TriggerArgs) -> io::Result<u8> {
             report_reply(&reply, out)
         }
         Route::Local(r) => {
-            let direction = match which {
-                Trigger::Flush => r.mode.direction(),
-                Trigger::Checkpoint => Direction::Both,
-                Trigger::PullNow => Direction::ToWsl,
-            };
+            let direction = which.local_direction(r.mode);
             local_round(*r, which.name(), direction, timeout, out)
         }
     }
@@ -250,11 +256,11 @@ fn local_round(
     out: Output,
 ) -> io::Result<u8> {
     let result = bounded(CONNECT_WAIT, timeout, move |connected| {
-        one_round(&r, command, direction, out, connected)
+        one_round(&r, command, direction, out, connected, &engine::wsl)
     });
     match result {
         Bounded::Done(result) => {
-            let report = result?;
+            let report = result.map_err(|e| busy_here(command, e))?;
             crate::print_report(&report, out);
             Ok(if report.is_converged() { 0 } else { 1 })
         }
@@ -319,6 +325,7 @@ fn one_round(
     direction: Direction,
     out: Output,
     connected: &dyn Fn(),
+    open: engine::Connect<'_>,
 ) -> io::Result<SyncReport> {
     let reporter = engine::reporter(r, command);
     if let Some(reporter) = &reporter {
@@ -330,7 +337,7 @@ fn one_round(
         r,
         engine::options(&options, Some(&show), reporter.as_ref()),
         reporter.as_ref(),
-        &engine::wsl,
+        open,
     )?;
     connected();
     let result = session.sync();
@@ -787,6 +794,32 @@ fn print_line(json: bool, value: &serde_json::Value, text: &str) {
 // ---------------------------------------------------------------------------------------
 // `jumelle repair`.
 
+/// The session the daemon runs for the pair of `r`, if a daemon runs and hosts it.
+pub fn hosted_session(r: &Resolved) -> io::Result<Option<String>> {
+    let Some(mut client) = daemon::client(Duration::from_secs(10), false)? else {
+        return Ok(None);
+    };
+    Ok(hosted_name(&list(&mut client)?, r))
+}
+
+/// Says why a command routed to the daemon was refused the pair lock here: it goes
+/// through the daemon only while the daemon runs the pair's session, and otherwise runs
+/// here, which needs the pair to itself. Other errors are returned as they are.
+pub fn busy_here(command: &str, e: io::Error) -> io::Error {
+    if e.kind() != io::ErrorKind::ResourceBusy {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{e}. `jumelle {command}` goes through the daemon only while the daemon runs \
+             this pair's session; otherwise it runs here and needs the pair to itself: wait \
+             for the other command, or stop the foreground `jumelle run` (the daemon then \
+             takes the pair back), and run it again"
+        ),
+    )
+}
+
 /// `jumelle repair`: one full round in both directions that hashes every file again
 /// (the saved Windows hash cache is ignored and replaced) and deletes nothing: every
 /// deletion it finds is held back as a lot to approve (`jumelle approve <lot-id>`).
@@ -794,9 +827,7 @@ fn print_line(json: bool, value: &serde_json::Value, text: &str) {
 /// daemon hosts must be stopped or taken over first.
 pub fn repair(args: &SyncArgs) -> io::Result<u8> {
     let r = config::resolve(args)?;
-    if let Some(mut client) = daemon::client(Duration::from_secs(10), false)?
-        && let Some(name) = hosted_name(&list(&mut client)?, &r)
-    {
+    if let Some(name) = hosted_session(&r)? {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
             format!(
@@ -807,6 +838,11 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
             ),
         ));
     }
+    repair_here(r, &engine::wsl)
+}
+
+/// The round of `jumelle repair`, on the pair opened by `open`.
+pub(crate) fn repair_here(r: Resolved, open: engine::Connect<'_>) -> io::Result<u8> {
     // In the pair's mode, like any round: a one-way mode repairs that way and queues the
     // rest; paused applies nothing, so there is nothing to repair.
     let direction = r.mode.direction();
@@ -832,7 +868,7 @@ pub fn repair(args: &SyncArgs) -> io::Result<u8> {
         .rehash(true)
         .hold_for_approval(true)
         .allow_mass_delete(false);
-    let report = one_round(&r, "repair", direction, out, &|| {})?;
+    let report = one_round(&r, "repair", direction, out, &|| {}, open)?;
     crate::print_report(&report, out);
     if let (Some(lot), false) = (report.held_lot, out.json) {
         println!(
@@ -870,6 +906,46 @@ mod tests {
         // A failure before connecting comes back as it is.
         let got = bounded(Duration::from_secs(10), wait, |_| "refused");
         assert!(matches!(got, Bounded::Done("refused")));
+    }
+
+    #[test]
+    fn a_refused_pair_lock_says_the_command_needs_the_daemon_to_own_the_session() {
+        let held = io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "another jumelle (...) is already running for this pair of folders",
+        );
+        let e = busy_here("pull-now", held);
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        let text = e.to_string();
+        assert!(
+            text.starts_with("another jumelle (...) is already running")
+                && text.contains("`jumelle pull-now` goes through the daemon only while the daemon runs this pair's session"),
+            "{text}"
+        );
+        // Other errors are left alone.
+        let other = busy_here("flush", io::Error::other("peer gone"));
+        assert_eq!(other.to_string(), "peer gone");
+    }
+
+    #[test]
+    fn local_triggers_run_in_their_own_direction() {
+        for mode in Mode::ALL {
+            assert_eq!(
+                Trigger::Flush.local_direction(mode),
+                mode.direction(),
+                "{mode}"
+            );
+            assert_eq!(
+                Trigger::Checkpoint.local_direction(mode),
+                Direction::Both,
+                "{mode}"
+            );
+            assert_eq!(
+                Trigger::PullNow.local_direction(mode),
+                Direction::ToWsl,
+                "{mode}"
+            );
+        }
     }
 
     #[test]

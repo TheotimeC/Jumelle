@@ -909,3 +909,27 @@ fn exit_codes_of_final_flushes_follow_the_documentation() {
         .with_body(&StopBody { sessions: vec![] });
     assert_eq!(stop_exit(&none), 0);
 }
+
+#[test]
+fn daemon_start_warns_about_a_daemon_of_another_version() {
+    let this = ipc::ServerInfo {
+        pid: 7,
+        version: jumelle::VERSION.into(),
+        protocol: ipc::IPC_PROTOCOL,
+    };
+    assert_eq!(other_version_warning(&this), None);
+    let older = ipc::ServerInfo {
+        version: "0.2.9".into(),
+        ..this.clone()
+    };
+    let warning = other_version_warning(&older).expect("a warning");
+    assert!(
+        warning.contains("jumelle 0.2.9") && warning.contains("`jumelle daemon stop`"),
+        "{warning}"
+    );
+    let other_protocol = ipc::ServerInfo {
+        protocol: ipc::IPC_PROTOCOL + 1,
+        ..this
+    };
+    assert!(other_version_warning(&other_protocol).is_some());
+}

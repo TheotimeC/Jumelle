@@ -119,14 +119,17 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
 - `jumelle daemon start` starts `jumelle daemon serve` detached (no console, its own
   process group, outside the caller's job when allowed, working folder
   `%LOCALAPPDATA%\jumelle\daemon`) and waits until it answers (at most 20 s). Exit 0 also
-  when one already runs.
+  when one already runs; a warning on stderr when that one is of another version (restart
+  it: `jumelle daemon stop`, then `jumelle daemon start`).
 - One daemon per Windows user: the pipe `\\.\pipe\jumelle-<SID>` is created with
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a second `serve` exits with an error ("another
   daemon already runs for this user"). If the name is held by a process that is not a
   trusted daemon (another user, or a lower-integrity process of this user), `serve`
   exits with an error naming its pid and integrity level ("... is held by a process
   jumelle does not trust"), and every command prints a warning and works without the
-  daemon. End that process, then start the daemon again.
+  daemon. End that process, then start the daemon again. If this user may not open the
+  pipe at all (a descriptor that keeps this user out, or a daemon of this user running
+  elevated), `serve` exits with "access to ... is denied" and logs it so.
 - It runs every registered session on a thread of its own, each holding its pair lock and
   keeping its `status.json` (`command: "daemon"`). A lost peer is reconnected with growing
   delays (from the poll interval to 60 s) and reported (`state: offline`, the log); a
@@ -183,7 +186,7 @@ A request with no `session` names the only session; with several, it is refused
 
 | Command | Output |
 |---|---|
-| `daemon start` | `{"running": true, "started": true, "pid", "log"}` when it started one; `{"running": true, "started": false, "pid"}` (no `log`) when one already runs |
+| `daemon start` | `{"running": true, "started": true, "pid", "log"}` when it started one; `{"running": true, "started": false, "pid", "version", "compatible"}` (no `log`) when one already runs |
 | `daemon stop` | `{"exit", "kind", "message", "body"}` (the `stop` reply), or `{"running": false}` |
 | `daemon status` | `{"running": true, "pid", "version", "compatible": true, "sessions"}` (`sessions` as in `session-list`); `{"running": true, "pid", "version", "compatible": false}` (no `sessions`) when a daemon of another version runs; or `{"running": false}` |
 | `session add` | `{"name", "config", "hosted"}` |

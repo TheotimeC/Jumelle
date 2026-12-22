@@ -34,17 +34,24 @@ fn wsl(distro: &str) -> Command {
 
 /// Output of a command run inside WSL, decoding wsl.exe's own UTF-16 messages.
 fn text(bytes: &[u8]) -> String {
-    let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
-    if bytes.len() >= 4 && zeros * 2 >= bytes.len() / 2 {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        String::from_utf16_lossy(&units).trim().to_owned()
+    jumelle::process_text(bytes)
+}
+
+/// Why `wsl.exe` failed: what it printed on stderr, or on stdout when stderr is empty
+/// (`wsl.exe` prints some of its own errors, such as an unknown distribution, there).
+fn failure_text(out: &std::process::Output) -> String {
+    let said = text(&out.stderr);
+    let said = if said.is_empty() {
+        text(&out.stdout)
     } else {
-        String::from_utf8_lossy(bytes).trim().to_owned()
+        said
+    };
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    let said: String = said.chars().take(400).collect();
+    if said.is_empty() {
+        format!("wsl.exe exited with {}", out.status)
+    } else {
+        said
     }
 }
 
@@ -103,7 +110,7 @@ pub fn install_peer(args: &InstallArgs) -> io::Result<()> {
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "installation failed: {}",
-            text(&out.stderr)
+            printable(&failure_text(&out))
         )));
     }
     let said = text(&out.stdout);
@@ -157,13 +164,34 @@ impl Checks {
     }
 }
 
-/// Separates `/etc/wsl.conf` from the interop registration in the probe's output.
-const BINFMT_MARK: &str = "@@jumelle-binfmt@@";
+/// Separates the files in the security probe's output.
+const PROBE_MARK: &str = "@@jumelle-probe@@";
 
-/// Reads, inside the distribution, `/etc/wsl.conf` and the first line of each `WSLInterop`
-/// registration (`enabled` or `disabled`). Only `cat` and `head` on system files: nothing
-/// from the synced tree runs.
-const INTEROP_PROBE: &str = r#"cat /etc/wsl.conf 2>/dev/null; echo; echo '@@jumelle-binfmt@@'; for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ -r "$f" ] && head -n 1 "$f"; done; true"#;
+/// Reads, inside the distribution, `/etc/wsl.conf`, the first line of each `WSLInterop`
+/// registration (`enabled` or `disabled`), `/proc/mounts` and `/etc/fstab`, separated by
+/// [`PROBE_MARK`]. Only `cat` and `head` on system files: nothing from the synced tree runs.
+const SECURITY_PROBE: &str = r#"cat /etc/wsl.conf 2>/dev/null; echo; echo '@@jumelle-probe@@'; for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ -r "$f" ] && head -n 1 "$f"; done; echo '@@jumelle-probe@@'; cat /proc/mounts 2>/dev/null; echo '@@jumelle-probe@@'; cat /etc/fstab 2>/dev/null; true"#;
+
+/// What [`SECURITY_PROBE`] printed, split by file.
+struct Probe<'a> {
+    wsl_conf: &'a str,
+    binfmt: &'a str,
+    mounts: &'a str,
+    fstab: &'a str,
+}
+
+impl<'a> Probe<'a> {
+    fn split(out: &'a str) -> Probe<'a> {
+        let mut parts = out.splitn(4, PROBE_MARK);
+        let mut next = || parts.next().unwrap_or("");
+        Probe {
+            wsl_conf: next(),
+            binfmt: next(),
+            mounts: next(),
+            fstab: next(),
+        }
+    }
+}
 
 /// Whether processes in the distribution can start Windows programs (WSL interop).
 #[derive(Debug, PartialEq, Eq)]
@@ -177,35 +205,39 @@ enum Interop {
     Temporarily,
 }
 
-/// `[interop] enabled` of a `wsl.conf` (`None` when not set: enabled by default). The last
-/// setting wins; keys and section names are case-insensitive; `#` and `;` start comments.
-fn wsl_conf_interop(conf: &str) -> Option<bool> {
+/// A boolean setting of a `wsl.conf` (`None` when not set). The last setting wins; keys
+/// and section names are case-insensitive; `#` and `;` start comments.
+fn wsl_conf_bool(conf: &str, section_name: &str, key_name: &str) -> Option<bool> {
     let mut section = String::new();
-    let mut enabled = None;
+    let mut value = None;
     for line in conf.lines() {
         let line = line.split(['#', ';']).next().unwrap_or("").trim();
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = name.trim().to_ascii_lowercase();
-        } else if section == "interop"
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim().eq_ignore_ascii_case("enabled")
+        } else if section.eq_ignore_ascii_case(section_name)
+            && let Some((key, v)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case(key_name)
         {
-            match value.trim().trim_matches('"').to_ascii_lowercase().as_str() {
-                "false" | "0" | "no" | "off" => enabled = Some(false),
-                "true" | "1" | "yes" | "on" => enabled = Some(true),
+            match v.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+                "false" | "0" | "no" | "off" => value = Some(false),
+                "true" | "1" | "yes" | "on" => value = Some(true),
                 _ => {}
             }
         }
     }
-    enabled
+    value
 }
 
-/// What [`INTEROP_PROBE`] printed, judged. The output comes from the (untrusted)
+/// `[interop] enabled` of a `wsl.conf` (`None` when not set: enabled by default).
+fn wsl_conf_interop(conf: &str) -> Option<bool> {
+    wsl_conf_bool(conf, "interop", "enabled")
+}
+
+/// The interop part of the probe, judged. The output comes from the (untrusted)
 /// distribution: an agent with root there can lie, so this is advice, not a guarantee.
-fn interop(probe: &str) -> Interop {
-    let (conf, binfmt) = probe.split_once(BINFMT_MARK).unwrap_or((probe, ""));
-    let registered = binfmt.lines().any(|l| l.trim() == "enabled");
-    let configured_off = wsl_conf_interop(conf) == Some(false);
+fn interop(probe: &Probe) -> Interop {
+    let registered = probe.binfmt.lines().any(|l| l.trim() == "enabled");
+    let configured_off = wsl_conf_interop(probe.wsl_conf) == Some(false);
     match (registered, configured_off) {
         (true, off) => Interop::Enabled {
             pending_restart: off,
@@ -215,24 +247,159 @@ fn interop(probe: &str) -> Interop {
     }
 }
 
-/// The doctor's line about WSL interop: Windows programs started from WSL run as this
-/// Windows user, outside every guard of the pair (SPEC §9.1).
-fn check_interop(c: &mut Checks, distro: &str, label: &str) {
+/// Undoes the octal escapes (`\040` for a space, `\134` for a backslash) of a
+/// `/proc/mounts` or `/etc/fstab` field.
+fn unescape_mount_field(field: &str) -> String {
+    let b = field.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && let Some(code) = b.get(i + 1..i + 4)
+            && code.iter().all(|c| (b'0'..=b'7').contains(c))
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(code).unwrap_or(""), 8)
+        {
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A Windows drive (or folder of one) mounted in the distribution.
+#[derive(Debug, PartialEq, Eq)]
+struct WindowsMount {
+    /// What is mounted, as the mount table names it (`C:\`).
+    source: String,
+    /// Where (`/mnt/c`).
+    target: String,
+    read_only: bool,
+}
+
+/// The Windows drives a mount table (`/proc/mounts` or `/etc/fstab`: `source target type
+/// options ...`) mounts: `drvfs` mounts, 9p mounts of the `drvfs` share (how WSL 2 mounts
+/// drives), and 9p or virtiofs mounts of a drive letter. WSL's own read-only 9p shares
+/// (`drivers`, the GPU libraries) are not drives.
+fn windows_mounts(table: &str) -> Vec<WindowsMount> {
+    let mut found = Vec::new();
+    for line in table.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [source, target, fstype, rest @ ..] = fields.as_slice() else {
+            continue;
+        };
+        let options = rest.first().copied().unwrap_or("");
+        let source = unescape_mount_field(source);
+        let letter = {
+            let s = source.as_bytes();
+            s.len() >= 2 && s[0].is_ascii_alphabetic() && s[1] == b':'
+        };
+        let drive = match fstype.to_ascii_lowercase().as_str() {
+            "drvfs" => true,
+            "9p" => options.contains("aname=drvfs") || letter,
+            "virtiofs" => letter || source.to_ascii_lowercase().contains("drvfs"),
+            _ => false,
+        };
+        if drive {
+            found.push(WindowsMount {
+                source,
+                target: unescape_mount_field(target),
+                read_only: options.split(',').any(|o| o == "ro"),
+            });
+        }
+    }
+    found
+}
+
+/// Whether the distribution can reach the Windows drives through its filesystem.
+#[derive(Debug, PartialEq, Eq)]
+enum DriveMounts {
+    /// None mounted now, and none comes back at the next start.
+    None,
+    /// Mounted now. `pending_restart` when
+    /// `/etc/wsl.conf` and `/etc/fstab` would mount none at the next start.
+    Mounted {
+        mounts: Vec<WindowsMount>,
+        pending_restart: bool,
+    },
+    /// None mounted now, but the next start mounts some (automount is not disabled, or
+    /// `/etc/fstab` mounts a drive and `mountFsTab` is not disabled).
+    AtNextStart,
+}
+
+/// The drive-mount part of the probe, judged (advice, like [`interop`]).
+fn drive_mounts(probe: &Probe) -> DriveMounts {
+    let automount = wsl_conf_bool(probe.wsl_conf, "automount", "enabled") != Some(false);
+    let fstab = wsl_conf_bool(probe.wsl_conf, "automount", "mountFsTab") != Some(false)
+        && !windows_mounts(probe.fstab).is_empty();
+    let comes_back = automount || fstab;
+    let mounts = windows_mounts(probe.mounts);
+    match (mounts.is_empty(), comes_back) {
+        (false, _) => DriveMounts::Mounted {
+            mounts,
+            pending_restart: !comes_back,
+        },
+        (true, true) => DriveMounts::AtNextStart,
+        (true, false) => DriveMounts::None,
+    }
+}
+
+/// "C:\ at /mnt/c (read-write), 3 other mount(s)", for a warning.
+/// The shortest mount points come first (`/mnt/c` before Docker's bind mounts of it).
+fn describe_mounts(mounts: &[WindowsMount]) -> String {
+    const SHOWN: usize = 2;
+    let mut sorted: Vec<&WindowsMount> = mounts.iter().collect();
+    sorted.sort_by_key(|m| m.target.len());
+    let mut text: Vec<String> = sorted
+        .into_iter()
+        .take(SHOWN)
+        .map(|m| {
+            format!(
+                "{} at {} ({})",
+                m.source,
+                m.target,
+                if m.read_only {
+                    "read-only"
+                } else {
+                    "read-write"
+                }
+            )
+        })
+        .collect();
+    if mounts.len() > SHOWN {
+        text.push(format!("{} other mount(s)", mounts.len() - SHOWN));
+    }
+    text.join(", ")
+}
+
+/// The doctor's lines about WSL interop and the Windows drive mounts: Windows programs
+/// started from WSL run as this Windows user, and a mounted drive lets processes in WSL
+/// rewrite this user's files (Jumelle's own state included), outside every guard of the
+/// pair (SPEC §9.1).
+fn check_wsl_isolation(c: &mut Checks, distro: &str, label: &str) {
     let restart = if distro.is_empty() {
         "`wsl --shutdown`".to_owned()
     } else {
         format!("`wsl --terminate {distro}`")
     };
-    let out = match wsl(distro).args(["/bin/sh", "-c", INTEROP_PROBE]).output() {
+    let out = match wsl(distro).args(["/bin/sh", "-c", SECURITY_PROBE]).output() {
         Ok(out) if out.status.success() => text(&out.stdout),
         _ => {
             c.warn(&format!(
-                "cannot tell whether WSL interop is enabled in {label}"
+                "cannot tell whether WSL interop is enabled or Windows drives are mounted in \
+                 {label}"
             ));
             return;
         }
     };
-    match interop(&out) {
+    let probe = Probe::split(&out);
+    match interop(&probe) {
         Interop::Disabled => c.ok(&format!(
             "WSL interop is disabled in {label}: programs in WSL cannot start Windows programs"
         )),
@@ -253,6 +420,38 @@ fn check_interop(c: &mut Checks, distro: &str, label: &str) {
         Interop::Temporarily => c.warn(&format!(
             "WSL interop is off in {label} for now, but /etc/wsl.conf does not disable it: it \
              comes back when the distribution restarts; set `[interop]` `enabled=false` there"
+        )),
+    }
+    match drive_mounts(&probe) {
+        DriveMounts::None => c.ok(&format!(
+            "no Windows drive is mounted in {label}: programs in WSL cannot reach your Windows \
+             files"
+        )),
+        DriveMounts::Mounted {
+            mounts,
+            pending_restart: true,
+        } => c.warn(&format!(
+            "Windows drives are still mounted in {label} ({}): /etc/wsl.conf and /etc/fstab \
+             mount none from the next start; restart the distribution with {restart}",
+            describe_mounts(&mounts)
+        )),
+        DriveMounts::Mounted {
+            mounts,
+            pending_restart: false,
+        } => c.warn(&format!(
+            "Windows drives are mounted in {label} ({}): any process there can read and \
+             rewrite your Windows files, Jumelle's own state in %LOCALAPPDATA%\\jumelle and \
+             your Startup folder included, outside every guard of Jumelle. If an untrusted \
+             agent writes in WSL, unmount them: `[automount]` `enabled=false` in \
+             /etc/wsl.conf, no Windows drive in /etc/fstab (or `mountFsTab=false`), then \
+             {restart} (or run the agent in a container with no Windows mounts); see the \
+             README's security note",
+            describe_mounts(&mounts)
+        )),
+        DriveMounts::AtNextStart => c.warn(&format!(
+            "no Windows drive is mounted in {label} for now, but /etc/wsl.conf does not \
+             prevent it: the drives come back when the distribution restarts; set \
+             `[automount]` `enabled=false` there and mount no Windows drive from /etc/fstab"
         )),
     }
 }
@@ -289,10 +488,13 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
             if c.failed {
                 return Ok(2);
             }
-            check_interop(&mut c, &distro, &label);
+            check_wsl_isolation(&mut c, &distro, &label);
         }
         Ok(out) => {
-            c.fail(&format!("WSL cannot start {label}: {}", text(&out.stderr)));
+            c.fail(&format!(
+                "WSL cannot start {label}: {} (check --distro; `wsl -l` lists distributions)",
+                failure_text(&out)
+            ));
             return Ok(2);
         }
         Err(e) => {
@@ -394,7 +596,15 @@ pub fn doctor(args: &SyncArgs) -> io::Result<u8> {
         return Ok(0);
     }
 
-    // End to end, without copying anything.
+    // End to end, without copying anything; not while the daemon owns the pair.
+    if let Ok(Some(name)) = crate::route::hosted_session(&r) {
+        c.ok(&format!(
+            "the daemon runs this pair as session `{name}`: dry run skipped (`jumelle status` \
+             shows how it goes)"
+        ));
+        println!("all good");
+        return Ok(0);
+    }
     let start = Instant::now();
     let options = r.options.clone().dry_run(true);
     match r.pair.connect(r.transport, SyncOptions::clone(&options)).and_then(|mut s| s.sync()) {
@@ -443,28 +653,189 @@ mod tests {
         );
     }
 
+    /// A probe output as [`SECURITY_PROBE`] prints it.
+    fn probe_output(conf: &str, binfmt: &str, mounts: &str, fstab: &str) -> String {
+        format!("{conf}\n{PROBE_MARK}\n{binfmt}{PROBE_MARK}\n{mounts}{PROBE_MARK}\n{fstab}")
+    }
+
     #[test]
     fn interop_is_judged_from_the_config_and_the_registration() {
-        let probe = |conf: &str, binfmt: &str| format!("{conf}\n{BINFMT_MARK}\n{binfmt}");
+        let judge = |conf: &str, binfmt: &str| {
+            let out = probe_output(conf, binfmt, "", "");
+            interop(&Probe::split(&out))
+        };
         let off = "[interop]\nenabled=false\n";
-        assert_eq!(interop(&probe(off, "")), Interop::Disabled);
-        assert_eq!(interop(&probe(off, "disabled\n")), Interop::Disabled);
+        assert_eq!(judge(off, ""), Interop::Disabled);
+        assert_eq!(judge(off, "disabled\n"), Interop::Disabled);
         assert_eq!(
-            interop(&probe(off, "enabled\n")),
+            judge(off, "enabled\n"),
             Interop::Enabled {
                 pending_restart: true
             }
         );
         assert_eq!(
-            interop(&probe("[boot]\nsystemd=true\n", "enabled\n")),
+            judge("[boot]\nsystemd=true\n", "enabled\n"),
             Interop::Enabled {
                 pending_restart: false
             }
         );
-        assert_eq!(interop(&probe("", "")), Interop::Temporarily);
+        assert_eq!(judge("", ""), Interop::Temporarily);
         // `enabled` inside wsl.conf is not a registration.
-        assert_eq!(interop(&probe("enabled", "")), Interop::Temporarily);
-        assert!(INTEROP_PROBE.contains(BINFMT_MARK));
+        assert_eq!(judge("enabled", ""), Interop::Temporarily);
+        assert_eq!(SECURITY_PROBE.matches(PROBE_MARK).count(), 3);
+    }
+
+    /// Lines of a real WSL 2 `/proc/mounts` (Ubuntu, default settings, Docker Desktop
+    /// running): C: through the drvfs 9p share, at /mnt/c and at a Docker bind mount, and
+    /// WSL's own read-only `drivers` share.
+    const WSL_MOUNTS: &str = "\
+none /mnt/wsl tmpfs rw,relatime 0 0
+drivers /usr/lib/wsl/drivers 9p ro,nosuid,nodev,noatime,aname=drivers;fmask=222;dmask=222,cache=5,access=client,msize=65536,trans=fd,rfd=8,wfd=8 0 0
+/dev/sdf / ext4 rw,relatime,discard,errors=remount-ro,data=ordered 0 0
+none /usr/lib/wsl/lib overlay rw,nosuid,nodev,noatime,lowerdir=/gpu_lib_packaged:/gpu_lib_inbox,upperdir=/gpu_lib/rw/upper,workdir=/gpu_lib/rw/work,uuid=on 0 0
+C:\\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/mnt/,cache=5,access=client,msize=65536,trans=fd,rfd=6,wfd=6 0 0
+C:\\134 /mnt/wsl/docker-desktop-bind-mounts/Ubuntu/05fd 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/mnt/,cache=5,access=client,msize=65536,trans=fd,rfd=6,wfd=6 0 0
+binfmt_misc /proc/sys/fs/binfmt_misc binfmt_misc rw,relatime 0 0
+";
+
+    #[test]
+    fn windows_drive_mounts_are_found_in_the_mount_table() {
+        let found = windows_mounts(WSL_MOUNTS);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            found[0],
+            WindowsMount {
+                source: r"C:\".into(),
+                target: "/mnt/c".into(),
+                read_only: false
+            }
+        );
+        assert!(
+            found[1]
+                .target
+                .starts_with("/mnt/wsl/docker-desktop-bind-mounts/")
+        );
+        // drvfs (WSL 1, fstab), a read-only drive, an escaped space, virtiofs.
+        let others = windows_mounts(
+            "D: /mnt/d drvfs rw,noatime 0 0\n\
+             E:\\134 /mnt/my\\040e 9p ro,aname=drvfs;path=E:\\ 0 0\n\
+             C:\\134 /mnt/c virtiofs rw,relatime 0 0\n\
+             # F: /mnt/f drvfs defaults 0 0\n\
+             tools /mnt/tools 9p ro,aname=tools 0 0\n\
+             /dev/sdb /data ext4 rw 0 0\n\
+             short line\n",
+        );
+        assert_eq!(
+            others,
+            vec![
+                WindowsMount {
+                    source: "D:".into(),
+                    target: "/mnt/d".into(),
+                    read_only: false
+                },
+                WindowsMount {
+                    source: r"E:\".into(),
+                    target: "/mnt/my e".into(),
+                    read_only: true
+                },
+                WindowsMount {
+                    source: r"C:\".into(),
+                    target: "/mnt/c".into(),
+                    read_only: false
+                },
+            ]
+        );
+        assert!(windows_mounts("").is_empty());
+        assert_eq!(unescape_mount_field(r"a\040b\134\9x\04"), r"a b\\9x\04");
+        assert_eq!(
+            describe_mounts(&found),
+            r"C:\ at /mnt/c (read-write), C:\ at /mnt/wsl/docker-desktop-bind-mounts/Ubuntu/05fd (read-write)"
+        );
+        let three: Vec<WindowsMount> = windows_mounts(&WSL_MOUNTS.repeat(2))
+            .into_iter()
+            .take(3)
+            .collect();
+        assert!(describe_mounts(&three).ends_with(", 1 other mount(s)"));
+    }
+
+    #[test]
+    fn drive_mounts_are_judged_from_the_config_fstab_and_mounts() {
+        let judge = |conf: &str, mounts: &str, fstab: &str| {
+            let out = probe_output(conf, "", mounts, fstab);
+            drive_mounts(&Probe::split(&out))
+        };
+        let off = "[automount]\nenabled=false\n";
+        // The defaults: C: mounted, and back at every start.
+        assert!(matches!(
+            judge("[boot]\nsystemd=true\n", WSL_MOUNTS, ""),
+            DriveMounts::Mounted { ref mounts, pending_restart: false } if mounts.len() == 2
+        ));
+        // Disabled in wsl.conf, not restarted yet.
+        assert!(matches!(
+            judge(off, WSL_MOUNTS, ""),
+            DriveMounts::Mounted {
+                pending_restart: true,
+                ..
+            }
+        ));
+        assert_eq!(judge(off, "", ""), DriveMounts::None);
+        assert_eq!(
+            judge(off, "/dev/sdf / ext4 rw 0 0\n", "# nothing\n"),
+            DriveMounts::None
+        );
+        // Not mounted now (unmounted by hand), but automount is on.
+        assert_eq!(judge("", "", ""), DriveMounts::AtNextStart);
+        // Automount off, but fstab mounts a drive, unless mountFsTab is off too.
+        let fstab = "C: /mnt/c drvfs defaults 0 0\n";
+        assert_eq!(judge(off, "", fstab), DriveMounts::AtNextStart);
+        assert_eq!(
+            judge("[automount]\nenabled=false\nmountFsTab=false\n", "", fstab),
+            DriveMounts::None
+        );
+        // A probe without its separators (an old or broken distribution) mounts nothing
+        // it can see, and does not claim to be safe.
+        assert_eq!(
+            drive_mounts(&Probe::split("garbage")),
+            DriveMounts::AtNextStart
+        );
+    }
+
+    #[test]
+    fn wsl_conf_settings_of_other_sections_are_read() {
+        let conf = "[automount]\nEnabled = false\nmountFsTab=0\n[interop]\nenabled=true\n";
+        assert_eq!(wsl_conf_bool(conf, "automount", "enabled"), Some(false));
+        assert_eq!(wsl_conf_bool(conf, "automount", "mountfstab"), Some(false));
+        assert_eq!(wsl_conf_bool(conf, "interop", "enabled"), Some(true));
+        assert_eq!(wsl_conf_bool(conf, "boot", "enabled"), None);
+    }
+
+    #[test]
+    fn wsl_failures_are_read_from_stderr_or_else_stdout() {
+        let output = |stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        // What `wsl.exe --distribution NoSuchDistro` prints: UTF-16LE, on stdout.
+        let mut no_distro = Vec::new();
+        for c in "There is no distribution with the supplied name.\r\nError code: \
+                  Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n"
+            .encode_utf16()
+        {
+            no_distro.extend_from_slice(&c.to_le_bytes());
+        }
+        assert_eq!(
+            failure_text(&output(&no_distro, b"")),
+            "There is no distribution with the supplied name. Error code: \
+             Wsl/Service/WSL_E_DISTRO_NOT_FOUND"
+        );
+        assert_eq!(failure_text(&output(b"ignored", b"sh: boom\n")), "sh: boom");
+        assert!(failure_text(&output(b"", b"")).starts_with("wsl.exe exited with"));
+        assert_eq!(
+            failure_text(&output(&b"x".repeat(10_000), b"")).len(),
+            400,
+            "bounded"
+        );
     }
 
     #[test]
