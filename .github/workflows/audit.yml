@@ -16,11 +16,21 @@ permissions:
 jobs:
   deny:
     runs-on: ubuntu-latest
+    env:
+      # The release binary, pinned by checksum. The repository allows only a few
+      # third-party actions, and cargo-deny's is not one of them: a workflow that names it
+      # does not start at all.
+      VERSION: 0.22.3
+      SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-          arguments: --all-features --locked
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-deny"
+      - run: '"$RUNNER_TEMP/cargo-deny" --all-features --locked check'
