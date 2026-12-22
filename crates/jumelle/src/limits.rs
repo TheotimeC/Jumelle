@@ -23,8 +23,8 @@
 //!
 //! A sleeping worker must not keep the user's folders locked: on Windows a folder cannot
 //! be renamed while a handle below it is open, and a round caches directory handles
-//! ([`crate::tree::Tree`]). A worker given a *release* drops that cache once the session
-//! has slept about [`RELEASE_AFTER`] since the last drop; every later use re-resolves its
+//! ([`crate::tree::Tree`]). A worker given a *release* drops that cache before it
+//! sleeps, when the last drop is [`RELEASE_AFTER`] old or the sleep is that long; every later use re-resolves its
 //! folder with the no-follow walk and the spelling check, as at the start of a round.
 
 mod os;
@@ -304,7 +304,7 @@ pub(crate) struct Pacer {
     warned: AtomicBool,
     /// Time spent sleeping, for traces and measurements.
     slept: Mutex<Duration>,
-    /// `slept` when the cached folder handles were last released.
+    /// When (on `clock`) the cached folder handles were last released.
     released: Mutex<Duration>,
 }
 
@@ -409,18 +409,20 @@ impl Pacer {
         *lock(&self.slept)
     }
 
-    /// True when a sleep of `wait` brings the time slept since the last release to
-    /// [`RELEASE_AFTER`]: the caller releases now, before sleeping.
+    /// True when the caller, about to sleep `wait`, should release first: the last release
+    /// is at least [`RELEASE_AFTER`] old, or the sleep itself is that long. Counted on the
+    /// clock, not on the time slept, which adds up over the workers: many short sleeps at
+    /// once would release several times per second, each a new listing of every folder.
     fn release_due(&self, wait: Duration) -> bool {
         if wait.is_zero() || self.lifted() {
             return false;
         }
-        let slept = self.slept();
         let mut released = lock(&self.released);
-        if slept.saturating_sub(*released) + wait < RELEASE_AFTER {
+        let now = self.clock.now();
+        if wait < RELEASE_AFTER && now.saturating_sub(*released) < RELEASE_AFTER {
             return false;
         }
-        *released = slept + wait;
+        *released = now;
         true
     }
 
@@ -552,8 +554,8 @@ impl<'p> Worker<'p> {
         w
     }
 
-    /// Calls `release` before a sleep that brings the session's sleep since the last
-    /// release to [`RELEASE_AFTER`] (see the module comment).
+    /// Calls `release` before a sleep when the last release is [`RELEASE_AFTER`] old or the
+    /// sleep is that long (see the module comment).
     pub(crate) fn releasing(mut self, release: Option<&'p (dyn Fn() + Sync)>) -> Self {
         self.release = release;
         self
@@ -851,6 +853,11 @@ mod tests {
         }
         assert_eq!(clock.now() - start, Duration::from_secs(4));
         assert!((3..=5).contains(&count()), "{} releases", count());
+        // Short sleeps of many workers at once (little time passes, much is slept) do not
+        // add up to more releases.
+        assert!(p.release_due(RELEASE_AFTER));
+        *lock(&p.slept) += Duration::from_secs(60);
+        assert!(!p.release_due(Duration::from_millis(50)));
         // A lifted pacer sleeps no more, so releases no more.
         let before = count();
         p.lift();
