@@ -177,6 +177,8 @@ struct Stats {
     approvals_refused_mode: AtomicUsize,
     /// Full rounds in a restricted mode that kept a lot whose other deletions were queued.
     lots_kept_queued: AtomicUsize,
+    /// Held changes kept because the round's mode queued them.
+    queued_held_kept: AtomicUsize,
     /// `jumelle repair` rounds (every change held).
     repairs: AtomicUsize,
     /// Held changes checked in a later round (the sticky rule).
@@ -1723,8 +1725,26 @@ impl World {
                 self.decisions = d;
                 self.decisions_dirty = false;
                 self.reset_stash = None;
+                // Held changes the mode queued on a side it does not write, still of a
+                // kind the guard counts: a Windows file to replace or delete, a WSL file to
+                // delete (Windows holds nothing there). Kept as recorded (ADR 0021), even
+                // where a two-way plan would rename the file instead: the mode plans no
+                // rename on that side, and the next round that writes it decides.
+                let queued_held: BTreeSet<(Side, String)> = (self.held_oracle.keys())
+                    .filter(|(side, path)| {
+                        let counted = match side {
+                            Side::Windows => wf.contains_key(path),
+                            Side::Wsl => lf.contains_key(path) && scanned(&wf, &wd, path).is_none(),
+                        };
+                        !round.direction.allows(*side)
+                            && counted
+                            && actions.queued.contains(&(*side, path.clone()))
+                    })
+                    .cloned()
+                    .collect();
                 self.update_held_oracle(
                     &actions,
+                    &queued_held,
                     unguarded.as_ref(),
                     scope.as_ref(),
                     only,
@@ -2078,7 +2098,20 @@ impl World {
             ));
         }
         if kind == 3 {
-            // The decisions file no longer protects held lot ids; the journal still does.
+            // A damaged decisions file no longer names held lot ids, and the journal may
+            // have lost them too (an earlier damage, no round since): the next ids start
+            // a fixed gap above what the journal shows, written down in the decisions
+            // file (ADR 0021).
+            if store.next_seq() < crate::state::DAMAGED_DECISIONS_GAP
+                || decisions.last_lot + 1 != store.next_seq()
+            {
+                return Err(format!(
+                    "after damage to the decisions file the next lot id is {} (last lot {}), \
+                     not a gap above the journal's",
+                    store.next_seq(),
+                    decisions.last_lot
+                ));
+            }
             self.max_held = decisions.last_lot;
         } else {
             self.max_lot = floor;
@@ -2124,20 +2157,20 @@ impl World {
         }
     }
 
-    /// A file conflict decided by the policy leaves the winner on both sides and the
-    /// loser in the loser's conflicts store.
     /// Keeps the sim's record of what waits after a round whose decisions were saved, by
     /// its own reading of ADR 0021: a held change the round did not look at stays; one it
     /// held again takes the state it held (a new state takes the round's lot id, which
     /// must exist); one it displaced or moved leaves (the check before the apply said
-    /// whether it could); one the policy no longer wants displaced (`unguarded`, the plan
-    /// without the guard in two-way mode) leaves; any other stays. Changes held for the
+    /// whether it could); one the mode queued on a side it does not write, still of a
+    /// counted kind (`queued_held`), stays; one the policy no longer wants displaced
+    /// (`unguarded`, the plan without the guard in two-way mode) leaves; any other stays. Changes held for the
     /// first time join with the round's lot id. Then checks that the decisions name exactly
     /// these changes, each with its `since`, and the ids issued.
     #[allow(clippy::too_many_arguments)]
     fn update_held_oracle(
         &mut self,
         actions: &Actions,
+        queued_held: &BTreeSet<(Side, String)>,
         unguarded: Option<&Actions>,
         scope: Option<&Scope>,
         only: Option<&str>,
@@ -2187,6 +2220,9 @@ impl World {
                 next.insert((side, path), (states, since));
             } else if displaced.contains(&path) || moved.contains(&path) {
                 left += 1;
+            } else if queued_held.contains(&(side, path.clone())) {
+                count(&self.stats.queued_held_kept, 1);
+                next.insert((side, path), (states, since));
             } else if unguarded.is_some_and(|u| guarded_displacement(u, side, &path)) {
                 if scope.is_some() {
                     count(&self.stats.scoped_over_held, 1);
@@ -2313,6 +2349,8 @@ impl World {
         Ok(())
     }
 
+    /// A file conflict decided by the policy leaves the winner on both sides and the
+    /// loser in the loser's conflicts store.
     fn check_conflict_winners(
         &self,
         rules: &Rules,
@@ -3401,6 +3439,20 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.overwrites_past_limit),
         n(&s.replaced_around_held),
     );
+}
+
+/// Seeds the long runs once failed on, kept as fixed regressions (ADR 0021): a held
+/// deletion that a two-way plan would turn into a rename, queued by a mode that does not
+/// write its side (modes); the journal's tail cut, then the decisions file damaged before
+/// any round, which used to let the next lot id fall back below a held one (general).
+#[test]
+fn reconcile_sim_regressions() {
+    for seed in [1_026_484] {
+        run_seeds(seed..seed + 1, 50);
+    }
+    for seed in [2_017_233] {
+        run_mode_seeds(seed..seed + 1, 40);
+    }
 }
 
 #[test]

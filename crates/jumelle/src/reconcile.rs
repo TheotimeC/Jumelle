@@ -2003,6 +2003,34 @@ mod tests {
         assert_eq!(displaced(&a.displace_wsl), [("b", Store::Conflicts)]);
     }
 
+    /// Regression (mode sim seed 2017233): WSL renamed a file whose deletion on Windows
+    /// waits in the held lot. A mode that does not write Windows plans no rename there:
+    /// the change stays queued and the lot keeps it, as recorded. The next round that
+    /// writes Windows renames it (a rename is never counted), and it leaves the lot.
+    #[test]
+    fn a_held_deletion_that_became_a_rename_waits_while_its_side_is_not_written() {
+        let base = tree(&[("A/A", 1), ("x", 2)], &[]);
+        let wsl = tree(&[("b/A", 1), ("x", 2)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.waiting = Some(
+            [(
+                (Side::Windows, "A/A".to_owned()),
+                [Some(Entry::File(v(1))), None],
+            )]
+            .into_iter()
+            .collect(),
+        );
+        case.direction = Direction::ToWsl;
+        let a = case.run();
+        assert!(a.held.is_empty() && a.displace_windows.is_empty(), "{a:?}");
+        assert!(a.move_windows.is_empty(), "{a:?}");
+        assert_eq!(a.still_waiting, [(Side::Windows, "A/A".to_owned())]);
+        case.direction = Direction::Both;
+        let a = case.run();
+        assert_eq!(moves(&a.move_windows), [("A/A", "b/A")]);
+        assert!(a.held.is_empty() && a.still_waiting.is_empty(), "{a:?}");
+    }
+
     #[test]
     fn changes_of_the_waiting_lot_are_held_whatever_the_threshold_and_the_version() {
         let base = tree(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)], &[]);
