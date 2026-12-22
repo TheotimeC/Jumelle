@@ -273,6 +273,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   changes held at or before that id that are unchanged. The `mass-deletion-held` event
   follows the held counts, not the id (status.json shows the current id). The separate
   repair-pinned lot is gone: every lot is sticky.
+- A damaged decisions file makes the next lot ids start 2^32 above what the journal
+  shows (the floor is written back): if the journal had lost its tail too, an id could
+  otherwise repeat a held lot's, and a stale `jumelle approve` apply a lot nobody
+  reviewed.
 - `--allow-mass-delete` on `jumelle run` and `jumelle watch` approves the first full round
   only, in whichever connection it happens, if it starts within 10 minutes of the start
   of the command; a round that fails before it starts applying

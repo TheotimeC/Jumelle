@@ -614,7 +614,9 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
 > look at a path (outside its scope, unreadable, a resolve of another path) keeps it as
 > recorded, and so does a round that looks at it but whose mode or checks keep it from
 > applying the change (queued by a one-way mode, a protected path, a destination that
-> changed). A held change that changes kind stays held: an overwrite that becomes a
+> changed). A held Windows deletion that WSL turned into a rename stays queued, and held,
+> while the mode does not write Windows (it plans no rename there); the next round that
+> writes Windows renames the file, and a rename is never counted. A held change that changes kind stays held: an overwrite that becomes a
 > deletion (WSL deleted the file), a file WSL replaced by a folder (the folder's content
 > is then held with it, never half held). Changes held for the first time join the
 > waiting lot; a round never replaces the lot with a subset. Held changes do **not**
@@ -809,7 +811,14 @@ The path guard, used for every write, rename, trash and conflict placement:
 > numbers of the valid records past a damaged one or a gap, a store that skipped numbers
 > writes a snapshot before appending, a journal started again without a snapshot goes on
 > after its counted records, `<pair>.decisions` keeps the highest held-lot id, and
-> numbers above 2^62 read as damage and are never written. Measured cost
+> numbers above 2^62 read as damage and are never written. A damaged (present but
+> unreadable) decisions file makes the next number start 2^32 above what the journal and
+> snapshot show, a floor written back into the rewritten file (ADR 0021): the journal's
+> tail may have been lost before it (a journal compacted past max(1 MiB, snapshot size)
+> never holds near 2^32 records since its snapshot). The limit: losing the journal's tail
+> *and deleting* the decisions file (not damaging it), or deleting the whole state folder,
+> starts numbering again from what is left, so an id printed before may name a later lot;
+> list the held changes again (`jumelle conflicts`) before approving after such a reset. Measured cost
 > ([docs/measurements/2026-12-18-journal.md](docs/measurements/2026-12-18-journal.md)):
 > within noise everywhere except rounds applying thousands of Windows-side operations
 > (+21 % for 5 000 moves), caused by the intent's flush preceding them; options are in
