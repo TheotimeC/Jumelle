@@ -3,7 +3,7 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-22
 
 ### Upgrading from 0.3
 
@@ -91,6 +91,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   30 to 60 ms instead of 750 while a log is being written elsewhere in the tree. Many changes at once, and files
   still being written, are batched as before. `instant = false` in `[watch]` restores the
   old pace. A file that could not be read is tried again after 0.1 s instead of 1 s.
+- A sync keeps no Windows folder open while it waits for WSL or for the disk: renaming or
+  deleting a folder that was just changed fails less often with "used by another process".
 - A round over a few folders takes the same time whatever the size of the tree (it went
   over the whole agreed state: 60 ms with 40 000 files).
 - `jumelle-latency`, a benchmark of the time from a write to its copy.

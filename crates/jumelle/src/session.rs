@@ -884,7 +884,13 @@ impl Session {
         // Scan locally while the peer scans its side.
         let (tree, cache, reader) = (&self.tree, &mut self.cache, &mut self.reader);
         let (local, remote) = std::thread::scope(|s| {
-            let local = s.spawn(|| scan(tree, &scan_cfg, cache, Side::Windows));
+            let local = s.spawn(|| {
+                let scanned = scan(tree, &scan_cfg, cache, Side::Windows);
+                // Windows refuses to rename or delete an open folder: none stays open
+                // while waiting for the peer, nor while the intent is flushed.
+                tree.reset();
+                scanned
+            });
             let remote = receive_manifest(reader, &options, scope);
             let local = local
                 .join()
@@ -1085,8 +1091,6 @@ impl Session {
         let pacing = match &options.pacer {
             Some(pacer) => {
                 let urgent = order_copies(&mut actions, &windows, &wsl, self.duplex);
-                // Nothing of the round's cached folders stays open while it pays.
-                self.tree.reset();
                 paced.settle();
                 pacer.prepay(urgent.bytes, urgent.bytes);
                 urgent.calm_from
@@ -1660,10 +1664,13 @@ fn execute(
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("sender thread panicked")));
         trace!("controller", "send done: {sent:?}");
+        // Nor while the peer flushes its files.
+        tree.reset();
         result.and_then(|r| sent.map(|()| r))
     })?;
     if duplex == Duplex::Half {
         send_files(tree, &outgoing, writer, options.workers, push_pacing)?;
+        tree.reset();
         trace!("controller", "half-duplex send done");
     }
     let displaced: Vec<DisplaceOutcome> = reader.list(displace.len())?;
@@ -2586,6 +2593,93 @@ mod tests {
         let peer = std::thread::spawn(move || crate::serve(&root, from_controller, to_controller));
         let session = Session::from_streams(windows, from_peer, to_peer, SyncOptions::default())?;
         Ok((session, peer))
+    }
+
+    /// Windows refuses to rename or delete an open folder: a round keeps none open while
+    /// it waits for the peer, neither after its scan nor after its copies.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_can_be_renamed_while_a_round_waits_for_the_peer() -> io::Result<()> {
+        use std::{
+            io::{Read, Write},
+            sync::atomic::{AtomicU8, Ordering::SeqCst},
+        };
+        const OPEN: u8 = 0;
+        const HOLD: u8 = 1;
+        /// Held once the copy has landed: what follows is the peer's outcomes.
+        const HOLD_OUTCOMES: u8 = 2;
+        let tmp = tempfile::tempdir()?;
+        let (windows, wsl) = (tmp.path().join("w"), tmp.path().join("l"));
+        fs::create_dir_all(windows.join("src"))?;
+        fs::create_dir(&wsl)?;
+        fs::write(windows.join("src/a"), b"first")?;
+
+        let (mut from_peer, to_relay) = io::pipe()?;
+        let (from_relay, mut to_controller) = io::pipe()?;
+        let (from_controller, to_peer) = io::pipe()?;
+        let gate = AtomicU8::new(OPEN);
+        let copied = || fs::read(wsl.join("src/a")).is_ok_and(|d| d == b"second one");
+        let wait = Duration::from_millis(10);
+        // Something else (an antivirus) may hold the folder for a moment.
+        let rename = |from: &str, to: &str| -> io::Result<()> {
+            let mut result = Ok(());
+            for _ in 0..200 {
+                result = fs::rename(windows.join(from), windows.join(to));
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::sleep(wait);
+            }
+            result
+        };
+        std::thread::scope(|s| {
+            let root = wsl.clone();
+            s.spawn(move || crate::serve(&root, from_controller, to_relay));
+            s.spawn(|| {
+                let mut chunk = [0; 4096];
+                while let Ok(n @ 1..) = from_peer.read(&mut chunk) {
+                    while match gate.load(SeqCst) {
+                        HOLD => true,
+                        HOLD_OUTCOMES => copied(),
+                        _ => false,
+                    } {
+                        std::thread::sleep(wait);
+                    }
+                    if to_controller.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                }
+                drop(to_controller);
+            });
+            let mut session =
+                Session::from_streams(&windows, from_relay, to_peer, SyncOptions::default())?;
+            session.sync()?;
+
+            fs::write(windows.join("src/a"), b"second one")?;
+            gate.store(HOLD, SeqCst);
+            let round = s.spawn(move || {
+                let mut scope = Scope::default();
+                scope.add_shallow("src");
+                session.sync_scoped(Some(&scope))
+            });
+            // Long enough for the scan of one small file.
+            std::thread::sleep(Duration::from_millis(500));
+            let scanned = rename("src", "moved").and_then(|()| rename("moved", "src"));
+            gate.store(HOLD_OUTCOMES, SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !copied() && Instant::now() < deadline {
+                std::thread::sleep(wait);
+            }
+            let landed = copied();
+            let sent = rename("src", "moved").and_then(|()| rename("moved", "src"));
+            // Before any check: a failed one must not leave the threads waiting.
+            gate.store(OPEN, SeqCst);
+            let report = round.join().expect("the round panicked")?;
+            scanned.expect("open while waiting for the peer's scan");
+            assert!(landed, "not copied: {report:?}");
+            sent.expect("open while waiting for the peer's outcomes");
+            Ok(())
+        })
     }
 
     #[test]

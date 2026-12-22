@@ -7,7 +7,7 @@
 > current command line; the "as built" notes say what exists.
 
 Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
-detection of ADR 0012 and the `restore` command of ADR 0013; 0.4, unreleased: the journal and
+detection of ADR 0012 and the `restore` command of ADR 0013; 0.4: the journal and
 intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` and
 `approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
 the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and
@@ -1077,7 +1077,9 @@ exceeds the average rather than stall later rounds. The controller paces
 every copy for both sides. The peer receives its limits in `JUMELLE_PEER_LIMITS` (through
 `WSLENV`, no protocol change), acknowledges them on stderr, and paces its scan and
 hashing within a sleep budget of 30 s per round (a 0.3.0 peer ignores them: one warning).
-A sleeping copy keeps no cached folder handle: before a sleep, about once a second,
+No round keeps a cached folder handle while it waits for the peer (its scan, the end of its
+copies) or flushes the intent: Windows refuses to rename or delete an open folder.
+A sleeping copy keeps no cached folder handle either: before a sleep, about once a second,
 the round's cached Windows handles are dropped and every later use
 resolves its folder again (no-follow walk, spelling check), so only the folders of files
 open for a copy (and those a running scan holds) stay locked against renaming.

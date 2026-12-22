@@ -296,6 +296,8 @@ fn round(
                 })?,
                 None => scan(tree, &scan_cfg, cache, Side::Wsl)?,
             };
+            // No folder stays open while the controller plans (see its scan).
+            tree.reset();
             let entries: Vec<Entry> = scanned.files.iter().map(|(k, v)| (k.clone(), *v)).collect();
             out.list(&entries)?;
             out.list(&scanned.dirs.iter().collect::<Vec<_>>())?;
