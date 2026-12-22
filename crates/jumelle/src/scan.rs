@@ -21,7 +21,7 @@ use cap_std::fs::{Dir, Metadata};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use jumelle_path::{PathError, TreePath};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io::{self, Read},
     path::Path,
@@ -309,7 +309,7 @@ struct Cached {
 /// name a cache folder, saved between runs (Windows side only).
 #[derive(Default)]
 pub(crate) struct HashCache {
-    entries: HashMap<String, Cached>,
+    entries: BTreeMap<String, Cached>,
     /// Changed since it was loaded or saved.
     pub(crate) dirty: bool,
 }
@@ -445,7 +445,7 @@ impl HashCache {
         if count > CACHE_MAX_ENTRIES {
             return None;
         }
-        let mut entries = HashMap::with_capacity(count.min(1 << 16));
+        let mut entries = BTreeMap::new();
         for _ in 0..count {
             let key_len = u32::from_le_bytes(r.array()?) as usize;
             if key_len > MAX_PATH {
@@ -701,18 +701,18 @@ pub(crate) fn scan_with(
             });
         }
     });
-    let mut fresh = HashMap::with_capacity(files.len() + misses.len());
+    let mut fresh = Vec::with_capacity(misses.len());
     for (c, r) in misses.into_iter().zip(results) {
         match r.into_inner().unwrap_or_else(|e| e.into_inner()) {
             Some(Ok(v)) => {
-                fresh.insert(
+                fresh.push((
                     c.key.clone(),
                     Cached {
                         stamp: c.stamp,
                         version: v,
                         recorded: started,
                     },
-                );
+                ));
                 files.insert(c.key, v);
             }
             Some(Err(s)) => skipped.push(s),
@@ -720,17 +720,27 @@ pub(crate) fn scan_with(
         }
     }
     // Keep hits, add misses, forget paths that disappeared (within the scanned scope: a
-    // targeted scan says nothing about the rest of the tree).
-    let scanned = |k: &str| cfg.scope.as_ref().is_none_or(|scope| scope.covers(k));
+    // targeted scan says nothing about the rest of the tree, and does not go over it).
     let before = cache.entries.len();
-    let mut kept: HashMap<String, Cached> = cache
-        .entries
-        .drain()
-        .filter(|(k, _)| (!scanned(k) || files.contains_key(k)) && !fresh.contains_key(k))
-        .collect();
-    cache.dirty |= !fresh.is_empty() || kept.len() != before;
-    kept.extend(fresh);
-    cache.entries = kept;
+    match &cfg.scope {
+        None => cache.entries.retain(|k, _| files.contains_key(k)),
+        Some(scope) => {
+            let mut gone: Vec<String> = Vec::new();
+            scope.covered(
+                |s| cache.entries.range::<str, _>(s).map(|(k, _)| k),
+                |k| {
+                    if !files.contains_key(k) {
+                        gone.push(k.to_owned());
+                    }
+                },
+            );
+            for k in gone {
+                cache.entries.remove(&k);
+            }
+        }
+    }
+    cache.dirty |= !fresh.is_empty() || cache.entries.len() != before;
+    cache.entries.extend(fresh);
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
     add_ancestors(&mut dirs, files.keys());
     trace!(

@@ -37,6 +37,7 @@ impl Engine {
     /// consumes the events decides alone what happens to them.
     fn start_with_events(mode: Mode) -> Self {
         let mut options = WatchOptions::default();
+        options.instant = false;
         options.debounce = Duration::from_secs(20);
         options.max_delay = Duration::from_secs(40);
         options.poll_interval = Duration::from_secs(3600);

@@ -19,6 +19,7 @@ use crate::{
     scan::{HashCache, ScanConfig, matcher, scan},
     scope::{Dirty, Wake},
     store::{self, Bin, Meta, RestoreError, Restored},
+    tempo::Timing,
     transfer::{Outcome, Pacing, parse, receive_files, send_files},
     tree::Tree,
     wire::{FrameReader, SharedWriter, authenticate, invalid},
@@ -35,9 +36,14 @@ use std::{
 /// Interval between keepalive frames while the peer is busy.
 const KEEPALIVE: Duration = Duration::from_secs(2);
 
-/// Hints are batched: after sending one, the peer waits this long so that a burst of
-/// events becomes a single frame.
-const HINT_GAP: Duration = Duration::from_millis(20);
+/// When hints are sent (ADR 0025). The kernel tells when a file is closed after writing:
+/// then the hint leaves at once (a moment groups the files of one save), and the
+/// controller does not wait again. A file still being written is held back here.
+const HINTS: Timing = Timing {
+    quick: Duration::from_millis(2),
+    settle: Duration::from_millis(100),
+    max_delay: Duration::from_secs(1),
+};
 
 /// Lets in-process tests reach the peer's hint accumulator, to simulate a watcher that
 /// loses events.
@@ -101,7 +107,7 @@ impl PeerWatch {
             .name("jumelle-hints".into())
             .spawn(move || {
                 loop {
-                    match hints.wait(keepalive, HINT_GAP) {
+                    match hints.wait(keepalive, &HINTS) {
                         Wake::Pending(pending) => {
                             trace!("peer", "hint: {} folders", pending.scope.len());
                             if out.hint(&pending).is_err() {

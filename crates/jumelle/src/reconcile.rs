@@ -376,9 +376,40 @@ fn creates(target: State, current: State) -> bool {
 /// Decides one round.
 pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
     let empty = Agreed::default();
-    let first = inputs.agreed.is_none();
     let agreed = inputs.agreed.unwrap_or(&empty);
-    let mut rows = rows(inputs, agreed);
+    let mut known: BTreeSet<&str> = BTreeSet::new();
+    match inputs.scope {
+        // What a targeted round did not look at changes nothing it decides: with 40 000
+        // files, going over all of them took longer than the rest of the round.
+        Some(scope) => {
+            scope.covered(
+                |s| agreed.files.range::<str, _>(s).map(|(k, _)| k),
+                |k| _ = known.insert(k),
+            );
+            scope.covered(|s| agreed.dirs.range::<str, _>(s), |k| _ = known.insert(k));
+        }
+        None => known.extend(agreed.files.keys().chain(&agreed.dirs).map(String::as_str)),
+    }
+    reconcile_known(inputs, agreed, known)
+}
+
+/// [`reconcile`] going over every agreed path, whatever the scope: the same result, which
+/// the simulation checks.
+#[cfg(test)]
+pub(crate) fn reconcile_whole(inputs: &Inputs) -> Actions {
+    let empty = Agreed::default();
+    let agreed = inputs.agreed.unwrap_or(&empty);
+    let known = agreed.files.keys().chain(&agreed.dirs);
+    reconcile_known(inputs, agreed, known.map(String::as_str).collect())
+}
+
+fn reconcile_known<'a>(
+    inputs: &Inputs<'a>,
+    agreed: &'a Agreed,
+    known: BTreeSet<&'a str>,
+) -> Actions {
+    let first = inputs.agreed.is_none();
+    let mut rows = rows(inputs, agreed, known);
     let mut out = Actions::default();
     // Refused folder creations are reported only if nothing below them is: one line
     // per refused file, like 0.2, and one line for an empty folder.
@@ -491,23 +522,20 @@ pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
     out
 }
 
-/// The union of every path known to the agreed state or either scan, with all their
-/// ancestors, in path order (a folder comes before what is inside it).
-fn rows<'a>(inputs: &Inputs<'a>, agreed: &'a Agreed) -> Vec<Row<'a>> {
+/// The union of the agreed paths to go over (`known`) and of every path of either scan,
+/// with all their ancestors, in path order (a folder comes before what is inside it).
+fn rows<'a>(inputs: &Inputs<'a>, agreed: &'a Agreed, known: BTreeSet<&'a str>) -> Vec<Row<'a>> {
     let mut paths: BTreeSet<&'a str> = BTreeSet::new();
-    let keys = agreed
-        .files
-        .keys()
-        .chain(&agreed.dirs)
-        .chain(inputs.windows.files.keys())
+    let scanned = (inputs.windows.files.keys())
         .chain(inputs.windows.dirs)
         .chain(inputs.wsl.files.keys())
         .chain(inputs.wsl.dirs);
+    let keys = known.into_iter().chain(scanned.map(String::as_str));
     for path in keys {
         if path.is_empty() {
             continue;
         }
-        paths.insert(path.as_str());
+        paths.insert(path);
         paths.extend(ancestors(path));
     }
     let index: HashMap<&str, usize> = paths.iter().enumerate().map(|(i, p)| (*p, i)).collect();
@@ -1224,8 +1252,12 @@ pub(crate) fn released_folders(
 /// Do not call it after an interrupted round: the previous state, plus the entries the
 /// journal recorded as they became true, is what makes a partial round reconcile
 /// correctly next time (ADR 0011, ADR 0016).
-pub(crate) fn next_agreed(inputs: &Inputs, actions: &Actions, failed: &HashSet<String>) -> Agreed {
-    let mut next = inputs.agreed.cloned().unwrap_or_default();
+pub(crate) fn next_agreed(
+    agreed: Option<Agreed>,
+    actions: &Actions,
+    failed: &HashSet<String>,
+) -> Agreed {
+    let mut next = agreed.unwrap_or_default();
     for (path, state) in &actions.settled {
         if failed.contains(path) {
             continue;
@@ -1353,7 +1385,11 @@ mod tests {
         }
 
         fn next(&self, actions: &Actions) -> Agreed {
-            next_agreed(&self.inputs(&self.rules()), actions, &HashSet::new())
+            next_agreed(
+                self.inputs(&self.rules()).agreed.cloned(),
+                actions,
+                &HashSet::new(),
+            )
         }
     }
 
@@ -1660,7 +1696,7 @@ mod tests {
 
             // A move that failed keeps the source's entry and adds no destination.
             let failed: HashSet<String> = ["a".to_owned(), "b".to_owned()].into();
-            let next = next_agreed(&case.inputs(&case.rules()), &a, &failed);
+            let next = next_agreed(case.inputs(&case.rules()).agreed.cloned(), &a, &failed);
             assert_eq!(next, agreed_of(&base));
         }
     }
@@ -1990,7 +2026,7 @@ mod tests {
             [("a".to_owned(), Policy::BetaWins, Rule::Resolve)]
         );
         assert!(a.frozen.is_empty());
-        let next = next_agreed(&inputs, &a, &HashSet::new());
+        let next = next_agreed(inputs.agreed.cloned(), &a, &HashSet::new());
         assert_eq!(next.files["a"], v(3));
         assert_eq!((next.files["b"], next.files["c"]), (v(1), v(1)));
         assert!(!next.files.contains_key("new"));
@@ -2690,7 +2726,7 @@ mod tests {
         let case = Case::new(Some(&base), tree(&[("a", 2), ("b", 2)], &[]), base.clone());
         let a = case.run();
         let failed: HashSet<String> = ["b".to_owned()].into();
-        let next = next_agreed(&case.inputs(&case.rules()), &a, &failed);
+        let next = next_agreed(case.inputs(&case.rules()).agreed.cloned(), &a, &failed);
         assert_eq!(next.files["a"], v(2));
         assert_eq!(next.files["b"], v(1));
     }

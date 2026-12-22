@@ -5,12 +5,16 @@
 //! that no hint mentioned is still found by the periodic full rescan. Everything here is
 //! pure data and logic; the OS watchers live in [`events`](crate::events).
 
-use crate::scan::MAX_PATH;
+use crate::{
+    scan::MAX_PATH,
+    tempo::{Mark, Tempo, Timing},
+};
 use ignore::gitignore::Gitignore;
 use jumelle_path::{PathError, TreePath};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
+    ops::Bound,
     sync::{
         Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -93,6 +97,49 @@ impl Scope {
     pub fn covers(&self, path: &str) -> bool {
         let dir = parent(path);
         self.shallow.contains(dir) || self.under_deep(dir)
+    }
+
+    /// Calls `each` with the keys this scope [`covers`](Self::covers) in an ordered
+    /// collection (and the folders they imply, whether they are keys or not), some maybe
+    /// twice. `from` iterates over its keys from the given one on.
+    /// Costs what it finds, not the size of the collection.
+    pub fn covered<'a, I: Iterator<Item = &'a String>>(
+        &self,
+        from: impl Fn((Bound<&str>, Bound<&str>)) -> I,
+        mut each: impl FnMut(&'a str),
+    ) {
+        let below = |dir: &str| {
+            if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            }
+        };
+        for dir in &self.deep {
+            let prefix = below(dir);
+            from((Bound::Included(&prefix), Bound::Unbounded))
+                .take_while(|k| k.starts_with(&prefix))
+                .for_each(|k| each(k));
+        }
+        for dir in &self.shallow {
+            let prefix = below(dir);
+            let mut start = prefix.clone();
+            'folders: loop {
+                for key in from((Bound::Included(&start), Bound::Unbounded)) {
+                    let Some(rest) = key.strip_prefix(&prefix) else {
+                        break;
+                    };
+                    if let Some((folder, _)) = rest.split_once('/') {
+                        each(&key[..prefix.len() + folder.len()]);
+                        // Over what this folder holds: `0` follows `/`.
+                        start = format!("{prefix}{folder}0");
+                        continue 'folders;
+                    }
+                    each(key);
+                }
+                break;
+            }
+        }
     }
 
     /// `(directory, recursive)` for every directory to scan.
@@ -217,13 +264,22 @@ pub(crate) enum Change {
 }
 
 /// Turns a raw event into a dirty-set update, dropping excluded and protected paths.
-pub(crate) fn record(pending: &mut Pending, ignore: Option<&Gitignore>, path: &str, what: Change) {
+/// False if it was dropped.
+pub(crate) fn record(
+    pending: &mut Pending,
+    ignore: Option<&Gitignore>,
+    path: &str,
+    what: Change,
+) -> bool {
     match TreePath::parse(path.as_bytes(), MAX_PATH) {
         Ok(_) => {}
         // Our own temporary files and the tool's protected folders never matter.
-        Err(PathError::Protected) => return,
+        Err(PathError::Protected) => return false,
         // A name the scan will report as skipped: look at its folder.
-        Err(_) => return pending.file(path),
+        Err(_) => {
+            pending.file(path);
+            return true;
+        }
     }
     if let Some(gi) = ignore {
         let ignored = match what {
@@ -232,13 +288,30 @@ pub(crate) fn record(pending: &mut Pending, ignore: Option<&Gitignore>, path: &s
             Change::Gone => is_ignored(gi, path, false) && is_ignored(gi, path, true),
         };
         if ignored {
-            return;
+            return false;
         }
     }
     match what {
         Change::File => pending.file(path),
         Change::NewDir => pending.new_dir(path),
         Change::Gone => pending.gone(path),
+    }
+    true
+}
+
+/// Events an [`EventSource`](crate::events) read together.
+#[derive(Default)]
+pub(crate) struct Batch {
+    pub pending: Pending,
+    marks: Vec<(String, Mark)>,
+}
+
+impl Batch {
+    /// [`record`]s an event, with when to act on it.
+    pub fn event(&mut self, ignore: Option<&Gitignore>, path: &str, what: Change, mark: Mark) {
+        if record(&mut self.pending, ignore, path, what) {
+            self.marks.push((path.to_owned(), mark));
+        }
     }
 }
 
@@ -253,8 +326,8 @@ pub(crate) struct Dirty {
 #[derive(Default)]
 struct State {
     pending: Pending,
-    first: Option<Instant>,
-    last: Option<Instant>,
+    /// When to act on `pending`.
+    tempo: Tempo,
     closed: bool,
     held: bool,
     waker: Option<Box<dyn Fn() + Send + Sync>>,
@@ -296,16 +369,30 @@ impl Dirty {
             return;
         }
         let mut s = self.lock();
-        let was_empty = s.pending.is_empty();
         update(&mut s.pending);
         if s.pending.is_empty() {
             return;
         }
-        let now = Instant::now();
-        if was_empty {
-            s.first = Some(now);
+        s.tempo.plain(Instant::now());
+        self.wake(&s);
+    }
+
+    /// Adds what a source read, and wakes the consumer.
+    pub fn add(&self, batch: Batch) {
+        if self.muted.load(Ordering::Relaxed) || batch.pending.is_empty() {
+            return;
         }
-        s.last = Some(now);
+        let now = Instant::now();
+        let mut s = self.lock();
+        s.pending.merge(&batch.pending);
+        for (path, mark) in &batch.marks {
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            s.tempo.mark(folder, name, *mark, now);
+        }
+        self.wake(&s);
+    }
+
+    fn wake(&self, s: &State) {
         self.cond.notify_all();
         if let Some(waker) = &s.waker {
             waker();
@@ -325,8 +412,17 @@ impl Dirty {
 
     /// Time of the first and of the latest hint since the last [`take`](Self::take).
     pub fn times(&self) -> Option<(Instant, Instant)> {
-        let s = self.lock();
-        s.first.zip(s.last)
+        self.lock().tempo.times()
+    }
+
+    /// When to act on what is pending (see [`Tempo::ready`]).
+    pub fn ready(
+        &self,
+        timing: &Timing,
+        now: Instant,
+        quiet: impl Fn(&str, Instant) -> Duration,
+    ) -> Option<Instant> {
+        self.lock().tempo.ready(timing, now, quiet)
     }
 
     /// A copy of what is pending, without taking it.
@@ -336,9 +432,14 @@ impl Dirty {
 
     pub fn take(&self) -> Pending {
         let mut s = self.lock();
-        s.first = None;
-        s.last = None;
+        s.tempo.clear();
         std::mem::take(&mut s.pending)
+    }
+
+    /// Takes what is pending, but for the folders where a file is still being written
+    /// (see [`Tempo::take`]). Also returns the folders taken with a finished change.
+    pub fn take_finished(&self, timing: &Timing, now: Instant) -> (Pending, Vec<String>) {
+        take_finished(&mut self.lock(), timing, now)
     }
 
     /// While held, [`wait`](Self::wait) returns nothing: hints accumulate.
@@ -352,18 +453,29 @@ impl Dirty {
         self.cond.notify_all();
     }
 
-    /// Waits for hints, then returns them. Gives up with [`Wake::Idle`] after `idle`
-    /// without any (to let the caller send a keepalive), and sleeps `gap` after
-    /// returning hints so a burst of events becomes one batch.
-    pub fn wait(&self, idle: Option<Duration>, gap: Duration) -> Wake {
+    /// Waits for hints worth acting on ([`Tempo::ready`]), then returns them. Gives up
+    /// with [`Wake::Idle`] after `idle` without any (to let the caller send a keepalive).
+    pub fn wait(&self, idle: Option<Duration>, timing: &Timing) -> Wake {
         let deadline = idle.map(|d| Instant::now() + d);
         let mut s = self.lock();
         loop {
             if s.closed {
                 return Wake::Closed;
             }
+            let now = Instant::now();
             if !s.pending.is_empty() && !s.held {
-                break;
+                // A source that lost something says so at once.
+                let urgent = s.pending.everything || s.pending.unreliable;
+                let ready = (s.tempo.ready(timing, now, |_, _| Duration::ZERO))
+                    .filter(|_| !urgent)
+                    .unwrap_or(now);
+                if ready <= now {
+                    return Wake::Pending(take_finished(&mut s, timing, now).0);
+                }
+                s = (self.cond.wait_timeout(s, ready - now))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
             }
             s = match deadline {
                 None => self.cond.wait(s).unwrap_or_else(|e| e.into_inner()),
@@ -379,22 +491,33 @@ impl Dirty {
                 }
             };
         }
-        // Let the burst that started this wake-up finish.
-        let (s2, _) = self
-            .cond
-            .wait_timeout_while(s, gap, |s| !s.closed)
-            .unwrap_or_else(|e| e.into_inner());
-        let mut s = s2;
-        s.first = None;
-        s.last = None;
-        Wake::Pending(std::mem::take(&mut s.pending))
     }
+}
+
+fn take_finished(s: &mut State, timing: &Timing, now: Instant) -> (Pending, Vec<String>) {
+    let mut pending = std::mem::take(&mut s.pending);
+    // Everything goes, or the folder is part of a larger hint: nothing to leave behind.
+    let whole = pending.everything || pending.unreliable;
+    let taken = s.tempo.take(timing, now, |dir| {
+        whole || !pending.scope.shallow.contains(dir) || pending.scope.under_deep(dir)
+    });
+    for dir in taken.left {
+        pending.scope.shallow.remove(&dir);
+        s.pending.scope.shallow.insert(dir);
+    }
+    (pending, taken.done)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scan::matcher;
+
+    const TIMING: Timing = Timing {
+        quick: Duration::from_millis(1),
+        settle: Duration::from_millis(5),
+        max_delay: Duration::from_millis(50),
+    };
 
     fn dirs(set: &BTreeSet<String>) -> Vec<&str> {
         set.iter().map(String::as_str).collect()
@@ -437,6 +560,42 @@ mod tests {
             [""],
             "only its parent listing remains"
         );
+    }
+
+    #[test]
+    fn the_covered_keys_are_found_without_reading_the_others() {
+        let mut keys = BTreeSet::new();
+        for a in ["a", "a-b", "a0", "b", "é"] {
+            keys.insert(a.to_owned());
+            for b in ["a", "b", "b-", "b.txt", "b0"] {
+                keys.insert(format!("{a}/{b}"));
+                for c in ["x", "y", "y/z"] {
+                    keys.insert(format!("{a}/{b}/{c}"));
+                }
+            }
+        }
+        let dirs = ["", "a", "a-b", "a/b", "a/b/y", "b", "é", "nothing"];
+        for i in 0..dirs.len() * dirs.len() * 4 {
+            let mut scope = Scope::default();
+            for (n, dir) in [(i, 1), (i / 2, 2)].map(|(i, d)| (i, dirs[i / d / 2 % dirs.len()])) {
+                if n % 2 == 0 {
+                    scope.add_deep(dir);
+                } else {
+                    scope.add_shallow(dir);
+                }
+            }
+            let mut found = BTreeSet::new();
+            scope.covered(
+                |s| keys.range::<str, _>(s),
+                |k| {
+                    found.insert(k);
+                },
+            );
+            let expected: BTreeSet<_> = (keys.iter().map(String::as_str))
+                .filter(|k| scope.covers(k))
+                .collect();
+            assert_eq!(found, expected, "{scope:?}");
+        }
     }
 
     #[test]
@@ -553,17 +712,58 @@ mod tests {
         dirty.note(|p| p.file("a/y"));
         let (first, last) = dirty.times().unwrap();
         assert!(first <= last);
-        match dirty.wait(Some(Duration::from_secs(1)), Duration::from_millis(1)) {
+        match dirty.wait(Some(Duration::from_secs(1)), &TIMING) {
             Wake::Pending(p) => assert_eq!(dirs(&p.scope.shallow), ["a"]),
             _ => panic!("expected hints"),
         }
         assert!(dirty.times().is_none());
         assert!(matches!(
-            dirty.wait(Some(Duration::from_millis(5)), Duration::ZERO),
+            dirty.wait(Some(Duration::from_millis(5)), &TIMING),
             Wake::Idle
         ));
         dirty.close();
-        assert!(matches!(dirty.wait(None, Duration::ZERO), Wake::Closed));
+        assert!(matches!(dirty.wait(None, &TIMING), Wake::Closed));
+    }
+
+    #[test]
+    fn a_finished_change_leaves_without_the_folder_still_being_written() {
+        let dirty = Dirty::new();
+        let timing = Timing {
+            settle: Duration::from_secs(30),
+            max_delay: Duration::from_secs(60),
+            ..TIMING
+        };
+        let mut batch = Batch::default();
+        batch.event(None, "big/video", Change::File, Mark::Open);
+        batch.event(None, "new/part", Change::File, Mark::Open);
+        batch.event(None, "new", Change::NewDir, Mark::Done);
+        batch.event(None, "src/main.rs", Change::File, Mark::Done);
+        batch.event(None, ".git/index", Change::File, Mark::Done);
+        dirty.add(batch);
+        match dirty.wait(None, &timing) {
+            Wake::Pending(p) => {
+                assert_eq!(dirs(&p.scope.shallow), ["", "src"]);
+                assert_eq!(dirs(&p.scope.deep), ["new"]);
+            }
+            _ => panic!("expected hints"),
+        }
+        assert_eq!(dirs(&dirty.peek().scope.shallow), ["big"]);
+        // Closed: it goes too.
+        let mut batch = Batch::default();
+        batch.event(None, "big/video", Change::File, Mark::Done);
+        dirty.add(batch);
+        let Wake::Pending(p) = dirty.wait(None, &timing) else {
+            panic!("expected hints");
+        };
+        assert_eq!(dirs(&p.scope.shallow), ["big"]);
+        assert!(dirty.peek().is_empty() && dirty.times().is_none());
+        // A source that lost track is heard at once, with everything.
+        let mut batch = Batch::default();
+        batch.event(None, "big/video", Change::File, Mark::Open);
+        dirty.add(batch);
+        dirty.everything();
+        assert!(matches!(dirty.wait(None, &timing), Wake::Pending(p) if p.everything));
+        assert!(dirty.peek().is_empty());
     }
 
     #[test]
