@@ -746,7 +746,12 @@ impl Host {
         let since = Timestamp::now();
         let spawned = std::thread::Builder::new()
             .name(format!("jumelle-session-{name}"))
-            .spawn(move || worker.run(&woken, hold_off, since));
+            .spawn(move || {
+                // As late as on a loaded machine (see `a_take_over_is_timed_before_its_reply`).
+                #[cfg(test)]
+                std::thread::sleep(Duration::from_millis(20));
+                worker.run(&woken, hold_off, since)
+            });
         match spawned {
             Ok(t) => hosted.thread = Some(t),
             Err(e) => {

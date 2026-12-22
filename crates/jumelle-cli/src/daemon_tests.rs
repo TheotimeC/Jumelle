@@ -483,7 +483,7 @@ fn a_foreground_run_that_came_and_went_between_two_looks_gives_the_pair_back_at_
 }
 
 /// The time a foreground run is compared with is never later than the take-over's reply,
-/// however late the session's new thread starts (a loaded machine): a quick run would
+/// however late the session's new thread starts (here 20 ms): a quick run would
 /// look older than the take-over, and the daemon would wait out the whole hold-off.
 #[test]
 fn a_take_over_is_timed_before_its_reply() {
@@ -507,18 +507,6 @@ fn a_take_over_is_timed_before_its_reply() {
     host.load().unwrap();
     running(&host, "a");
     let daemon = Daemon { host: host.clone() };
-    // Threads that keep every processor busy delay the new one.
-    let busy = Arc::new(AtomicBool::new(true));
-    let load: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()) * 2)
-        .map(|_| {
-            let busy = busy.clone();
-            std::thread::spawn(move || {
-                while busy.load(Ordering::Relaxed) {
-                    std::hint::spin_loop();
-                }
-            })
-        })
-        .collect();
     let mut late = Vec::new();
     for _ in 0..3 {
         *seen.lock().unwrap() = None;
@@ -537,8 +525,6 @@ fn a_take_over_is_timed_before_its_reply() {
             late.push(since.millis() - replied.millis());
         }
     }
-    busy.store(false, Ordering::Relaxed);
-    load.into_iter().for_each(|t| t.join().unwrap());
     host.stop_all();
     assert!(late.is_empty(), "timed after the reply, by {late:?} ms");
 }
