@@ -97,8 +97,9 @@ fn troubled() -> Status {
         windows_files: Some(9),
         wsl_files: Some(12),
         conflicts: 1,
-        blocked: 3,
+        blocked: 4,
         held_deletions: 1,
+        held_overwrites: 1,
         queued_to_windows: 0,
         queued_to_wsl: 2,
     };
@@ -134,13 +135,23 @@ fn troubled() -> Status {
             "old/gone.txt",
             Side::Windows,
             SkipReason::MassDeletion,
-            "1 deletions in one sync, more than the limit of 0",
+            "1 deletion(s) and 1 overwrite(s) of Windows files in one sync, more than the \
+             limit of 0",
+        )),
+        blocked_entry(&Skipped::new(
+            "src/main.rs",
+            Side::Windows,
+            SkipReason::MassOverwrite,
+            "1 deletion(s) and 1 overwrite(s) of Windows files in one sync, more than the \
+             limit of 0",
         )),
     ];
     s.held_lots = vec![HeldLot {
         id: None,
         side: Side::Windows,
-        count: 1,
+        count: 2,
+        deletions: 1,
+        overwrites: 1,
         created: t(30),
     }];
     s
@@ -292,6 +303,8 @@ fn event_lines_match_the_golden_file() {
             id: Some(18),
             side: Side::Windows,
             count: 1500,
+            deletions: 900,
+            overwrites: 600,
         },
         Event::EventsOmitted {
             kind: "blocked".into(),
@@ -518,7 +531,7 @@ fn held_lots_follow_the_round_that_holds_them() {
     let held = |side, path: &str| Skipped::new(path, side, SkipReason::MassDeletion, "");
     let standing = [
         held(Side::Windows, "a"),
-        held(Side::Windows, "b"),
+        Skipped::new("b", Side::Windows, SkipReason::MassOverwrite, ""),
         held(Side::Wsl, "c"),
         Skipped::new("d", Side::Wsl, SkipReason::Io, ""),
     ];
@@ -530,12 +543,16 @@ fn held_lots_follow_the_round_that_holds_them() {
                 id: Some(7),
                 side: Side::Windows,
                 count: 2,
+                deletions: 1,
+                overwrites: 1,
                 created: t(1)
             },
             HeldLot {
                 id: Some(7),
                 side: Side::Wsl,
                 count: 1,
+                deletions: 1,
+                overwrites: 0,
                 created: t(1)
             },
         ]

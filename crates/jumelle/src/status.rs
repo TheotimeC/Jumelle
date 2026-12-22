@@ -162,7 +162,8 @@ pub struct Status {
     pub conflicts: Vec<Conflict>,
     /// Paths that could not be synced, sorted by path, at most [`MAX_LISTED`].
     pub blocked: Vec<Blocked>,
-    /// Deletions held back by the mass-deletion guard, one entry per lot and side.
+    /// Changes held back by the mass-change guard (deletions, and overwrites of Windows
+    /// files), one entry per lot and side.
     pub held_lots: Vec<HeldLot>,
 }
 
@@ -211,11 +212,13 @@ pub struct Counts {
     pub wsl_files: Option<u64>,
     /// Unresolved conflicts (all of them; `conflicts` lists the first ones).
     pub conflicts: u64,
-    /// Blocked paths (all of them; `blocked` lists the first ones). Held deletions are
+    /// Blocked paths (all of them; `blocked` lists the first ones). Held changes are
     /// blocked paths too.
     pub blocked: u64,
-    /// Deletions held back by the mass-deletion guard.
+    /// Deletions held back by the mass-change guard.
     pub held_deletions: u64,
+    /// Overwrites of Windows files held back by the mass-change guard (ADR 0021).
+    pub held_overwrites: u64,
     /// Changes the mode (or direction) keeps queued for Windows: detected, not applied.
     pub queued_to_windows: u64,
     /// Changes the mode (or direction) keeps queued for WSL.
@@ -348,16 +351,23 @@ pub struct Blocked {
     pub detail: String,
 }
 
-/// Deletions the mass-deletion guard held back on one side.
+/// Changes the mass-change guard held back on one side: deletions, and on Windows
+/// overwrites of Windows files by WSL's version or by a folder (ADR 0021).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldLot {
     /// The journal lot id that holds them, to approve them by id; `null` when the round
     /// recorded no lot (no state folder, or nothing else to apply).
     pub id: Option<u64>,
-    /// The side where the deletions would happen.
+    /// The side where the changes would happen.
     pub side: Side,
-    /// Number of held deletions.
+    /// Number of held changes: `deletions + overwrites`.
     pub count: u64,
+    /// Held deletions.
+    #[serde(default)]
+    pub deletions: u64,
+    /// Held overwrites of Windows files (always 0 for `wsl`).
+    #[serde(default)]
+    pub overwrites: u64,
     /// When this writer first saw them held.
     pub created: Timestamp,
 }
@@ -459,7 +469,7 @@ pub enum Event {
         /// (resolved only).
         kept: Option<String>,
     },
-    /// A path became blocked (held deletions are reported by `mass-deletion-held`).
+    /// A path became blocked (held changes are reported by `mass-deletion-held`).
     Blocked {
         /// See [`Blocked::path`].
         path: String,
@@ -473,7 +483,8 @@ pub enum Event {
         /// See [`Blocked::detail`].
         detail: String,
     },
-    /// The mass-deletion guard held deletions back (new, or a different count or lot).
+    /// The mass-change guard held changes back (new, or a different count or lot):
+    /// deletions, and on Windows overwrites (the name is kept from before ADR 0021).
     MassDeletionHeld {
         /// See [`HeldLot::id`].
         id: Option<u64>,
@@ -481,6 +492,12 @@ pub enum Event {
         side: Side,
         /// See [`HeldLot::count`].
         count: u64,
+        /// See [`HeldLot::deletions`].
+        #[serde(default)]
+        deletions: u64,
+        /// See [`HeldLot::overwrites`].
+        #[serde(default)]
+        overwrites: u64,
     },
     /// Per-path events of one round beyond [`MAX_PATH_EVENTS`], or events lost because
     /// the writer fell behind.
@@ -930,7 +947,8 @@ fn conflict_entries(
 }
 
 /// The `held_lots` list, from the standing blocked paths with reason
-/// [`SkipReason::MassDeletion`]: one entry per side, whose id is the lot waiting for
+/// [`SkipReason::MassDeletion`] or [`SkipReason::MassOverwrite`]: one entry per side,
+/// whose id is the lot waiting for
 /// `jumelle approve` (ADR 0017: [`SyncReport::held_lot`], passed as `round_lot`, when
 /// `this_round` holds deletions on that side; otherwise the id shown before), and whose
 /// `created` is kept from `previous`.
@@ -943,10 +961,13 @@ fn held_lots(
 ) -> Vec<HeldLot> {
     let mut out = Vec::new();
     for side in [Side::Windows, Side::Wsl] {
-        let held = |list: &[Skipped]| {
+        let of = |list: &[Skipped], reason: SkipReason| {
             list.iter()
-                .filter(|s| s.side == side && s.reason == SkipReason::MassDeletion)
+                .filter(|s| s.side == side && s.reason == reason)
                 .count() as u64
+        };
+        let held = |list: &[Skipped]| {
+            of(list, SkipReason::MassDeletion) + of(list, SkipReason::MassOverwrite)
         };
         let count = held(standing);
         if count == 0 {
@@ -962,6 +983,8 @@ fn held_lots(
             id,
             side,
             count,
+            deletions: of(standing, SkipReason::MassDeletion),
+            overwrites: of(standing, SkipReason::MassOverwrite),
             created: before.map_or(now, |l| l.created),
         });
     }
@@ -977,6 +1000,12 @@ fn blocked_entry(s: &Skipped) -> Blocked {
         reason: reason_name(s.reason),
         detail: cap_text(&s.detail),
     }
+}
+
+/// A change the mass-change guard held back: reported by `mass-deletion-held`, not path
+/// by path.
+fn is_held(reason: SkipReason) -> bool {
+    matches!(reason, SkipReason::MassDeletion | SkipReason::MassOverwrite)
 }
 
 /// The name of a reason, as `jumelle sync --json` writes it (`MassDeletion`).
@@ -1224,7 +1253,8 @@ impl Inner {
                 wsl_files: self.files.1,
                 conflicts: self.conflicts_total,
                 blocked: self.blocked_total,
-                held_deletions: self.held.iter().map(|l| l.count).sum(),
+                held_deletions: self.held.iter().map(|l| l.deletions).sum(),
+                held_overwrites: self.held.iter().map(|l| l.overwrites).sum(),
                 queued_to_windows: self.queued.0,
                 queued_to_wsl: self.queued.1,
             },
@@ -1408,7 +1438,7 @@ impl Shared {
         let mut path_events = 0usize;
         for s in listed {
             let key = (s.path.clone(), s.side, s.reason);
-            if s.reason == SkipReason::MassDeletion || inner.known_blocked.contains(&key) {
+            if is_held(s.reason) || inner.known_blocked.contains(&key) {
                 continue;
             }
             if path_events >= MAX_PATH_EVENTS {
@@ -1448,11 +1478,14 @@ impl Shared {
         );
         for lot in &held {
             let before = inner.held.iter().find(|l| l.side == lot.side);
-            if before.is_none_or(|b| (b.id, b.count) != (lot.id, lot.count)) {
+            let key = |l: &HeldLot| (l.id, l.deletions, l.overwrites);
+            if before.is_none_or(|b| key(b) != key(lot)) {
                 inner.emit(Event::MassDeletionHeld {
                     id: lot.id,
                     side: lot.side,
                     count: lot.count,
+                    deletions: lot.deletions,
+                    overwrites: lot.overwrites,
                 });
             }
         }
@@ -1740,20 +1773,24 @@ impl Reporter {
                 id: Some(h.id),
                 side: h.side,
                 count: h.count as u64,
+                deletions: h.deletions as u64,
+                overwrites: h.overwrites as u64,
                 created: earlier(h.id, h.side).unwrap_or(now),
             })
             .collect();
         if let Some(p) = previous {
             let held_before: u64 = p.held_lots.iter().map(|l| l.count).sum();
             let held_now: u64 = inner.held.iter().map(|l| l.count).sum();
-            // The blocked paths the decision did not look at; held deletions only while
+            // The blocked paths the decision did not look at; held changes only while
             // their lot still waits.
             let kept: Vec<Blocked> = p
                 .blocked
                 .iter()
                 .filter(|b| {
-                    b.reason != reason_name(SkipReason::MassDeletion)
-                        || inner.held.iter().any(|l| l.side == b.side)
+                    let held = [SkipReason::MassDeletion, SkipReason::MassOverwrite]
+                        .into_iter()
+                        .any(|r| b.reason == reason_name(r));
+                    !held || inner.held.iter().any(|l| l.side == b.side)
                 })
                 .filter(|b| {
                     !inner
