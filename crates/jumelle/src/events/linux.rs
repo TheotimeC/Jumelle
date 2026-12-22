@@ -8,7 +8,8 @@
 use super::*;
 use crate::{
     scan::MAX_PATH,
-    scope::{Change, Pending, record},
+    scope::{Batch, Change},
+    tempo::Mark,
 };
 use cap_fs_ext::DirExt;
 use jumelle_path::TreePath;
@@ -91,6 +92,14 @@ fn join(base: &str, name: &str) -> String {
     } else {
         format!("{base}/{name}")
     }
+}
+
+/// Whether this is what the kernel calls a file created without a name (`O_TMPFILE`), as
+/// Jumelle's are until they are complete: `#` and its inode number. A real file may be
+/// called that too; it is only acted on later.
+fn unnamed(name: &str) -> bool {
+    name.strip_prefix('#')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl Watches {
@@ -214,24 +223,38 @@ impl Watches {
             return;
         };
         let child = join(&base, &name);
-        let change = if flags.contains(ReadFlags::ISDIR) {
+        let (change, mark) = if flags.contains(ReadFlags::ISDIR) {
             if flags.intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO) {
                 // Watch it before reporting it, so that what appears in it from now on
                 // is seen; what was there before is found by the deep scan.
                 self.add_tree(&child);
-                Change::NewDir
+                (Change::NewDir, Mark::Done)
             } else if flags.intersects(ReadFlags::DELETE | ReadFlags::MOVED_FROM) {
                 self.remove_tree(&child);
-                Change::Gone
+                (Change::Gone, Mark::Deleted)
             } else {
                 return;
             }
         } else {
-            Change::File
+            // Unlike Windows, the kernel tells when a writer is done with a file. A name
+            // that only appears is a file about to be written, or one Jumelle links into
+            // place; one renamed away went to Jumelle's stores, or the new name follows.
+            let mark = if unnamed(&name) {
+                Mark::Echo
+            } else if flags.intersects(ReadFlags::CLOSE_WRITE | ReadFlags::MOVED_TO) {
+                Mark::Done
+            } else if flags.contains(ReadFlags::DELETE) {
+                Mark::Deleted
+            } else if flags.contains(ReadFlags::MODIFY) {
+                Mark::Open
+            } else {
+                Mark::Echo
+            };
+            (Change::File, mark)
         };
-        let ignore = self.ignore.clone();
-        self.dirty
-            .note(|p: &mut Pending| record(p, ignore.as_ref(), &child, change));
+        let mut batch = Batch::default();
+        batch.event(self.ignore.as_ref(), &child, change, mark);
+        self.dirty.add(batch);
     }
 
     fn run(mut self, stop: &OwnedFd) {

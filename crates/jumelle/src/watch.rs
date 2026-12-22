@@ -11,11 +11,13 @@
 //! * when a source can no longer be trusted (watch limit reached, folder replaced): the
 //!   session then falls back to timed full scans, like `watch` did before events.
 //!
-//! Hints are batched: a round starts once [`WatchOptions::debounce`] has passed without
-//! a new hint, or [`WatchOptions::max_delay`] after the first one, so an editor saving
-//! twenty files or a build writing thousands makes one round, not thousands. A hostile
-//! peer can at worst make the controller scan directories it could legitimately change,
-//! at most once per `max_delay` (and fully at most once per five seconds).
+//! A few finished changes start a round at once ([`WatchOptions::instant`], ADR 0025).
+//! Others are batched: a round starts once [`WatchOptions::debounce`] has passed without
+//! a new hint, or [`WatchOptions::max_delay`] after the first one, so a build writing
+//! thousands of files makes one round, not thousands. A folder that changes without end
+//! goes back to that pace. A hostile peer can at worst make the controller scan
+//! directories it could legitimately change, one round at a time (and fully at most once
+//! per five seconds).
 
 use crate::{
     Direction, Mode, Session, Side, SkipReason, Skipped, SyncReport,
@@ -24,6 +26,7 @@ use crate::{
     scan::matcher,
     scope::{Dirty, Pending, Scope},
     session::IdleEvent,
+    tempo::{Heat, Mark, Tempo, Timing},
     transport::Breaker,
 };
 use std::{
@@ -37,8 +40,12 @@ use std::{
 };
 
 /// Delay before the first retry of a path that failed for a transient reason.
-const RETRY_BASE: Duration = Duration::from_secs(1);
+const RETRY_BASE: Duration = Duration::from_millis(100);
 const RETRY_MAX: Duration = Duration::from_secs(60);
+/// Windows does not tell when a writer closes a file: a folder with a changed file is left
+/// alone this long first ([`WatchOptions::instant`]). A save is several notifications
+/// within about a millisecond.
+const LOCAL_QUIET: Duration = Duration::from_millis(8);
 
 /// How [`watch`] detects and batches changes. Start from the default and set what you
 /// need.
@@ -48,8 +55,12 @@ pub struct WatchOptions {
     /// Use native change notifications (default). When off, or when they are not
     /// available, every [`poll_interval`](Self::poll_interval) is one full round.
     pub events: bool,
-    /// A round starts this long after the last change notification (default 100 ms).
-    /// This is the latency floor between a change and its copy.
+    /// Start a round at once for a few changes that look finished (default). When off,
+    /// every round waits for [`debounce`](Self::debounce).
+    pub instant: bool,
+    /// A round starts this long after the last change notification (default 100 ms) when
+    /// many files change, when one is still being written, and for folders that keep
+    /// changing.
     pub debounce: Duration,
     /// ...but never later than this after the first one while changes keep coming
     /// (default 1 s).
@@ -83,6 +94,7 @@ impl Default for WatchOptions {
     fn default() -> Self {
         Self {
             events: true,
+            instant: true,
             debounce: Duration::from_millis(100),
             max_delay: Duration::from_secs(1),
             rescan: Some(Duration::from_secs(300)),
@@ -750,7 +762,8 @@ struct Run<'a> {
     local: Option<EventSource>,
     events_on: bool,
     peer: Pending,
-    peer_times: Option<(Instant, Instant)>,
+    peer_tempo: Tempo,
+    heat: Heat,
     force: Option<RoundCause>,
     /// When the last full round started (the rescan clock).
     last_full: Option<Instant>,
@@ -799,10 +812,32 @@ impl Run<'_> {
     }
 
     fn first_last(&self) -> Option<(Instant, Instant)> {
-        match (self.dirty.times(), self.peer_times) {
+        match (self.dirty.times(), self.peer_tempo.times()) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
             (a, b) => a.or(b),
         }
+    }
+
+    fn timing(&self, quick: Duration) -> Timing {
+        Timing {
+            quick: quick.min(self.options.debounce),
+            settle: self.options.debounce,
+            max_delay: self.options.max_delay,
+        }
+    }
+
+    /// When to act on the hints waiting, the first and the latest of which came at `first`
+    /// and `last`.
+    fn hints_ready(&self, now: Instant, first: Instant, last: Instant) -> Instant {
+        let slow = (last + self.options.debounce).min(first + self.options.max_delay);
+        if !self.options.instant {
+            return slow;
+        }
+        let quiet = |dir: &str, changed: Instant| self.heat.quiet(dir, changed);
+        let local = self.dirty.ready(&self.timing(LOCAL_QUIET), now, quiet);
+        // The peer has already waited for its files to be finished.
+        let peer = (self.peer_tempo).ready(&self.timing(Duration::ZERO), now, quiet);
+        local.into_iter().chain(peer).min().unwrap_or(slow)
     }
 
     fn decide(&self, now: Instant) -> Action {
@@ -825,14 +860,15 @@ impl Run<'_> {
         let mut next: Option<Instant> = None;
         let mut soon = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
         if let Some((first, last)) = self.first_last() {
-            let ready = (last + o.debounce).min(first + o.max_delay);
             if local.everything || self.peer.everything {
+                let ready = (last + o.debounce).min(first + o.max_delay);
                 let ready = ready.max(self.last_full_end.map_or(ready, |t| t + o.min_full_gap));
                 if now >= ready {
                     return Action::Full(RoundCause::Lost);
                 }
                 soon(ready);
             } else {
+                let ready = self.hints_ready(now, first, last);
                 if now >= ready {
                     return Action::Targeted(RoundCause::Changes);
                 }
@@ -927,7 +963,13 @@ impl Run<'_> {
         }
         let now = Instant::now();
         self.peer.merge(hints);
-        self.peer_times = Some((self.peer_times.map_or(now, |t| t.0), now));
+        // By folder: which of its files changed only the peer knows.
+        for dir in hints.scope.shallow.iter().chain(&hints.scope.deep) {
+            self.peer_tempo.mark(dir, "", Mark::Done, now);
+        }
+        if hints.scope.is_empty() {
+            self.peer_tempo.plain(now);
+        }
     }
 
     /// Gives up events: timed full scans from now on.
@@ -935,7 +977,7 @@ impl Run<'_> {
         self.events_on = false;
         self.local = None;
         self.peer = Pending::default();
-        self.peer_times = None;
+        self.peer_tempo.clear();
         self.degraded = Some(reason);
         session.stop_watch()
     }
@@ -970,12 +1012,25 @@ impl Run<'_> {
         let scope = if full {
             self.dirty.take();
             self.peer = Pending::default();
-            self.peer_times = None;
+            self.peer_tempo.clear();
             None
         } else {
-            let mut hints = self.dirty.take();
+            let mut hints = if self.options.instant {
+                let now = Instant::now();
+                let (hints, mut done) = (self.dirty).take_finished(&self.timing(LOCAL_QUIET), now);
+                let peer = (self.peer_tempo).take(&self.timing(Duration::ZERO), now, |_| true);
+                done.extend(peer.done);
+                done.sort_unstable();
+                done.dedup();
+                for dir in done {
+                    self.heat.ran(&dir, now);
+                }
+                hints
+            } else {
+                self.peer_tempo.clear();
+                self.dirty.take()
+            };
             hints.merge(&std::mem::take(&mut self.peer));
-            self.peer_times = None;
             hints.sanitize();
             if hints.everything {
                 (full, cause) = (true, RoundCause::Lost);
@@ -1131,8 +1186,8 @@ impl Run<'_> {
         if self.retry.scope.is_empty() {
             self.retry = Retry::default();
         } else {
-            self.retry.attempts = (self.retry.attempts + 1).min(10);
-            let delay = (RETRY_BASE * (1 << (self.retry.attempts - 1).min(6))).min(RETRY_MAX);
+            self.retry.attempts = (self.retry.attempts + 1).min(11);
+            let delay = (RETRY_BASE * (1 << (self.retry.attempts - 1))).min(RETRY_MAX);
             self.retry.due = Some(Instant::now() + delay);
         }
     }
@@ -1228,7 +1283,8 @@ fn serve(
         local: None,
         events_on: false,
         peer: Pending::default(),
-        peer_times: None,
+        peer_tempo: Tempo::default(),
+        heat: Heat::default(),
         force: Some(RoundCause::Startup),
         last_full: None,
         last_full_end: None,

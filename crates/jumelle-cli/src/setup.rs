@@ -23,7 +23,7 @@ pub struct InstallArgs {
     to: String,
 }
 
-fn wsl(distro: &str) -> Command {
+pub(crate) fn wsl(distro: &str) -> Command {
     let mut c = Command::new("wsl.exe");
     if !distro.is_empty() {
         c.args(["--distribution", distro]);
@@ -33,13 +33,13 @@ fn wsl(distro: &str) -> Command {
 }
 
 /// Output of a command run inside WSL, decoding wsl.exe's own UTF-16 messages.
-fn text(bytes: &[u8]) -> String {
+pub(crate) fn text(bytes: &[u8]) -> String {
     jumelle::process_text(bytes)
 }
 
 /// Why `wsl.exe` failed: what it printed on stderr, or on stdout when stderr is empty
 /// (`wsl.exe` prints some of its own errors, such as an unknown distribution, there).
-fn failure_text(out: &std::process::Output) -> String {
+pub(crate) fn failure_text(out: &std::process::Output) -> String {
     let said = text(&out.stderr);
     let said = if said.is_empty() {
         text(&out.stdout)
@@ -57,7 +57,7 @@ fn failure_text(out: &std::process::Output) -> String {
 
 /// Docker Desktop's internal distributions can become the WSL default; they are not meant
 /// for work and are reset by Docker updates.
-fn docker_warning(name: &str) -> Option<String> {
+pub(crate) fn docker_warning(name: &str) -> Option<String> {
     name.starts_with("docker-desktop").then(|| {
         format!(
             "{name} is Docker Desktop's internal distribution, not a place for your files; pass --distro <name> (see `wsl --list`) or set `distro` in jumelle.toml"
@@ -66,9 +66,75 @@ fn docker_warning(name: &str) -> Option<String> {
 }
 
 /// Expands a leading `~/` in a Linux path to `$HOME/` inside the shell script.
-const EXPAND: &str = r#"p="$1"; case "$p" in "~/"*) p="$HOME/${p#\~/}";; "~") p="$HOME";; esac"#;
+pub(crate) const EXPAND: &str =
+    r#"p="$1"; case "$p" in "~/"*) p="$HOME/${p#\~/}";; "~") p="$HOME";; esac"#;
 
 pub fn install_peer(args: &InstallArgs) -> io::Result<()> {
+    let (version, name) = install(args)?;
+    println!(
+        "installed {} at {} in {}",
+        printable(&version),
+        args.to,
+        printable(&name)
+    );
+    if let Some(warning) = docker_warning(&name) {
+        eprintln!("warning: {}", printable(&warning));
+    }
+    Ok(())
+}
+
+/// Makes sure the peer of this release is at `peer` in `distro`, installing the one next
+/// to `jumelle.exe` when it is missing or comes from another release. Another file there is
+/// never replaced. Returns a line to show when something was done, or left as it is.
+pub(crate) fn ensure_peer(distro: &str, peer: &str) -> io::Result<Option<String>> {
+    if !(peer.starts_with('/') || peer.starts_with("~/")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the peer's path must be absolute or ~/..., not {:?}",
+                printable(peer)
+            ),
+        ));
+    }
+    let script = format!(
+        r#"{EXPAND}; if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo missing; exit; fi; exec "$p" --version"#
+    );
+    let out = wsl(distro)
+        .args(["/bin/sh", "-c", &script, "sh", peer])
+        .output()?;
+    let said = text(&out.stdout);
+    let found = peer_check(&said);
+    if found == PeerCheck::Same {
+        return Ok(None);
+    }
+    if said != "missing" && !(out.status.success() && said.starts_with("jumelle-peer ")) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} exists in WSL and does not answer as a jumelle-peer: it was not replaced. If \
+                 it is a damaged peer, install it again with `jumelle install-peer` (--to, \
+                 --distro)",
+                printable(peer)
+            ),
+        ));
+    }
+    let args = InstallArgs {
+        distro: Some(distro.to_owned()),
+        from: None,
+        to: peer.to_owned(),
+    };
+    match install(&args) {
+        Ok((version, name)) => Ok(Some(format!("installed {version} in {name}"))),
+        // Same protocol: it works, with the settings its release knows.
+        Err(e) if found == PeerCheck::OtherRelease => Ok(Some(format!(
+            "warning: the peer in {distro} comes from another release and was not replaced: {e}"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Copies the peer into WSL; returns what it says its version is, and the distribution.
+fn install(args: &InstallArgs) -> io::Result<(String, String)> {
     let source = match &args.from {
         Some(p) => p.clone(),
         None => std::env::current_exe()?.with_file_name("jumelle-peer"),
@@ -115,16 +181,7 @@ pub fn install_peer(args: &InstallArgs) -> io::Result<()> {
     }
     let said = text(&out.stdout);
     let (name, version) = said.split_once('\n').unwrap_or(("", said.as_str()));
-    println!(
-        "installed {} at {} in {}",
-        printable(version.trim()),
-        args.to,
-        printable(name.trim())
-    );
-    if let Some(warning) = docker_warning(name.trim()) {
-        eprintln!("warning: {}", printable(&warning));
-    }
-    Ok(())
+    Ok((version.trim().to_owned(), name.trim().to_owned()))
 }
 
 /// How a peer's `--version` line compares with this controller.
@@ -169,22 +226,22 @@ const PROBE_MARK: &str = "@@jumelle-probe@@";
 
 /// Reads, inside the distribution, `/etc/wsl.conf`, the first line of each `WSLInterop`
 /// registration (`enabled` or `disabled`), `/proc/mounts`, `/etc/fstab`, and the default
-/// user's id and groups and whether it may write to Docker's socket, separated by
-/// [`PROBE_MARK`]. Only `cat`, `head`, `id` and a permission test (`[ -w ]`, which writes
+/// user's id and groups, whether it may write to Docker's socket and the interop socket
+/// WSL gave this process, separated by [`PROBE_MARK`]. Only `cat`, `head`, `id` and a permission test (`[ -w ]`, which writes
 /// nothing) on system files: nothing from the synced tree runs, no sudo, no mount.
-const SECURITY_PROBE: &str = r#"cat /etc/wsl.conf 2>/dev/null; echo; echo '@@jumelle-probe@@'; for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ -r "$f" ] && head -n 1 "$f"; done; echo '@@jumelle-probe@@'; cat /proc/mounts 2>/dev/null; echo '@@jumelle-probe@@'; cat /etc/fstab 2>/dev/null; echo '@@jumelle-probe@@'; echo "uid=$(id -u 2>/dev/null)"; echo "groups=$(id -Gn 2>/dev/null)"; for s in /var/run/docker.sock /run/docker.sock; do [ -w "$s" ] && echo "socket=$s"; done; true"#;
+pub(crate) const SECURITY_PROBE: &str = r#"cat /etc/wsl.conf 2>/dev/null; echo; echo '@@jumelle-probe@@'; for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ -r "$f" ] && head -n 1 "$f"; done; echo '@@jumelle-probe@@'; cat /proc/mounts 2>/dev/null; echo '@@jumelle-probe@@'; cat /etc/fstab 2>/dev/null; echo '@@jumelle-probe@@'; echo "uid=$(id -u 2>/dev/null)"; echo "groups=$(id -Gn 2>/dev/null)"; echo "interop=$WSL_INTEROP"; for s in /var/run/docker.sock /run/docker.sock; do [ -w "$s" ] && echo "socket=$s"; done; true"#;
 
 /// What [`SECURITY_PROBE`] printed, split by file.
-struct Probe<'a> {
-    wsl_conf: &'a str,
+pub(crate) struct Probe<'a> {
+    pub wsl_conf: &'a str,
     binfmt: &'a str,
     mounts: &'a str,
-    fstab: &'a str,
+    pub fstab: &'a str,
     user: &'a str,
 }
 
 impl<'a> Probe<'a> {
-    fn split(out: &'a str) -> Probe<'a> {
+    pub fn split(out: &'a str) -> Probe<'a> {
         let mut parts = out.splitn(5, PROBE_MARK);
         let mut next = || parts.next().unwrap_or("");
         Probe {
@@ -217,7 +274,7 @@ const PRIVILEGED_GROUPS: [&str; 10] = [
 /// says (as root, through `drvfs`) or reach them through Docker Desktop; empty when it
 /// cannot. `None` when the probe did not say (advice, like [`interop`]: root in the
 /// distribution can lie).
-fn privileges(probe: &Probe) -> Option<Vec<String>> {
+pub(crate) fn privileges(probe: &Probe) -> Option<Vec<String>> {
     let mut uid = None;
     let mut groups = Vec::new();
     let mut sockets = Vec::new();
@@ -247,7 +304,7 @@ fn privileges(probe: &Probe) -> Option<Vec<String>> {
 
 /// Whether processes in the distribution can start Windows programs (WSL interop).
 #[derive(Debug, PartialEq, Eq)]
-enum Interop {
+pub(crate) enum Interop {
     /// Disabled in `/etc/wsl.conf` and not registered now.
     Disabled,
     /// Registered now (`/etc/wsl.conf` disables it but the distribution did not restart
@@ -287,9 +344,14 @@ fn wsl_conf_interop(conf: &str) -> Option<bool> {
 
 /// The interop part of the probe, judged. The output comes from the (untrusted)
 /// distribution: an agent with root there can lie, so this is advice, not a guarantee.
-fn interop(probe: &Probe) -> Interop {
-    let registered = probe.binfmt.lines().any(|l| l.trim() == "enabled");
+pub(crate) fn interop(probe: &Probe) -> Interop {
+    // The registration belongs to the WSL VM, which all distributions share: it shows here
+    // while another one has interop on. A distribution started with interop off gives its
+    // processes no interop socket, and Windows programs then fail to start.
+    let no_socket = probe.user.lines().any(|l| l.trim() == "interop=");
     let configured_off = wsl_conf_interop(probe.wsl_conf) == Some(false);
+    let registered =
+        probe.binfmt.lines().any(|l| l.trim() == "enabled") && !(configured_off && no_socket);
     match (registered, configured_off) {
         (true, off) => Interop::Enabled {
             pending_restart: off,
@@ -323,7 +385,7 @@ fn unescape_mount_field(field: &str) -> String {
 
 /// A Windows drive (or folder of one) mounted in the distribution.
 #[derive(Debug, PartialEq, Eq)]
-struct WindowsMount {
+pub(crate) struct WindowsMount {
     /// What is mounted, as the mount table names it (`C:\`).
     source: String,
     /// Where (`/mnt/c`).
@@ -335,7 +397,7 @@ struct WindowsMount {
 /// options ...`) mounts: `drvfs` mounts, 9p mounts of the `drvfs` share (how WSL 2 mounts
 /// drives), and 9p or virtiofs mounts of a drive letter. WSL's own read-only 9p shares
 /// (`drivers`, the GPU libraries) are not drives.
-fn windows_mounts(table: &str) -> Vec<WindowsMount> {
+pub(crate) fn windows_mounts(table: &str) -> Vec<WindowsMount> {
     let mut found = Vec::new();
     for line in table.lines() {
         let line = line.trim();
@@ -369,9 +431,22 @@ fn windows_mounts(table: &str) -> Vec<WindowsMount> {
     found
 }
 
+/// Where Docker Desktop mounts, for every distribution at once, the Windows files and
+/// folders its containers use. Not whole drives, though the mount table names the drive,
+/// and nothing `/etc/wsl.conf` controls.
+const DOCKER_MOUNTS: &str = "/mnt/wsl/docker-desktop-bind-mounts/";
+
+/// How many Windows files or folders Docker containers opened to the distribution.
+pub(crate) fn docker_mounts(probe: &Probe) -> usize {
+    windows_mounts(probe.mounts)
+        .iter()
+        .filter(|m| m.target.starts_with(DOCKER_MOUNTS))
+        .count()
+}
+
 /// Whether the distribution can reach the Windows drives through its filesystem.
 #[derive(Debug, PartialEq, Eq)]
-enum DriveMounts {
+pub(crate) enum DriveMounts {
     /// None mounted now, and none comes back at the next start.
     None,
     /// Mounted now. `pending_restart` when
@@ -386,12 +461,13 @@ enum DriveMounts {
 }
 
 /// The drive-mount part of the probe, judged (advice, like [`interop`]).
-fn drive_mounts(probe: &Probe) -> DriveMounts {
+pub(crate) fn drive_mounts(probe: &Probe) -> DriveMounts {
     let automount = wsl_conf_bool(probe.wsl_conf, "automount", "enabled") != Some(false);
     let fstab = wsl_conf_bool(probe.wsl_conf, "automount", "mountFsTab") != Some(false)
         && !windows_mounts(probe.fstab).is_empty();
     let comes_back = automount || fstab;
-    let mounts = windows_mounts(probe.mounts);
+    let mut mounts = windows_mounts(probe.mounts);
+    mounts.retain(|m| !m.target.starts_with(DOCKER_MOUNTS));
     match (mounts.is_empty(), comes_back) {
         (false, _) => DriveMounts::Mounted {
             mounts,
@@ -404,7 +480,7 @@ fn drive_mounts(probe: &Probe) -> DriveMounts {
 
 /// "C:\ at /mnt/c (read-write), 3 other mount(s)", for a warning.
 /// The shortest mount points come first (`/mnt/c` before Docker's bind mounts of it).
-fn describe_mounts(mounts: &[WindowsMount]) -> String {
+pub(crate) fn describe_mounts(mounts: &[WindowsMount]) -> String {
     const SHOWN: usize = 2;
     let mut sorted: Vec<&WindowsMount> = mounts.iter().collect();
     sorted.sort_by_key(|m| m.target.len());
@@ -466,8 +542,9 @@ fn check_wsl_isolation(c: &mut Checks, distro: &str, label: &str) {
         } => c.warn(&format!(
             "WSL interop is enabled in {label}: any process there can start Windows programs \
              (jumelle.exe, cmd.exe) as you, outside every guard of Jumelle. If an untrusted \
-             agent writes in WSL, disable it: `[interop]` `enabled=false` in /etc/wsl.conf, \
-             then {restart} (or run the agent in a container); see the README's security note"
+             agent writes in WSL, disable it: `jumelle isolate` (`[interop]` `enabled=false` \
+             in /etc/wsl.conf, then {restart}), or run the agent in a container; see the \
+             README's security note"
         )),
         Interop::Temporarily => c.warn(&format!(
             "WSL interop is off in {label} for now, but /etc/wsl.conf does not disable it: it \
@@ -495,16 +572,24 @@ fn check_wsl_isolation(c: &mut Checks, distro: &str, label: &str) {
             "Windows drives are mounted in {label} ({}): any process there can read and \
              rewrite your Windows files, Jumelle's own state in %LOCALAPPDATA%\\jumelle and \
              your Startup folder included, outside every guard of Jumelle. If an untrusted \
-             agent writes in WSL, unmount them: `[automount]` `enabled=false` in \
-             /etc/wsl.conf, no Windows drive in /etc/fstab (or `mountFsTab=false`), then \
-             {restart} (or run the agent in a container with no Windows mounts); see the \
-             README's security note",
+             agent writes in WSL, unmount them: `jumelle isolate` (`[automount]` \
+             `enabled=false` in /etc/wsl.conf, no Windows drive in /etc/fstab or \
+             `mountFsTab=false`, then {restart}), or run the agent in a container with no \
+             Windows mounts; see the README's security note",
             describe_mounts(&mounts)
         )),
         DriveMounts::AtNextStart => c.warn(&format!(
             "no Windows drive is mounted in {label} for now, but /etc/wsl.conf does not \
              prevent it: the drives come back when the distribution restarts; set \
              `[automount]` `enabled=false` there and mount no Windows drive from /etc/fstab"
+        )),
+    }
+    match docker_mounts(&probe) {
+        0 => {}
+        n => c.warn(&format!(
+            "Docker containers with Windows folders open {n} Windows file(s) or folder(s) to \
+             {label} (under {DOCKER_MOUNTS}), whatever /etc/wsl.conf says: remove those \
+             containers and restart Docker Desktop to close them"
         )),
     }
     match privileges(&probe) {
@@ -799,6 +884,26 @@ mod tests {
                 pending_restart: false
             }
         );
+        // Registered by another distribution: this one has no interop socket.
+        let socket = |conf: &str, socket: &str| {
+            let out = probe_output(conf, "enabled\n", "", "");
+            interop(&Probe::split(&format!(
+                "{out}{PROBE_MARK}\nuid=1000\ninterop={socket}\n"
+            )))
+        };
+        assert_eq!(socket(off, ""), Interop::Disabled);
+        assert_eq!(
+            socket(off, "/run/WSL/8_interop"),
+            Interop::Enabled {
+                pending_restart: true
+            }
+        );
+        assert_eq!(
+            socket("", ""),
+            Interop::Enabled {
+                pending_restart: false
+            }
+        );
         assert_eq!(judge("", ""), Interop::Temporarily);
         // `enabled` inside wsl.conf is not a registration.
         assert_eq!(judge("enabled", ""), Interop::Temporarily);
@@ -888,8 +993,18 @@ binfmt_misc /proc/sys/fs/binfmt_misc binfmt_misc rw,relatime 0 0
         // The defaults: C: mounted, and back at every start.
         assert!(matches!(
             judge("[boot]\nsystemd=true\n", WSL_MOUNTS, ""),
-            DriveMounts::Mounted { ref mounts, pending_restart: false } if mounts.len() == 2
+            DriveMounts::Mounted { ref mounts, pending_restart: false }
+                if mounts.len() == 1 && mounts[0].target == "/mnt/c"
         ));
+        // What Docker's containers mount is not a drive, and is counted apart.
+        let docker: String = WSL_MOUNTS
+            .lines()
+            .filter(|l| !l.contains(" /mnt/c "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(judge(off, &docker, ""), DriveMounts::None);
+        let out = probe_output(off, "", &docker, "");
+        assert_eq!(docker_mounts(&Probe::split(&out)), 1);
         // Disabled in wsl.conf, not restarted yet.
         assert!(matches!(
             judge(off, WSL_MOUNTS, ""),

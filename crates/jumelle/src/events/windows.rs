@@ -13,8 +13,14 @@
 //! through the checked [`Tree`](crate::tree::Tree).
 
 use super::*;
-use crate::scope::{Change, Pending, record};
+use crate::{
+    scan::MAX_PATH,
+    scope::{Batch, Change},
+    tempo::Mark,
+};
+use jumelle_path::{PathError, TreePath};
 use std::{
+    collections::HashMap,
     ffi::c_void,
     mem::offset_of,
     os::windows::ffi::OsStrExt,
@@ -212,6 +218,7 @@ fn run(
     ignore: Option<Gitignore>,
     dirty: &Dirty,
 ) {
+    let mut own = Own::default();
     loop {
         let mut returned = 0u32;
         // SAFETY: waits for the read issued on this handle with this OVERLAPPED.
@@ -240,10 +247,9 @@ fn run(
                     (returned as usize).min(BUFFER),
                 )
             };
-            match parse(bytes, ignore.as_ref()) {
+            match parse(bytes, ignore.as_ref(), &mut own) {
                 None => dirty.everything(),
-                Some(update) if update.is_empty() => {}
-                Some(update) => dirty.note(|pending| pending.merge(&update)),
+                Some(batch) => dirty.add(batch),
             }
         }
         if read.issue(event).is_err() {
@@ -254,14 +260,77 @@ fn run(
     }
 }
 
+/// Jumelle's own publications among the events, told by the temporary name a file is
+/// renamed from. They still are hints, but not urgent ones ([`Mark::Echo`]).
+#[derive(Default)]
+struct Own {
+    /// The latest old name of a rename: Jumelle's (or in its folders), or not.
+    from_protected: bool,
+    /// Files published, with the modification time they had: an event that shows the same
+    /// is about the publication, not a later write (its size may be reported late).
+    published: HashMap<String, i64>,
+}
+
+/// Publications remembered at once.
+const MAX_OWN: usize = 4096;
+
+/// Files from this size on may be written for a while, with pauses.
+const LARGE: i64 = 1 << 20;
+
+fn protected(path: &str) -> bool {
+    matches!(
+        TreePath::parse(path.as_bytes(), MAX_PATH),
+        Err(PathError::Protected)
+    )
+}
+
+impl Own {
+    /// When to act on an event about a file. Windows does not tell when a writer closes
+    /// a file: an empty one was just created or truncated, and is about to be written; a
+    /// large one may be written in pieces.
+    fn mark(&mut self, action: u32, path: &str, size: i64, modified: i64) -> Mark {
+        match action {
+            FILE_ACTION_RENAMED_OLD_NAME => {
+                self.from_protected = protected(path);
+                self.published.remove(path);
+                // The new name says more, unless it is in one of Jumelle's stores.
+                Mark::Echo
+            }
+            FILE_ACTION_RENAMED_NEW_NAME if self.from_protected => {
+                if self.published.len() >= MAX_OWN {
+                    self.published.clear();
+                }
+                self.published.insert(path.to_owned(), modified);
+                Mark::Echo
+            }
+            FILE_ACTION_RENAMED_NEW_NAME => Mark::Done,
+            FILE_ACTION_REMOVED => {
+                self.published.remove(path);
+                Mark::Deleted
+            }
+            _ if self.published.get(path) == Some(&modified) => Mark::Echo,
+            _ => {
+                self.published.remove(path);
+                match size {
+                    1..LARGE => Mark::Done,
+                    _ => Mark::Open,
+                }
+            }
+        }
+    }
+}
+
 /// Decodes a buffer of `FILE_NOTIFY_EXTENDED_INFORMATION` records into hints. `None` if
 /// the buffer does not make sense (treated as "something was lost").
-fn parse(bytes: &[u8], ignore: Option<&Gitignore>) -> Option<Pending> {
+fn parse(bytes: &[u8], ignore: Option<&Gitignore>, own: &mut Own) -> Option<Batch> {
     const NAME: usize = offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName);
     let u32_at = |rec: &[u8], at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(rec.get(at..at + 4)?.try_into().ok()?))
     };
-    let mut pending = Pending::default();
+    let i64_at = |rec: &[u8], at: usize| -> Option<i64> {
+        Some(i64::from_le_bytes(rec.get(at..at + 8)?.try_into().ok()?))
+    };
+    let mut batch = Batch::default();
     let mut offset = 0usize;
     loop {
         let rec = bytes.get(offset..)?;
@@ -278,6 +347,11 @@ fn parse(bytes: &[u8], ignore: Option<&Gitignore>) -> Option<Pending> {
             rec,
             offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileNameLength),
         )? as usize;
+        let size = i64_at(rec, offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileSize))?;
+        let modified = i64_at(
+            rec,
+            offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, LastModificationTime),
+        )?;
         let raw = rec.get(NAME..NAME.checked_add(name_len)?)?;
         let units: Vec<u16> = raw
             .as_chunks::<2>()
@@ -299,11 +373,16 @@ fn parse(bytes: &[u8], ignore: Option<&Gitignore>) -> Option<Pending> {
             FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => Some(Change::File),
             _ => Some(Change::Gone),
         };
+        let mark = match action {
+            _ if !dir => own.mark(action, &path, size, modified),
+            FILE_ACTION_REMOVED => Mark::Deleted,
+            _ => Mark::Done,
+        };
         if let Some(change) = change {
-            record(&mut pending, ignore, &path, change);
+            batch.event(ignore, &path, change, mark);
         }
         if next == 0 {
-            return Some(pending);
+            return Some(batch);
         }
         offset = offset.checked_add(next as usize)?;
     }

@@ -51,7 +51,8 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           $pkg = "jumelle-$v-x86_64-windows"
           New-Item -ItemType Directory $pkg | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/jumelle.exe $pkg/
+          Copy-Item target/x86_64-pc-windows-msvc/release/jumelle.exe, target/x86_64-pc-windows-msvc/release/jumelle-background.exe $pkg/
+          Copy-Item install.ps1 $pkg/
           Copy-Item target/x86_64-unknown-linux-musl/release/jumelle-peer $pkg/
           Copy-Item README.md, LICENSE, CHANGELOG.md $pkg/
           Compress-Archive $pkg "dist/$pkg.zip"

@@ -62,12 +62,14 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 > (`cmd.exe`, `powershell.exe`, `jumelle.exe`) as you, and can read and rewrite your
 > Windows files through `/mnt/c` (including Jumelle's own state in `%LOCALAPPDATA%` and
 > your Startup folder), which goes around everything Jumelle checks. In that distribution
-> set `[interop]` `enabled=false` and `[automount]` `enabled=false` in `/etc/wsl.conf`,
-> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`. Run the
+> run `jumelle isolate --yes`, or by hand set `[interop]` `enabled=false` and
+> `[automount]` `enabled=false` in `/etc/wsl.conf`, mount no Windows drive from
+> `/etc/fstab`, and run `wsl --terminate <distro>`. Run the
 > agent as a user that is not root, in none of the `sudo`, `wheel`, `admin`, `docker`,
 > `lxd`, `incus`, `libvirt` and `disk` groups, with no sudo rule, and without access to
 > `/var/run/docker.sock` (or in a container with no Windows mounts): root mounts a drive
-> whatever `wsl.conf` says, and Docker can reach them too.
+> whatever `wsl.conf` says, and Docker can reach them too: the Windows files that Docker
+> Desktop's containers mount are visible in every distribution.
 > `jumelle doctor` warns while interop is on, a Windows drive is mounted, or the default
 > WSL user has one of these rights
 > ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
@@ -76,18 +78,23 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 
 | | Jumelle |
 |---|---:|
+| ✏️ An edit, visible on the other side | **20–45 ms** |
 | ⚡ 2 000 small files → WSL | **0.49 s** |
 | 🔍 No-op check, 4 000 files | **0.17 s** |
 | 📁 Rename a 2 000-file folder | **0.3–0.8 s**, nothing copied |
 | 🧵 Processes per session | **1** `wsl.exe` |
 | 🛡️ Files destroyed | **0** (replaced or deleted files go to a trash) |
 
-<sub>Medians of 3 runs, see [Performance](#-performance).</sub>
+<sub>Medians on a quiet laptop, see [Performance](#-performance).</sub>
 
 </div>
 
 ## ✨ Features
 
+- 🪄 **One command.** `jumelle up` in a project keeps it in sync with WSL from then on, in
+  the background, also after a restart. No configuration to write first.
+- ✏️ **Near-instant.** A saved file is copied as soon as it is finished: 20 to 45 ms on a
+  quiet machine, also in a tree of 40 000 files or while a log is being written next to it.
 - ⚡ **Fast.** One `wsl.exe` process per session, full-duplex streaming, no per-file round
   trips, parallel hashing and writing. 2 000 small files reach WSL in about 0.5 s; an
   unchanged 4 000-file tree is checked in under 0.2 s ([measurements](#-performance)).
@@ -107,6 +114,7 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 ## 📖 Contents
 
 - [Quick start](#-quick-start)
+- [Everyday use](#-everyday-use)
 - [Commands](#-commands)
 - [Configuration](#%EF%B8%8F-configuration)
 - [What a sync does](#-what-a-sync-does)
@@ -120,32 +128,51 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 ## 🚀 Quick start
 
 1. Download `jumelle-<version>-x86_64-windows.zip` from the
-   [releases page](https://github.com/TheotimeC/Jumelle/releases) and unzip it somewhere
-   on your `PATH`. It contains `jumelle.exe` and the Linux peer `jumelle-peer`.
-2. Install the peer into WSL (no Rust needed in WSL):
+   [releases page](https://github.com/TheotimeC/Jumelle/releases), unzip it, and run its
+   installer (no administrator rights; it copies three files to
+   `%LOCALAPPDATA%\Programs\Jumelle` and adds that folder to your `PATH`):
 
    ```powershell
-   jumelle install-peer            # default distribution; add --distro Ubuntu to choose
+   powershell -ExecutionPolicy Bypass -File install.ps1
    ```
 
-3. In PowerShell, open the Windows project and point Jumelle at the folder your agent uses
-   in WSL:
+2. In a new terminal, in your project (or in a folder that holds
+   [all your projects](#many-repositories-in-one-folder)):
 
    ```powershell
    cd C:\work\app
-   jumelle watch --wsl '~/app'
+   jumelle up
    ```
 
-Run the agent in `~/app` in WSL. Jumelle syncs new files and edits in both directions
-while `watch` runs. If the WSL folder is missing, Jumelle creates it on the first run.
-Use `jumelle sync --wsl '~/app'` for one pass, or
-`jumelle doctor --wsl '~/app'` to check the connection. For a specific distribution,
-pass the same `--distro Ubuntu` to `install-peer` and `watch`.
+That is all. The project is now also at `~/app` in WSL, and stays in sync both ways in the
+background, also after a restart of Windows. Run your agent in `~/app`.
 
-A config file is optional. Run `jumelle init` if you want to save the folder pair or
-customize sync settings. For Git checkouts, add `.jumelle/` to `.gitignore`, or set
-`store-dir` to keep the Windows side's `.jumelle` out of the folder
-([many repositories in one folder](#many-repositories-in-one-folder)).
+`jumelle up` picks the WSL distribution (never Docker's), installs the Linux peer there,
+and keeps its settings and the replaced or deleted Windows files outside the project, so
+nothing of Jumelle shows up in it (the WSL copy has one `.jumelle` folder). It refuses a
+whole drive, your user profile, and a folder that overlaps one that is synced already.
+Flags for the first time (later, [edit the settings](#change-the-settings)):
+
+```powershell
+jumelle up --wsl '~/code/app'          # another WSL folder, or one that exists already
+jumelle up --distro Debian             # another distribution
+jumelle up --ignore '.env'             # never sync these, besides the usual build outputs
+jumelle up --mode push-only            # one way only: WSL -> Windows
+```
+
+3. If you do not trust what runs in WSL, close its access to the rest of the PC:
+
+   ```powershell
+   jumelle isolate          # shows what is open and what would change
+   jumelle isolate --yes    # no /mnt/c and no Windows programs in WSL; restarts it
+   ```
+
+   Synced folders keep working: Jumelle does not use `/mnt/c`. `jumelle isolate --undo
+   --yes` takes it back. See the [security note](#-why-jumelle) for what it cannot close.
+
+To run a pair by hand instead, without the background: `jumelle install-peer` once, then
+`jumelle watch --wsl '~/app'` (until Ctrl+C) or `jumelle sync --wsl '~/app'` (one pass).
+`jumelle doctor --wsl '~/app'` checks each part.
 
 **Upgrading from 0.3:** stop anything running Jumelle, replace `jumelle.exe`; the peer can
 stay (same protocol). `sync --json` now writes sides as `"windows"`/`"wsl"`: update
@@ -165,13 +192,86 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 .\target\release\jumelle.exe install-peer --from target\x86_64-unknown-linux-musl\release\jumelle-peer
 ```
 
+## 🧭 Everyday use
+
+`app` is the session's name: the folder's name, unless you chose another with `--name`.
+`jumelle session list` shows them all.
+
+| To | Run |
+|---|---|
+| see how it goes | `jumelle status --session app` |
+| see everything that runs | `jumelle daemon status` |
+| stop syncing a project (the files stay on both sides) | `jumelle down`, in the project |
+| start it again, or apply edited settings | `jumelle up`, in the project |
+| pause, then go on | `jumelle mode paused app`, `jumelle mode two-way app` |
+| be sure everything is copied now | `jumelle flush app` |
+| see what waits for you (conflicts, large deletions) | `jumelle conflicts --session app` |
+| let a large deletion through | `jumelle approve <LOT-ID> --session app` |
+| find out what is wrong | `jumelle doctor --session app` |
+
+**Git.** `.git` is never synced, so the WSL copy is the working tree only: commit, switch
+branches and read the diff on Windows. `git status` there shows what the agent changed.
+
+**Build outputs.** `node_modules`, `target`, `.venv` and the like are not synced either:
+install dependencies and build on each side.
+
+**Get a file back.** Replaced and deleted files are kept
+([details](#%EF%B8%8F-restore-a-file)). Restoring needs the project to be stopped:
+
+```powershell
+jumelle down
+$app = "$env:LOCALAPPDATA\jumelle\sessions\app.toml"
+jumelle restore --list --config $app
+jumelle restore src/main.rs --config $app
+jumelle up
+```
+
+### With an AI agent
+
+Start the agent in the WSL folder (`~/app`). With nothing else to set up, what it writes
+appears on Windows at once, and what you save on Windows appears under it at once.
+
+- **Keep it away from the rest of the PC**: `jumelle isolate`
+  ([quick start](#-quick-start), step 3), and a Linux user without `sudo` or `docker`.
+- **Keep secrets out of WSL**: add `".env"` and `".env.*"` to `ignore`. What was copied
+  before stays: delete it in WSL by hand (an excluded file is never deleted for you).
+- **Do not let files change under it in the middle of a turn**: hold Windows' changes back,
+  and let them through between turns:
+
+  ```powershell
+  jumelle mode push-only app      # until `mode two-way`, `jumelle up`, or a restart
+  jumelle pull-now app            # before each turn: Windows' changes go to WSL
+  jumelle flush app               # after it: exit code 0 when everything is on Windows
+  ```
+
+### Change the settings
+
+`jumelle up` writes one short file per project,
+`%LOCALAPPDATA%\jumelle\sessions\<name>.toml` (it prints the path). Edit it, then run
+`jumelle up` again in the project. What people change most:
+
+| To | Put in the file |
+|---|---|
+| leave more out (gitignore syntax) | a line in `ignore`, such as `"*.log",` |
+| sync a build output after all | remove its line from `ignore` |
+| sync one way only | `mode = "push-only"` (WSL → Windows) or `"pull-only"` |
+| let WSL win conflicts | `conflicts = "beta-wins"`; `"freeze"` to decide each by hand |
+| go easy on the PC | uncomment `[limits]` ([details](#limit-what-jumelle-uses)) |
+| copy less eagerly | `[watch]` with `instant = false`, `debounce = "500ms"` |
+
+Keys without a table (`mode`, `conflicts`...) go above the first `[table]`. A typo is an
+error, not a silent default. Everything else: [Configuration](#%EF%B8%8F-configuration).
+
 ## 🧰 Commands
 
 | Command | What it does |
 |---|---|
+| `jumelle up [FOLDER]` | Keeps a folder in sync with WSL from now on, in the background ([quick start](#-quick-start)). Run it again to apply edited settings. Waits for the first sync (`--timeout`, default 10 min; it goes on past it). Exit code `0` in sync, `1` paths need attention or still copying, `2` error. `--no-autostart` leaves the start at logon out; `--json` for scripts. |
+| `jumelle down [NAME\|FOLDER]` | Stops what `up` set up, after a final flush. Files, kept versions and settings stay; `up` starts again where it stopped. With the last session, the daemon and its start at logon go too. |
+| `jumelle isolate [--yes\|--undo]` | Closes WSL's access to the Windows drives and programs in one distribution (`/etc/wsl.conf`, the previous file is kept), restarts it, and reports what is still open. Without `--yes` it only shows. Exit code `0` nothing open, `1` something is, `2` error. |
 | `jumelle sync [WINDOWS] [LINUX]` | One pass. Exit code `0` in sync, `1` conflicts, skipped paths or changes held by the mass-change guard, `2` error (including a [tree identity](#agreed-state-trash-and-conflicts) mismatch). |
 | `jumelle run [SESSION]` | Keeps the pair in sync in the foreground (the same engine as `watch` and the daemon) until Ctrl+C, then runs a **final flush**: exit code `0` converged, `1` paths remain unpublished, `2` error. `--stop-on-eof` also stops it when its standard input ends (for a launcher that owns it). Refuses a pair the daemon runs unless `--take-over` ([details](#-run-in-the-background)). |
-| `jumelle watch` | `jumelle run` under its 0.3 name, with the folders as arguments. Follows changes on both sides with native notifications (inotify, `ReadDirectoryChangesExW`), scanning only the folders that changed. A full scan runs at start, after lost events and every 5 minutes. Reconnects with backoff if WSL restarts. Falls back to a full pass every `--interval 2s` if notifications are unavailable (or with `--poll`). Tune with `--debounce 100ms`, `--max-delay 1s`, `--rescan 5m` or a `[watch]` table. |
+| `jumelle watch` | `jumelle run` under its 0.3 name, with the folders as arguments. Follows changes on both sides with native notifications (inotify, `ReadDirectoryChangesExW`), scanning only the folders that changed. A full scan runs at start, after lost events and every 5 minutes. Reconnects with backoff if WSL restarts. Falls back to a full pass every `--interval 2s` if notifications are unavailable (or with `--poll`). A few finished changes are copied at once; many at once are batched. Tune with `--debounce 100ms`, `--max-delay 1s`, `--rescan 5m` or a `[watch]` table. |
 | `jumelle init [WINDOWS] [LINUX]` | Writes a commented `jumelle.toml`. |
 | `jumelle install-peer` | Copies `jumelle-peer` into WSL (`~/.local/bin` by default) and checks its version. |
 | `jumelle doctor` | Checks WSL, the peer version (an older protocol fails with the `install-peer` hint), both folders and runs a dry-run sync. |
@@ -214,8 +314,17 @@ pair take only the folder flags, `--config`, `--distro` and `--json`, plus: `--s
 
 ## ⚙️ Configuration
 
-Settings are read from `jumelle.toml` in the current folder (or `--config FILE`);
-command-line flags win. Every key is optional. Relative paths are relative to the file.
+Every setting has a default, so you can skip this section. The same keys work in both
+places:
+
+- **With `jumelle up`**: `%LOCALAPPDATA%\jumelle\sessions\<name>.toml`, applied by the next
+  `jumelle up` ([what people change most](#change-the-settings)). If the project has its own
+  `jumelle.toml`, `up` asks you to confirm the WSL folder it names (it prints the command),
+  then works from a copy in that place: later changes of the project's file are not
+  followed, and its `store-dir` and `mass-delete` are left out. Read such a file first when the project is not yours.
+- **By hand** (`sync`, `watch`, `run`...): `jumelle.toml` in the current folder, or
+  `--config FILE`; `jumelle init` writes a commented one. Command-line flags win. Relative
+  paths are relative to the file.
 
 ```toml
 windows = 'C:\work\app'
@@ -248,7 +357,8 @@ ignore = ["node_modules/", "target/", ".venv/", "*.tmp"]
 
 [watch]
 events = true                         # false: poll every `interval` instead
-debounce = "100ms"                    # quiet time after the last change
+instant = true                        # false: every change waits for `debounce`
+debounce = "100ms"                    # quiet time before syncing many changes at once
 max-delay = "1s"                      # longest wait after the first change of a burst
 rescan = "5m"                         # full scan this often; "never" to disable
 interval = "2s"                       # poll interval without events
@@ -269,7 +379,24 @@ heartbeat = "5s"                      # status.json rewritten at least this ofte
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
 defaults, except `windows`, `linux`, `distro`, `ignore` and the commented `[limits]`
 example: by default nothing is limited. `store-dir` has no default:
-without it, the Windows side's `.jumelle` stays in the folder.
+without it, the Windows side's `.jumelle` stays in the folder. The file `jumelle up` writes
+sets two of them: `store-dir` (outside the project) and `ignore` (`node_modules/`,
+`target/`, `dist/`, `build/`, `.next/`, `.venv/`, `venv/`, `__pycache__/`, `*.tmp`).
+
+### When a change is copied (`[watch]`)
+
+With `instant = true`, a few finished changes are copied at once. Jumelle still waits for
+`debounce` without a change (at most `max-delay`) when acting at once would do harm:
+
+- a file still being written (on Windows, which does not say when a file is closed: an
+  empty one or one of 1 MiB or more);
+- more than 32 paths at once (a branch switch), or more than 8 deletions within a second, so
+  that the [mass-change guard](#agreed-state-trash-and-conflicts) sees them together;
+- a folder that never rests: it alone slows down, the others stay quick.
+
+A Windows program that writes a small file in several steps, pausing in between, can have an
+intermediate version copied; the final one follows. `instant = false` makes every change
+wait for `debounce`.
 
 ### Exclusions
 
@@ -360,14 +487,15 @@ profile; a relative path is relative to the config file. The WSL side keeps its 
 ### Many repositories in one folder
 
 To sync a folder such as `C:\Docs` that holds many git repositories, without a Jumelle
-folder in any of them:
+folder in any of them, sync that folder, as one pair:
 
-```toml
-windows = 'C:\Docs'
-linux = "~/docs"
-store-dir = "~/.jumelle-stores"
-ignore = ["node_modules/", "target/", ".venv/"]
+```powershell
+jumelle up C:\Docs
 ```
+
+A repository inside it is then synced as part of it (`C:\Docs\app` is `~/Docs/app`), and
+`jumelle up` in one of them says so instead of syncing it twice. New repositories are
+picked up as they appear.
 
 - **`.git` is never synced**, in any repository, at any depth: the WSL copy is the working
   trees only, so `git` does not work there and commits happen on Windows. `git status` on
@@ -375,7 +503,7 @@ ignore = ["node_modules/", "target/", ".venv/"]
 - **The repositories' `.gitignore` files are not used.** Exclusions come only from
   `ignore`, `--ignore` and `.jumelleignore` at the top of the synced folder (gitignore
   syntax): list build outputs and dependencies there, or they are synced.
-- With `store-dir`, nothing of Jumelle is written in `C:\Docs` (a file being received
+- Nothing of Jumelle is written in `C:\Docs` (`up` sets `store-dir`; a file being received
   appears for a moment under a `.jumelle-tmp-` name next to its final place), so the
   repositories need no `.gitignore` entry.
 
@@ -572,7 +700,9 @@ windows  2026-12-13 18:02:11    3.1 KiB  conflicts/20261213T180211Z-91c0/src/lib
 2 version(s). Restore one: jumelle restore <ID> [--side windows|wsl] [--to NEW-PATH]
 ```
 
-Then restore by ID, or by path for its newest version:
+A project that `jumelle up` keeps in sync must be stopped first, and its settings file
+named: see [Everyday use](#-everyday-use). Then restore by ID, or by path for its newest
+version:
 
 ```powershell
 jumelle restore trash/20261214T101500Z-3f2a/src/main.rs
@@ -621,7 +751,9 @@ status file: C:\Users\me\AppData\Local\jumelle\state\0f3a….status.json
 ## 🌙 Run in the background
 
 `jumelle run` keeps a pair in sync for as long as it runs. The **daemon** does the same
-for every registered session, in the background, until you stop it or log off:
+for every registered session, in the background, until you stop it or log off.
+[`jumelle up`](#-quick-start) sets all of it up; by hand, with a `jumelle.toml` of your
+own:
 
 ```powershell
 cd C:\work\app; jumelle session add app       # a name for .\jumelle.toml (both folders set)
@@ -645,9 +777,9 @@ jumelle daemon stop                             # final flush of each session; e
   run ends.
 - A lost WSL connection is retried with backoff; a session that crashes is restarted;
   both show in `jumelle status` and the log.
-- Jumelle installs no autostart. To start the daemon at logon, put a shortcut to
-  `jumelle.exe daemon start` in `shell:startup` (or use a per-user Run key or scheduled
-  task); starting it twice does nothing.
+- `jumelle up` also starts the daemon at each logon, without a window (`jumelle down` of
+  the last session, or Task Manager's "Startup apps", turns that off; `session add` and
+  `daemon start` alone do not turn it on). WSL then starts at logon too.
 
 ### Modes
 
@@ -671,6 +803,20 @@ Details, JSON outputs and the daemon's replies:
 
 ## 📊 Performance
 
+**While it runs** (0.4): from a write on one side to the new content on the other. Medians
+of two alternated runs in a tree of 40 000 files, `durable` mode, WSL folder on ext4
+([docs/measurements](docs/measurements/2026-12-22-edit-latency.md)):
+
+| Scenario | Before | 0.4 |
+|---|---:|---:|
+| edit a file on Windows, see it in WSL | 214 ms | **43 ms** |
+| edit a file in WSL, see it on Windows | 238 ms | **33 ms** |
+| delete a file, either way | 192–206 ms | **22–26 ms** |
+| edit a file while a log is written next to it, either way | 741–813 ms | **35–52 ms** |
+
+On a busy disk an edit can take 70 to 150 ms: what is left is mostly disk flushes.
+
+**One pass** (`jumelle sync`).
 Medians of 3 runs on a laptop (i7-1355U, Windows 11 with Defender on, WSL 2, NVMe),
 2 000 × 4 KiB files or one 256 MiB file, `durable` mode, stdio transport, including the
 `wsl.exe` start. The full tables, with canaries, are in

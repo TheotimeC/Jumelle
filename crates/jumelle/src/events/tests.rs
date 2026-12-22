@@ -2,7 +2,14 @@
 //! on NTFS). Events are asynchronous: every wait has a generous bound.
 
 use super::*;
-use crate::{scan::matcher, scope::Pending, tree::Tree};
+use crate::{
+    Durability,
+    publish::{Incoming, Publisher},
+    scan::matcher,
+    scope::Pending,
+    tempo::Timing,
+    tree::Tree,
+};
 use std::{
     fs,
     time::{Duration, Instant},
@@ -61,6 +68,102 @@ fn modified_and_deleted_files_are_seen() {
     dirty.take();
     fs::remove_file(tmp.path().join("g")).unwrap();
     until(&dirty, |p| shallow(p, ""));
+}
+
+const TIMING: Timing = Timing {
+    quick: Duration::from_millis(5),
+    settle: Duration::from_secs(600),
+    max_delay: Duration::from_secs(1200),
+};
+
+/// Waits until what is pending is worth acting on at once, or not.
+fn until_quick(dirty: &Dirty, quick: bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = Instant::now();
+        let ready = dirty.ready(&TIMING, now, |_, _| Duration::ZERO);
+        if ready.is_some_and(|t| (t < now + Duration::from_secs(60)) == quick) {
+            return;
+        }
+        assert!(now < deadline, "not as quick as expected ({quick})");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Lets the events of what was just done arrive.
+fn events_arrive() {
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+#[test]
+fn a_finished_save_is_acted_on_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("f"), b"one").unwrap();
+    let (dirty, _source) = watch(tmp.path(), &[]);
+    // In place, as a new file, through a temporary file, and a deletion.
+    fs::write(tmp.path().join("f"), b"two, longer").unwrap();
+    until_quick(&dirty, true);
+    dirty.take();
+    fs::write(tmp.path().join("g"), b"new").unwrap();
+    until_quick(&dirty, true);
+    dirty.take();
+    fs::write(tmp.path().join("f.tmp"), b"three").unwrap();
+    events_arrive();
+    dirty.take();
+    fs::rename(tmp.path().join("f.tmp"), tmp.path().join("f")).unwrap();
+    until_quick(&dirty, true);
+    dirty.take();
+    fs::remove_file(tmp.path().join("g")).unwrap();
+    until_quick(&dirty, true);
+}
+
+#[test]
+fn a_file_still_being_written_is_not_hurried() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let (dirty, _source) = watch(tmp.path(), &[]);
+    // Linux tells when it is closed; Windows does not, so only a large file waits there.
+    let mut file = fs::File::create(tmp.path().join("big")).unwrap();
+    file.write_all(&vec![7u8; 2 << 20]).unwrap();
+    file.flush().unwrap();
+    events_arrive();
+    until_quick(&dirty, false);
+    drop(file);
+    if cfg!(target_os = "linux") {
+        until_quick(&dirty, true);
+    }
+}
+
+#[test]
+fn what_jumelle_publishes_is_a_hint_but_not_an_urgent_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = Tree::open(tmp.path()).unwrap();
+    fs::create_dir(tmp.path().join(".jumelle")).unwrap();
+    fs::write(tmp.path().join("f"), b"old").unwrap();
+    let (dirty, _source) = watch(tmp.path(), &[]);
+    // As a round replaces a file: the old version moves to a store, the new one appears.
+    fs::rename(tmp.path().join("f"), tmp.path().join(".jumelle/f")).unwrap();
+    for durability in [Durability::Durable, Durability::Fast] {
+        let name = format!(
+            "f{}",
+            if durability == Durability::Fast {
+                "2"
+            } else {
+                ""
+            }
+        );
+        let mut file = Incoming::begin(tree.root(), &name).unwrap();
+        file.write_all(b"new content").unwrap();
+        let mut publisher = Publisher::new(durability);
+        let mut done = publisher.commit(0, file);
+        done.extend(publisher.flush());
+        assert!(done.iter().all(|(_, r)| r.is_ok()));
+    }
+    events_arrive();
+    until_quick(&dirty, false);
+    // Someone else's write to the same file is.
+    fs::write(tmp.path().join("f"), b"edited").unwrap();
+    until_quick(&dirty, true);
 }
 
 #[test]

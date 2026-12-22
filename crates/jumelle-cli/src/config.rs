@@ -380,6 +380,8 @@ struct StatusConfig {
 struct WatchConfig {
     /// Use change notifications (default true).
     events: Option<bool>,
+    /// Sync a few finished changes at once, without waiting for `debounce` (default true).
+    instant: Option<bool>,
     debounce: Option<String>,
     max_delay: Option<String>,
     rescan: Option<String>,
@@ -418,6 +420,70 @@ fn load(path: &Path) -> io::Result<Config> {
             format!("{}: {}", path.display(), e.to_string().trim()),
         )
     })
+}
+
+/// Whether `value`, between single quotes, is one plain argument in a command shown for
+/// the user to paste, in PowerShell and in cmd: a quote or an `&` from a downloaded
+/// project would end the argument and start a command of its own.
+pub(crate) fn pasteable(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c.is_alphanumeric() || " ._-/~+@".contains(c))
+}
+
+/// What `jumelle up` takes over from a project's own config: how to sync, not where, with
+/// what, or with which safety nets. Not `store-dir` (where replaced files are written) nor
+/// `mass-delete` (the guard), nor a key added later, until it is listed here.
+const TAKEN_OVER: [&str; 15] = [
+    "ignore",
+    "ignore-file",
+    "mode",
+    "direction",
+    "conflicts",
+    "durability",
+    "transport",
+    "hash-cache",
+    "workers",
+    "max-file-size",
+    "max-entries",
+    "idle-timeout",
+    "watch",
+    "status",
+    "limits",
+];
+
+/// The text of a config for `pair` with the harmless settings of the one at `path`, and
+/// the names of those left out.
+pub(crate) fn text_for_copy(
+    path: &Path,
+    pair: &FolderPair,
+    store: Option<&str>,
+) -> io::Result<(String, Vec<String>)> {
+    let text = std::fs::read_to_string(path)?;
+    let mut table: toml::Table =
+        toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let pair_keys = [
+        ("windows", pair.windows_root.display().to_string()),
+        ("linux", pair.linux_root.clone()),
+        ("distro", pair.distribution.clone()),
+        ("peer", pair.peer.clone()),
+    ];
+    let mut left_out = Vec::new();
+    table.retain(|key, _| {
+        let keep = TAKEN_OVER.contains(&key);
+        if !keep && pair_keys.iter().all(|(k, _)| *k != key) {
+            left_out.push(key.to_owned());
+        }
+        keep
+    });
+    let store = store.map(|s| ("store-dir", s.to_owned()));
+    for (key, value) in pair_keys.into_iter().chain(store) {
+        if !value.is_empty() {
+            table.insert(key.into(), value.into());
+        }
+    }
+    let text = toml::to_string(&table).map_err(io::Error::other)?;
+    Ok((text, left_out))
 }
 
 pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
@@ -646,6 +712,9 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
     if let Some(events) = w.events {
         watch.events = events;
     }
+    if let Some(instant) = w.instant {
+        watch.instant = instant;
+    }
     if let Some(d) = time(&w.debounce)? {
         watch.debounce = d;
     }
@@ -739,7 +808,7 @@ thread_local! {
 }
 
 /// The user profile, for a leading `~` in `store-dir`.
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
@@ -839,7 +908,7 @@ pub(crate) fn inside_folder(path: &Path, root: &Path) -> Option<String> {
 
 /// The canonical form of `path`, `\\?\` removed. For a path that does not exist (yet),
 /// its nearest existing ancestor canonicalized, with the rest appended.
-fn canonical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
     let path = std::path::absolute(path).ok()?;
     let mut missing = Vec::new();
     let mut at = path.as_path();
@@ -928,7 +997,7 @@ pub fn parse_rescan(text: &str) -> Result<Option<Duration>, String> {
 }
 
 /// A TOML basic string holding `text`.
-fn toml_string(text: &str) -> String {
+pub(crate) fn toml_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -1061,7 +1130,8 @@ ignore = [
 # `jumelle watch` reacts to file changes on both sides. Uncomment to tune.
 # [watch]
 # events = true                          # false: timed full rounds only (see interval)
-# debounce = "100ms"                     # quiet time after the last change before syncing
+# instant = true                         # false: every change waits for debounce
+# debounce = "100ms"                     # quiet time before syncing many changes at once
 # max-delay = "1s"                       # ... but never wait longer than this
 # rescan = "5m"                          # safety-net full scan; "never" disables
 # interval = "2s"                        # time between rounds when events are off
@@ -1463,12 +1533,14 @@ pub(crate) mod tests {
             .replace("{linux}", &toml_string("~/x"))
             .replace("# [watch]", "[watch]")
             .replace("# events = true", "events = true")
+            .replace("# instant", "instant")
             .replace("# debounce", "debounce")
             .replace("# max-delay", "max-delay")
             .replace("# rescan", "rescan")
             .replace("# interval", "interval");
         let c: Config = toml::from_str(&text).unwrap();
         assert_eq!(c.watch.events, Some(true));
+        assert_eq!(c.watch.instant, Some(true));
         assert_eq!(c.watch.debounce.as_deref(), Some("100ms"));
         assert_eq!(parse_rescan("never").unwrap(), None);
         assert_eq!(parse_rescan("0").unwrap(), None);

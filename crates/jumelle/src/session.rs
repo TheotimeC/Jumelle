@@ -1184,13 +1184,17 @@ impl Session {
         // A conflict found with a cached hash is confirmed with a fresh one next time.
         self.forget(&actions.conflicts);
 
+        let entries = match &self.store {
+            Some(_) => journal::changes(agreed, &actions, &failed),
+            None => Vec::new(),
+        };
+        // Updated in place: copying the state of a large tree takes longer than a round.
         let next = Saved {
-            agreed: next_agreed(&inputs, &actions, &failed),
+            agreed: next_agreed(saved.take().map(|s| s.agreed), &actions, &failed),
             windows_id,
             wsl_id,
         };
         if let Some(store) = &mut self.store {
-            let entries = journal::changes(agreed, &actions, &failed);
             // If this fails, the intent and the progress stay on disk: the next session
             // recovers from them (safe, only less informed), and this one writes a
             // snapshot at its next write.

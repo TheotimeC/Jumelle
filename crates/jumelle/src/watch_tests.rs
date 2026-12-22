@@ -286,6 +286,38 @@ fn an_idle_watch_does_no_work() {
 }
 
 #[test]
+fn a_single_change_does_not_wait_for_the_debounce() {
+    let mut options = fast();
+    options.debounce = Duration::from_secs(20);
+    options.max_delay = Duration::from_secs(60);
+    let h = Harness::start(options.clone());
+    h.settle();
+    let quick = Duration::from_secs(10);
+    for i in 0..3 {
+        Harness::write(&h.local, "a/w.txt", format!("windows {i}").as_bytes());
+        let (cause, targeted, latency) = h.copied("a/w.txt");
+        assert!(cause == RoundCause::Changes && targeted);
+        assert!(latency.is_some_and(|l| l < quick), "{latency:?}");
+        Harness::write(&h.remote, "b/l.txt", format!("wsl {i}").as_bytes());
+        let (_, _, latency) = h.copied("b/l.txt");
+        assert!(latency.is_some_and(|l| l < quick), "{latency:?}");
+    }
+    h.finish();
+    // Unless asked to.
+    options.instant = false;
+    options.debounce = Duration::from_millis(600);
+    let h = Harness::start(options);
+    h.settle();
+    Harness::write(&h.local, "w.txt", b"windows");
+    let (_, _, latency) = h.copied("w.txt");
+    assert!(
+        latency.is_some_and(|l| l >= Duration::from_millis(600)),
+        "{latency:?}"
+    );
+    h.finish();
+}
+
+#[test]
 fn a_burst_of_changes_is_batched_and_a_new_tree_arrives_whole() {
     let h = Harness::start(fast());
     h.settle();

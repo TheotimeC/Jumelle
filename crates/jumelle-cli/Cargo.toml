@@ -10,10 +10,16 @@ repository = "https://github.com/TheotimeC/Jumelle"
 readme = "../../README.md"
 keywords = ["wsl", "sync", "windows", "cli"]
 categories = ["command-line-utilities", "filesystem"]
+default-run = "jumelle"
 
 [[bin]]
 name = "jumelle"
 path = "src/main.rs"
+
+# What Windows starts at logon: `jumelle daemon start` without a console window.
+[[bin]]
+name = "jumelle-background"
+path = "src/background.rs"
 
 [dependencies]
 jumelle = { path = "../jumelle" }

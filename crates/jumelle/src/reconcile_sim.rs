@@ -116,7 +116,7 @@ use crate::{
     reconcile::Entry,
     reconcile::{
         Actions, Agreed, Displace, Inputs, MassDelete, Move, Policy, SideView, Store, next_agreed,
-        reconcile, released_folders,
+        reconcile, reconcile_whole, released_folders,
     },
     scan::Manifest,
     scope::{Pending, Scope},
@@ -1306,6 +1306,11 @@ impl World {
             allow_mass_delete: round.allow,
         };
         let mut actions = reconcile(&inputs);
+        assert_eq!(
+            actions,
+            reconcile_whole(&inputs),
+            "a targeted round went over too little"
+        );
         // Settings files come from Windows (SPEC §9, ADR 0007): whatever the rule, mode
         // or round, no action writes a protected path on Windows.
         count(&stats.protected_checked, 1);
@@ -1685,7 +1690,7 @@ impl World {
             // Reported as the controller does (a released folder only this once).
             actions.skipped.extend(reported);
             let entries = journal::changes(agreed.as_ref(), &actions, &failed);
-            let n = next_agreed(&inputs, &actions, &failed);
+            let n = next_agreed(inputs.agreed.cloned(), &actions, &failed);
             let mut check = agreed.clone().unwrap_or_default();
             journal::apply(&mut check, &entries);
             if check != n {

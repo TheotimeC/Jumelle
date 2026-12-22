@@ -93,6 +93,7 @@ mod settle;
 mod state;
 pub mod status;
 mod store;
+mod tempo;
 mod trace;
 mod transfer;
 mod transport;

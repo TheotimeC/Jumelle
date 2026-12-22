@@ -34,8 +34,8 @@ events (§12.3, ADR 0018): `status.json` per pair with a heartbeat, optional rot
 the foreground with a final flush, the per-user daemon hosting registered sessions over the
 named pipe of ADR 0019, direction modes and triggers (§4.1) decided in the core, and the
 same commands through the daemon or, when nothing owns the pair, run alone (a foreground
-`jumelle run` cannot be steered). Not yet implemented: autostart at logon
-(documented manual options). The remaining guarantees and milestones below are design
+`jumelle run` cannot be steered). One-command setup, autostart at logon and isolation of a
+WSL distribution (§12.1, ADR 0024). The remaining guarantees and milestones below are design
 targets. This
 document is the source of truth for scope, guarantees and architecture. When code and
 spec disagree, fix one of them in the same change and say which in the commit message.
@@ -279,8 +279,9 @@ Jumelle (controller)                            Jumelle peer
 
 Rules:
 - **One daemon per Windows user**, running as that user, no admin, no Windows service.
-  Optional autostart at logon through a per-user mechanism (not built; documented manual
-  options: a shortcut in `shell:startup`, a `HKCU` Run value, a per-user scheduled task).
+  Autostart at logon through a value of the user's `Run` key (ADR 0024): written by
+  `jumelle up`, removed by the `jumelle down` of the last session. It names
+  `jumelle-background.exe`, which runs `jumelle daemon start` without a console window.
 - The CLI talks to the daemon over a **named pipe** whose ACL grants access to the current
   user only (`\\.\pipe\jumelle-<user SID>`). Commands (`status`, `flush`, `mode`,
   `resolve`…) go through the daemon when it runs.
@@ -470,8 +471,22 @@ Hints are never the source of truth; they only say where to look first.
   round can only do what a full round would have done (checked by simulation). The
   controller refuses a peer manifest entry outside the scope. The hash cache keeps entries
   outside the scope.
-- **Batching.** A round starts `debounce` (100 ms) after the last hint, or `max_delay` (1 s)
-  after the first one. Latency from a write to the copy is about 150 ms measured.
+- **When a round starts** (ADR 0025). A few *finished* changes start a round at once:
+  a file closed after writing (Linux says so: `IN_CLOSE_WRITE`), a rename into place, a
+  deletion; on Windows, which does not say so, a file under 1 MiB that is not empty, 8 ms
+  after the last notification of its folder. Everything else waits `debounce` (100 ms)
+  after the last hint, at most `max_delay` (1 s) after the first: a file still being
+  written (it holds back its own folder only), more than 32 changed paths or more than 8
+  deletions within a second (the mass-change guard and move detection must see them
+  together), and Jumelle's own publications, told by their temporary name on Windows and
+  by the `#inode` name of a file without one and the lone `IN_CREATE` of its link on Linux. A folder that starts more than 20 rounds in
+  a row without resting 100 ms gets a growing quiet time, up to `debounce`; the others
+  stay quick. This only chooses *when* to look: a round re-reads both sides whatever
+  started it. `instant = false` makes every change wait for `debounce`. Latency:
+  [docs/measurements/2026-12-22-edit-latency.md](docs/measurements/2026-12-22-edit-latency.md).
+- **Cost.** A targeted round reads the agreed state and the hash cache of its scope only,
+  so it takes the same time in a large tree (checked against the whole computation at
+  every round of the simulation).
 - **Recovery.** A full scan runs at startup and after every reconnection; when a source
   reports lost events (inotify queue overflow, directory-changes buffer overflow), at most
   once per `min_full_gap` (5 s); every `rescan` (5 min) whatever the hints said; and when
@@ -482,13 +497,13 @@ Hints are never the source of truth; they only say where to look first.
   a stop and waiting commands are read before every round, even when rounds are due back
   to back.
 - **Transient failures** (`Changed`, `Io`, `Exists`) are retried with growing delays
-  (1 s to 60 s) without waiting for a new event.
+  (0.1 s to 60 s) without waiting for a new event.
 - **Idle.** No timers other than the rescan, the retry and the peer's keepalive (a quarter
   of `idle_timeout`). The controller listens to the peer on a thread that is stopped by a
   `Ping`/`PONG` exchange before the next round.
 - **Hostile peer.** Hints are validated by the same path parser, bounded, and can only
-  cause scans of directories the peer could legitimately change, at most once per
-  `max_delay`. Keepalives and hints prove the peer alive, not that it makes progress:
+  cause scans of directories the peer could legitimately change, one round at a time and
+  ever slower for the same folder. Keepalives and hints prove the peer alive, not that it makes progress:
   while the controller waits for an answer (a reply, a manifest, the `PONG`), they may
   put it off for 15 × `idle_timeout` at most (30 min by default; never with
   `idle-timeout = "none"`), then the round fails. A first scan of a very large tree that
@@ -710,12 +725,18 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
   `enabled=false` and `[automount]` `enabled=false`, mount no Windows drive from
   `/etc/fstab` (or set `[automount]` `mountFsTab=false`), then `wsl --terminate <distro>`;
   keep the agent from root there, or run the agent in a container with neither interop
-  nor Windows mounts. `wsl.conf` binds nobody who can become root: root can edit it, or
+  nor Windows mounts. `jumelle isolate` (ADR 0024) makes these edits, keeps the previous
+  file, restarts the distribution and reports what is still open. `wsl.conf` binds nobody who can become root: root can edit it, or
   mount a drive with `drvfs` whatever it says. So can a member of `sudo`, `wheel`,
   `admin` or `root`, and the container, VM and disk groups (`docker`, `lxd`, `incus`,
   `incus-admin`, `libvirt`, `disk`) and Docker's socket are root-equivalent (with Docker
   Desktop the socket can also mount the Windows drives into a container): the agent's
-  user must be none of these.
+  user must be none of these. Docker Desktop also mounts the Windows files its containers
+  use under `/mnt/wsl/docker-desktop-bind-mounts`, which every distribution sees whatever
+  its `wsl.conf` says: only removing those containers closes them. The `WSLInterop`
+  registration is shared by the whole WSL VM: it shows in an isolated distribution while
+  another one has interop on, but Windows programs do not start there (its processes get
+  no interop socket), which is how `doctor` and `isolate` tell the two apart.
   `jumelle doctor` reads `/etc/wsl.conf`, the `WSLInterop` registration, `/proc/mounts`,
   `/etc/fstab`, the default user's `id` and whether it may write to
   `/var/run/docker.sock` inside the distribution (system files and a permission test
@@ -874,6 +895,9 @@ and `restore`. The WSL folder is explicit. The Windows root defaults to the curr
 directory when neither a Windows argument nor the config supplies it (ADR 0014).
 
 ```
+Jumelle up [<folder>] [--wsl <path>]       one-command background sync (ADR 0024)
+Jumelle down [<session>|<folder>]          the end of it
+Jumelle isolate [--yes|--undo]             no Windows drives or programs in a distribution
 Jumelle init <alpha> <beta> --transport <spec> [--config jumelle.toml]
 Jumelle run [<session>] [--take-over]      foreground session (continuous)
 Jumelle daemon start|stop|status           per-user background controller (§5.4)
@@ -890,6 +914,21 @@ Jumelle peer --root <path> [--staging <path>]   (run by the transport on Linux)
 
 Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 
+> As built (ADR 0024): `jumelle up` only composes the pieces below (peer install, config,
+> registry, daemon) and holds no sync decision. The config it writes is outside the synced
+> folder, in `%LOCALAPPDATA%\jumelle\sessions\<name>.toml`, and is never overwritten. It
+> refuses, before changing anything, a drive root, a folder that is or holds the user
+> profile, Windows or Jumelle's files, a share, a WSL folder that is or holds the home
+> folder or is on a Windows drive, a non-empty WSL folder the user did not name, and a
+> folder inside or around another session's, on either side: the same file under two
+> agreed states would make each session undo the other's work (paths compared with links
+> resolved). A `jumelle.toml` found in the folder may have come with a downloaded project:
+> its WSL folder, and its distribution and peer if it sets them, must be named on the
+> command line before anything is run or copied; `up` then works from a copy in its own
+> folder, so a later change of the project's file changes nothing. The copy takes only
+> listed settings: neither `store-dir` nor `mass-delete`. A file that does not answer as a `jumelle-peer` is
+> never replaced by the install. `session add` stays the way to register any other layout.
+>
 > Implemented today: `sync`, `watch`, `init`, `install-peer`, `doctor`, `restore`, and
 > `jumelle status [--json]` (ADR 0018), which reads the pair's `status.json` without the
 > daemon (no lock, no peer); exit code 0 synced, 1 syncing, pending, conflict or offline,
@@ -1122,13 +1161,12 @@ All layers are required before a release.
 | 1 | Default conflict policy | `alpha-wins` (simplest: automatic, loser kept); per-path rules, `beta-wins` and `freeze` available | §4.3 |
 | 2 | Background process or foreground only | **Both**: `jumelle run` (foreground) and a per-user daemon, same engine, one owner per session | §5.4 |
 | 3 | Exclusion syntax | **gitignore**, full semantics, `.jumelleignore` + config; project `.gitignore` opt-in | §7.3 |
+| 6 | Autostart of the daemon at logon | **`Run` key of the user**, set by `jumelle up`, removed by the last `jumelle down`; no window, no admin, visible in Task Manager | §5.4, ADR 0024 |
 | 5 | Library API | **None: CLI only.** Every crate is internal (`publish = false`); there is no Rust API to keep stable. The stable interfaces are the `jumelle` CLI (exit codes, `--json`), `jumelle.toml`, `status.json` and `events.jsonl`; changing one needs an ADR. (Supersedes the public library of ADR 0003; the transports it chose, WSL stdio and authenticated loopback TCP, stay as `--transport`.) | AGENTS.md, ADR 0003 |
 
 ### 17.2 Open
 
 4. Windows ARM64 and Linux arm64 in v1?
-6. Autostart of the daemon at logon: per-user scheduled task, Run key, or documented only?
-   (For now documented only, ADR 0020.)
 
 ---
 
