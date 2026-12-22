@@ -165,3 +165,78 @@ fn watch_follows_changes_through_real_wsl_both_ways() -> io::Result<()> {
     result?;
     ended
 }
+
+/// `[limits]` (ADR 0023) against a real peer: they reach it and it says so; a round paced
+/// to many times the idle timeout never trips the watchdog; and a peer that never sees its
+/// limits (as a 0.3 peer ignores them) gets the one-time warning, the copies still paced.
+#[test]
+#[ignore = "requires Ubuntu WSL and JUMELLE_TEST_PEER pointing to the built Linux binary"]
+fn limits_reach_a_real_peer_and_an_older_one_is_named() -> io::Result<()> {
+    use jumelle::{Limits, Priority, SyncOptions};
+    use std::time::{Duration, Instant};
+    let distro = std::env::var("JUMELLE_TEST_DISTRO").unwrap_or_else(|_| "Ubuntu".into());
+    let wsl = |script: &str| -> io::Result<String> {
+        let out = Command::new("wsl.exe")
+            .args(["-d", &distro, "--exec", "sh", "-c", script])
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let peer = std::env::var("JUMELLE_TEST_PEER").map_err(io::Error::other)?;
+    let root = wsl("mktemp -d /tmp/jumelle-limits-XXXXXXXX")?
+        .trim()
+        .to_owned();
+    let old = format!("{root}-old-peer");
+    let local = tempfile::tempdir()?;
+    let result = (|| -> io::Result<()> {
+        wsl(&format!(
+            "printf '#!/bin/sh\\nunset JUMELLE_PEER_LIMITS\\nexec {peer} \"$@\"\\n' > {old} \
+             && chmod 755 {old} && head -c 6291456 /dev/urandom > {root}/l.bin"
+        ))?;
+        let data: Vec<u8> = (0..6usize << 20).map(|n| (n * 31 % 251) as u8).collect();
+        std::fs::write(local.path().join("w.bin"), &data)?;
+        let options = SyncOptions::default()
+            .idle_timeout(Some(Duration::from_secs(3)))
+            .limits(Limits {
+                cpu: Some(0.5),
+                max_rate: Some(1 << 20),
+                priority: Priority::Low,
+            });
+        let pair = FolderPair {
+            windows_root: local.path().into(),
+            distribution: distro.clone(),
+            linux_root: root.clone(),
+            peer: peer.clone(),
+        };
+        let mut session = pair.connect(Transport::WslStdio, options.clone())?;
+        let started = Instant::now();
+        let report = session.sync()?;
+        let took = started.elapsed();
+        assert_eq!((report.to_windows, report.to_wsl), (1, 1), "{report}");
+        // Windows hashes 6 MiB and copies 12 MiB at 1 MiB/s: about 17 s, idle timeout 3 s.
+        assert!(took >= Duration::from_secs(12), "took {took:?}");
+        assert_eq!(
+            session.limits_warning(),
+            None,
+            "the peer said it applies them"
+        );
+        drop(session);
+        assert_eq!(std::fs::read(local.path().join("w.bin"))?, data);
+        let older = FolderPair {
+            peer: old.clone(),
+            ..pair
+        };
+        let mut session = older.connect(Transport::WslStdio, options)?;
+        session.sync()?;
+        let warning = session.limits_warning().expect("a warning");
+        assert!(warning.contains("jumelle install-peer"), "{warning}");
+        assert_eq!(session.limits_warning(), None, "once");
+        Ok(())
+    })();
+    let _ = wsl(&format!("rm -rf -- {root} {old}"));
+    result
+}
