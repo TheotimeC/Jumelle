@@ -933,3 +933,94 @@ fn daemon_start_warns_about_a_daemon_of_another_version() {
     };
     assert!(other_version_warning(&other_protocol).is_some());
 }
+
+/// With `store-dir`, a daemon session of an emptied Windows folder refuses its rounds
+/// until the files are deleted in WSL as the refusal says, then goes on (ADR 0022).
+#[test]
+fn an_emptied_folder_waits_in_the_daemon_until_wsl_is_emptied_as_told() {
+    let world = World::new();
+    let a = world.config("a", "store-dir = 'stores'");
+    world.register(&[("a", &a)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    let served = Served::start(&host);
+    let mut client = served.client();
+    fs::write(world.windows("a").join("one.txt"), "1").unwrap();
+    let reply = client.request(&flush("a")).unwrap();
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert!(world.wsl("a").join("one.txt").exists());
+    assert!(!world.windows("a").join(".jumelle").exists());
+
+    fs::remove_file(world.windows("a").join("one.txt")).unwrap();
+    let reply = client.request(&flush("a")).unwrap();
+    assert_eq!(reply.exit, ExitClass::Failure, "{reply}");
+    let text = reply.to_string();
+    assert!(text.contains("delete the files in WSL instead"), "{text}");
+    assert!(
+        world.wsl("a").join("one.txt").exists(),
+        "nothing deleted in WSL"
+    );
+
+    // As told. The session reconnects after the failed round (with backoff), and its
+    // next round goes through.
+    fs::remove_file(world.wsl("a").join("one.txt")).unwrap();
+    until("a round that goes through", || {
+        let reply = client.request(&flush("a")).unwrap();
+        let text = reply.to_string();
+        assert!(!text.contains("holds no synced file"), "{text}");
+        reply.exit == ExitClass::Converged
+    });
+    fs::write(world.wsl("a").join("two.txt"), "2").unwrap();
+    let reply = client.request(&flush("a")).unwrap();
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    assert_eq!(fs::read(world.windows("a").join("two.txt")).unwrap(), b"2");
+    host.stop_all();
+}
+
+/// The other remedy for a daemon session, as the refusal words it: `jumelle run <session>
+/// --take-over --reset-state` (a take-over, then a foreground session that resets).
+#[test]
+fn an_emptied_folder_in_the_daemon_comes_back_with_a_take_over_and_reset_state() {
+    let world = World::new();
+    let a = world.config("a", "store-dir = 'stores'");
+    world.register(&[("a", &a)]);
+    let host = world.host_with(connector(&world.state), Duration::from_secs(3));
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    fs::write(world.windows("a").join("one.txt"), "1").unwrap();
+    let reply = daemon.handle(flush("a"), client_info());
+    assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    fs::remove_file(world.windows("a").join("one.txt")).unwrap();
+    let reply = daemon.handle(flush("a"), client_info());
+    let text = reply.to_string();
+    assert!(text.contains("--take-over --reset-state"), "{text}");
+
+    let reply = daemon.handle(
+        Request::TakeOver {
+            session: "a".into(),
+        },
+        client_info(),
+    );
+    assert_ne!(reply.kind, ReplyKind::UnknownSession, "{reply}");
+    let r = config::resolve(&SyncArgs {
+        config: Some(a.clone()),
+        reset_state: true,
+        ..SyncArgs::default()
+    })
+    .unwrap();
+    let mut foreground = local(&world.state, &r, r.options.clone()).unwrap();
+    let report = foreground.sync().unwrap();
+    assert!(report.deleted.is_empty(), "{report}");
+    drop(foreground);
+    assert_eq!(fs::read(world.windows("a").join("one.txt")).unwrap(), b"1");
+    assert!(world.wsl("a").join("one.txt").exists());
+
+    // The daemon takes the pair back and syncs it as usual.
+    running(&host, "a");
+    until("the daemon syncing again", || {
+        daemon.handle(flush("a"), client_info()).exit == ExitClass::Converged
+    });
+    host.stop_all();
+}

@@ -884,6 +884,7 @@ impl Session {
                 self.check_not_emptied(
                     saved.as_ref(),
                     &local.files,
+                    &remote.files,
                     !local.skipped.is_empty(),
                     scope,
                     scan_cfg.ignore.as_ref(),
@@ -1357,10 +1358,13 @@ impl Session {
     /// limited to a scope, the agreed files outside it (left as they are); agreed files
     /// excluded now do not count. Empty folders left behind count as nothing. A scan that
     /// could not read something proceeds (it holds those paths at their agreed state).
+    /// So does a round where WSL holds none of the agreed files either: both sides were
+    /// emptied (the remedy the refusal names), so the round only records it.
     fn check_not_emptied(
         &self,
         saved: Option<&Saved>,
         scanned: &Manifest,
+        wsl: &Manifest,
         unreadable: bool,
         scope: Option<&Scope>,
         ignore: Option<&ignore::gitignore::Gitignore>,
@@ -1374,19 +1378,24 @@ impl Session {
         let synced =
             |path: &&String| !ignore.is_some_and(|gi| crate::scope::is_ignored(gi, path, false));
         let outside = |path: &String| scope.is_some_and(|s| !s.covers(path));
-        let (count, kept) = (saved.agreed.files.keys().filter(synced))
-            .fold((0, 0), |(n, k), p| (n + 1, k + usize::from(outside(p))));
-        if count == 0 || kept > 0 {
+        let (count, kept, in_wsl) =
+            (saved.agreed.files.keys().filter(synced)).fold((0, 0, 0), |(n, k, w), p| {
+                let on_wsl = usize::from(wsl.contains_key(p));
+                (n + 1, k + usize::from(outside(p)), w + on_wsl)
+            });
+        if count == 0 || kept > 0 || in_wsl == 0 {
             return Ok(());
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "the Windows folder {} holds no synced file, but {count} file(s) were in sync \
-                 at the last sync: an emptied folder is not treated as deleting everything, \
-                 and nothing was changed. If you emptied it on purpose, delete the files in \
-                 WSL instead, or run again with --reset-state (a first sync: it copies the WSL \
-                 files back and deletes nothing)",
+                 at the last sync, {in_wsl} of them still in WSL: an emptied folder is not \
+                 treated as deleting everything, and nothing was changed. If you emptied it \
+                 on purpose, delete the files in WSL instead (the next round then records \
+                 that both sides are empty), or run again with --reset-state to copy the WSL \
+                 files back (a first sync, which deletes nothing; for a session the daemon \
+                 runs: `jumelle run <session> --take-over --reset-state`)",
                 self.root.display(),
             ),
         ))

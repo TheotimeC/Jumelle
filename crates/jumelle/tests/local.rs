@@ -3198,6 +3198,68 @@ mod external_store {
         Ok(())
     }
 
+    /// The remedies the refusal of an emptied folder names, followed literally.
+    #[test]
+    fn deleting_the_files_in_wsl_as_told_lets_the_next_syncs_through() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        x.sync()?;
+        // The one synced file deleted on Windows: the folder is emptied.
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        let text = x.error(x.options());
+        assert!(text.contains("delete the files in WSL instead"), "{text}");
+        // Done as told: both sides agree that nothing is left.
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        let r = x.sync()?;
+        assert!(r.deleted.is_empty() && r.copied.is_empty(), "{r:?}");
+        let r = x.sync()?;
+        assert!(r.deleted.is_empty() && r.copied.is_empty(), "{r:?}");
+        // And the pair goes on as usual.
+        p.write(Side::Wsl, "new", b"n");
+        assert_eq!(x.sync()?.to_windows, 1);
+        assert_eq!(listing(&p.local), ["new"]);
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_only_some_files_in_wsl_is_still_refused() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        p.write(Side::Windows, "sub/b", b"b");
+        x.sync()?;
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        fs::remove_dir_all(p.path(Side::Windows, "sub"))?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        let text = x.error(x.options());
+        assert!(text.contains("holds no synced file"), "{text}");
+        assert_eq!(listing(&p.remote), ["sub/b"], "nothing was deleted in WSL");
+        // The rest deleted in WSL too (its folder left): through.
+        fs::remove_file(p.path(Side::Wsl, "sub/b"))?;
+        x.sync()?;
+        assert!(listing(&p.local).is_empty() && listing(&p.remote).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reset_state_as_told_copies_the_wsl_files_back() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        p.write(Side::Windows, "sub/b", b"b");
+        x.sync()?;
+        fs::remove_file(p.path(Side::Windows, "a"))?;
+        fs::remove_dir_all(p.path(Side::Windows, "sub"))?;
+        let text = x.error(x.options());
+        assert!(text.contains("run again with --reset-state"), "{text}");
+        let r = x.p.sync(x.options().reset_state(true))?;
+        assert!(r.deleted.is_empty(), "{r:?}");
+        assert_eq!(listing(&p.local), ["a", "sub/b"]);
+        assert_eq!(x.sync()?.copied.len(), 0);
+        Ok(())
+    }
+
     #[test]
     fn a_renamed_folder_finds_its_store_after_one_rename() -> io::Result<()> {
         let x = Ext::new();

@@ -207,25 +207,34 @@ linux = '/x'
 
     impl Forgotten {
         fn new() -> Self {
+            Self::with("", true)
+        }
+
+        /// With `extra` in the config (`store-dir`...), and `--reset-state` or not.
+        fn with(extra: &str, reset: bool) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             for dir in ["w", "l", "state"] {
                 std::fs::create_dir(tmp.path().join(dir)).unwrap();
             }
             let toml = tmp.path().join("jumelle.toml");
             let windows = tmp.path().join("w").display().to_string();
-            std::fs::write(&toml, format!("windows = '{windows}'\nlinux = '/x'\n")).unwrap();
-            let mut r = config::resolve(&SyncArgs {
+            std::fs::write(
+                &toml,
+                format!("windows = '{windows}'\nlinux = '/x'\n{extra}\n"),
+            )
+            .unwrap();
+            let r = config::resolve(&SyncArgs {
                 config: Some(toml),
                 ..SyncArgs::default()
             })
             .unwrap();
-            r.options = r.options.clone().reset_state(true);
-            let pair = Self { tmp, r };
+            let mut pair = Self { tmp, r };
             std::fs::write(pair.dir("w").join("f"), "kept").unwrap();
-            let options = pair.local(jumelle::SyncOptions::default());
+            let options = pair.local(pair.r.options.clone());
             pair.peer(options).unwrap().sync().unwrap();
             assert!(pair.dir("l").join("f").exists());
             std::fs::remove_file(pair.dir("w").join("f")).unwrap();
+            pair.r.options = pair.r.options.clone().reset_state(reset);
             pair
         }
 
@@ -299,6 +308,57 @@ linux = '/x'
             self.1 = true;
             self.0.flush()
         }
+    }
+
+    /// `store-dir = 'stores'` (relative to the config, outside `w`).
+    const STORE: &str = "store-dir = 'stores'";
+
+    /// With `store-dir`, the engine of `run` and of the daemon refuses the rounds of an
+    /// emptied Windows folder until WSL is emptied too, as the refusal tells; then it
+    /// records that both sides are empty and goes on.
+    #[test]
+    fn an_emptied_folder_waits_until_its_files_are_deleted_in_wsl_as_told() {
+        let pair = Forgotten::with(STORE, false);
+        let mut watch = WatchOptions::default();
+        watch.events = false;
+        watch.poll_interval = Duration::from_millis(100);
+        watch.rescan = None;
+        let control = Control::new(jumelle::Mode::TwoWay);
+        let refused = Mutex::new(0);
+        let open = |_: &Resolved, o: jumelle::SyncOptions| pair.peer(pair.local(o));
+        let result = run_with(&pair.r, &watch, &control, None, None, &open, |event| {
+            match event {
+                WatchEvent::Disconnected { error, .. } => {
+                    let text = error.to_string();
+                    assert!(text.contains("delete the files in WSL instead"), "{text}");
+                    *refused.lock().unwrap() += 1;
+                    // What the message says to do.
+                    let _ = std::fs::remove_file(pair.dir("l").join("f"));
+                }
+                WatchEvent::Round(_) => control.stop(),
+                _ => {}
+            }
+        });
+        assert!(matches!(result, Ok(None)), "{result:?}");
+        assert_eq!(*refused.lock().unwrap(), 1);
+        assert!(!pair.dir("w").join("f").exists() && !pair.dir("l").join("f").exists());
+        // Recorded: a later session syncs as usual.
+        std::fs::write(pair.dir("l").join("g"), "new").unwrap();
+        let options = pair.local(pair.r.options.clone());
+        let report = pair.peer(options).unwrap().sync().unwrap();
+        assert_eq!(report.to_windows, 1, "{report:?}");
+    }
+
+    /// The other remedy, under the same engine (`jumelle run --reset-state`, also what a
+    /// take-over from the daemon runs).
+    #[test]
+    fn an_emptied_folder_comes_back_with_reset_state_as_told() {
+        let pair = Forgotten::with(STORE, true);
+        let seen = pair.run(|o| pair.peer(o));
+        assert_eq!(seen, [true]);
+        assert!(pair.dir("w").join("f").exists(), "f came back");
+        assert!(pair.dir("l").join("f").exists(), "f was not deleted");
+        assert!(pair.dir("stores").is_dir() && !pair.dir("w").join(".jumelle").exists());
     }
 
     #[test]
