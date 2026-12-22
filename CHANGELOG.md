@@ -160,7 +160,9 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - A connection that fails after `wsl.exe` started no longer leaks a thread and a process
   handle.
 - A peer can no longer hold a round forever by sending keepalives without answering: a
-  wait for an answer fails after 15 times `idle-timeout` (30 minutes by default).
+  wait for an answer fails after 15 times `idle-timeout` (30 minutes by default). A first
+  scan of a very large WSL folder that takes longer needs a larger `idle-timeout` (or
+  `"none"`); the error says so.
 - Saving the state is retried when another program (an antivirus) briefly holds the file
   just written: the retry did not recognise that error.
 

@@ -4,7 +4,7 @@ use crate::peer::Duplex;
 use crate::{
     Session, SyncOptions, SyncReport,
     tree::lock,
-    wire::{Waiting, authenticate, invalid, random},
+    wire::{OutOfPatience, Waiting, authenticate, invalid, random},
 };
 use std::{
     io::{self, Read, Write},
@@ -526,6 +526,11 @@ impl Link {
 
     /// Adds what the peer printed (and a timeout diagnosis) to a connection error.
     pub(crate) fn explain(&self, e: io::Error) -> io::Error {
+        // Not a stalled pipe: the peer answered keepalives only, and the error says what
+        // to change.
+        if e.get_ref().is_some_and(|inner| inner.is::<OutOfPatience>()) {
+            return e;
+        }
         // A socket timeout (TCP) and the watchdog fire after the same idle time.
         let socket_timeout = matches!(
             e.kind(),

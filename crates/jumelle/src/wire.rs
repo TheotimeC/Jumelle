@@ -296,6 +296,19 @@ pub(crate) struct FrameReader {
     patience: Option<Duration>,
 }
 
+/// The error of a wait that keepalives and hints put off past the patience: its own type,
+/// so that the transport does not take it for a stalled pipe.
+#[derive(Debug)]
+pub(crate) struct OutOfPatience(String);
+
+impl std::fmt::Display for OutOfPatience {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutOfPatience {}
+
 /// Since when a reader has been waiting for an answer: a frame other than a keepalive or
 /// a hint, which prove the other side alive but not that it makes progress. Shared with
 /// whoever may have to stop a session whose peer never answers.
@@ -380,10 +393,13 @@ impl FrameReader {
         {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!(
-                    "the peer kept the connection alive for {}s without answering",
+                OutOfPatience(format!(
+                    "the peer kept the connection alive for {}s without answering (the limit \
+                     is {PATIENCE_FACTOR} times `idle-timeout`). A first scan of a very large \
+                     WSL folder can take that long, and starts over with every new peer: \
+                     raise `idle-timeout` in jumelle.toml, or set it to \"none\"",
                     waited.as_secs()
-                ),
+                )),
             ));
         }
         Ok(())
@@ -824,6 +840,11 @@ mod tests {
         let started = Instant::now();
         let e = r.next().err().expect("no frame ever comes");
         assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("idle-timeout") && text.contains("\"none\""),
+            "{text}"
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(r.waiting().elapsed().is_none(), "the wait is over");
 

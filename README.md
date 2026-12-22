@@ -597,7 +597,10 @@ figures, caveats and public sources:
 - **Something is slow or stuck**: set `JUMELLE_TRACE=1` (and `WSLENV=JUMELLE_TRACE/u` to
   trace the peer too) to print each phase with timings. A session that makes no progress
   for `idle-timeout` (120 s) is stopped with an explanation; a peer that only sends
-  keepalives without answering, after 15 times that (30 min). Stopping (Ctrl+C, `daemon
+  keepalives without answering, after 15 times that (30 min). A first scan of a very
+  large WSL folder (millions of files, or hashing hundreds of GiB) can exceed that and
+  then never completes, since each new peer starts hashing again: raise `idle-timeout`,
+  or set it to `"none"`, for such a tree. Stopping (Ctrl+C, `daemon
   stop`) cuts a peer that keeps the round in progress waiting for 30 s, or the final
   flush for 5 minutes; a second Ctrl+C stops at once.
 - **Many skipped "changed during the copy"**: a build or editor was writing at that

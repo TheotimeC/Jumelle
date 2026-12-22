@@ -489,7 +489,9 @@ Hints are never the source of truth; they only say where to look first.
   `max_delay`. Keepalives and hints prove the peer alive, not that it makes progress:
   while the controller waits for an answer (a reply, a manifest, the `PONG`), they may
   put it off for 15 × `idle_timeout` at most (30 min by default; never with
-  `idle-timeout = "none"`), then the round fails. A read or write blocked for
+  `idle-timeout = "none"`), then the round fails. A first scan of a very large tree that
+  takes longer never completes (the peer's hash cache dies with it), so the error names
+  `idle-timeout` and `"none"`. A read or write blocked for
   `idle_timeout` stops the peer as before.
 
 ---
