@@ -33,6 +33,26 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   (Windows ended the process; Jumelle set no exit code). Now the first Ctrl+C runs a final
   flush and `watch` exits `0` converged, `1` paths remain unpublished, `2` error; a second
   Ctrl+C stops at once with exit code `130`.
+- **The mass-change guard also holds overwrites of Windows files** (ADR 0021). A round
+  that would replace more existing Windows files with WSL's version (edits, a folder in
+  place of a file, conflicts WSL wins under `beta-wins`), counted together with its
+  deletions on Windows, than `mass-delete` allows now holds all of them as one lot, as
+  it held deletions in 0.3: exit code `1`, skipped paths with the new reason
+  `MassOverwrite`, `jumelle approve <lot-id>` to apply them. An agent that rewrites
+  many files in WSL at once (a formatter, a code generator, a branch switch inside WSL)
+  now stops for approval where 0.3 applied it; raise `mass-delete` if that is expected.
+  The WSL side still counts deletions only; new files and renames never count.
+- **`--allow-mass-delete` on `jumelle watch` (and `run`) covers the first full round
+  only** (ADR 0021). In 0.3 it approved every mass deletion for the whole `watch`, after
+  every reconnection. Now later rounds, in the same connection or after a reconnection,
+  hold mass changes for `jumelle approve <lot-id>`. `jumelle sync --allow-mass-delete`
+  is unchanged.
+- **The trash keeps the last 24 hours whatever its size** (ADR 0021): the size limit
+  (2 GiB) no longer deletes a batch less than a day old, so the trash can exceed it for
+  up to a day after a large round. The age limit is unchanged.
+- **The decisions file is written as format 2** (`<pair>.decisions`, new in 0.4: only a
+  0.4 pre-release wrote format 1, which is still read). An earlier build refuses
+  format 2 as written by a newer Jumelle and lists no held lot or frozen conflict.
 - Everything else in `--json`, `jumelle.toml` and the CLI is added, not changed: readers
   that ignore unknown fields need no change.
 
@@ -111,10 +131,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   limited to that file; the other version goes to `.jumelle/conflicts/` first. Refused
   (exit code 2) if either side changed the file since it was reported; through the
   daemon, exit code 1 when no answer came in time.
-- `jumelle approve <lot-id>`: applies the deletions the mass-deletion guard held, only
+- `jumelle approve <lot-id>`: applies the changes the mass-change guard held, only
   where both sides still hold what they held; an id that is not the waiting lot is
-  refused (exit code 2), and so is a lot that deletes on a side the session's mode does
-  not write (the lot keeps waiting under its id). Held deletions say which lot to
+  refused (exit code 2), and so is a lot that changes a side the session's mode does
+  not write (the lot keeps waiting under its id). Held changes say which lot to
   approve, and the report's JSON has `held_lot`. Lot ids are never reused. `resolve` and
   `approve` update `status.json`.
 - New files in the state folder: `<pair>.decisions` (held lot and frozen conflicts) and
@@ -203,6 +223,25 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   file, instead of being read as "no state"; `--reset-state` starts over.
 - If the intent cannot be written (disk full, permissions), the sync stops before
   changing anything (exit code 2).
+- The mass-deletion guard is now the mass-change guard (ADR 0021, see "Upgrading from
+  0.3"): on the Windows side it counts the existing files a round would replace with
+  WSL's version together with the deletions, against the same `mass-delete` threshold,
+  and holds all of them as one lot. A held overwrite leaves both sides and the agreed
+  state untouched and is reported as skipped with reason `MassOverwrite` (the `--json`
+  report, `status.json`, `events.jsonl`); a replacement of a folder by a file or of a file
+  by a folder is never half held, the paths below it wait with it. `jumelle approve`
+  applies a held overwrite only while both sides still hold what they held, WSL's new
+  version included. `jumelle repair` holds the overwrites it finds too. `status.json`
+  gains `counts.held_overwrites` and `held_lots[].deletions`/`.overwrites`
+  (`counts.held_deletions` now counts deletions only); the `mass-deletion-held` event and
+  `conflicts --json` gain `deletions` and `overwrites`; `jumelle conflicts` and
+  `jumelle status` print both counts. The decisions file is format 2.
+- `--allow-mass-delete` on `jumelle run` and `jumelle watch` approves the first full round
+  only, in whichever connection it happens; a round that fails before it starts applying
+  approved changes does not use it, one that starts applying them does, even if it fails
+  later. `jumelle status` points to `jumelle approve <lot-id>` for a held lot.
+- Trash pruning never deletes, for size, a batch less than 24 hours old (one dated in
+  the future counts as recent); the age limit still applies. No protocol change.
 - The shipped crates share one version (`[workspace.package]`) and are not published:
   Jumelle is a command-line tool, with no Rust API kept stable between releases.
 - Dependencies: cap-std and cap-fs-ext 4.0.3 (the confinement layer: no change in how paths

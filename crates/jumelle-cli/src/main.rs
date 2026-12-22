@@ -44,8 +44,8 @@ struct Cli {
 enum Command {
     /// Sync once and exit: copies creations and edits, applies deletions (into
     /// .jumelle/trash), resolves conflicts by policy. Exit code: 0 in sync (resolved
-    /// conflicts included), 1 unresolved conflicts or skipped paths (including deletions
-    /// held by the mass-deletion guard), 2 error (including a tree identity mismatch).
+    /// conflicts included), 1 unresolved conflicts or skipped paths (including deletions and
+    /// overwrites held by the mass-change guard), 2 error (including a tree identity mismatch).
     Sync(SyncArgs),
     /// Keep syncing in the foreground as files change on either side, until Ctrl+C or
     /// the end of standard input with --stop-on-eof; then a final flush. A daemon's

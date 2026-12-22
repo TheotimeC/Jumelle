@@ -136,8 +136,9 @@ schema version that added the field.
 | `counts.windows_files` | integer \| null | Files the scan of the last full round found in the Windows folder (after exclusions), before that round copied or deleted anything. | 1 |
 | `counts.wsl_files` | integer \| null | The same for the WSL folder. | 1 |
 | `counts.conflicts` | integer | Unresolved conflicts, all of them. | 1 |
-| `counts.blocked` | integer | Blocked paths, all of them (held deletions included). | 1 |
-| `counts.held_deletions` | integer | Deletions held back by the mass-deletion guard. | 1 |
+| `counts.blocked` | integer | Blocked paths, all of them (held changes included). | 1 |
+| `counts.held_deletions` | integer | Deletions held back by the mass-change guard (overwrites not included). | 1 |
+| `counts.held_overwrites` | integer | Windows files the mass-change guard keeps WSL from replacing (ADR 0021). Absent from older writers: read as 0. | 1 |
 | `counts.queued_to_windows` | integer | Changes detected on the WSL side that the mode keeps from Windows for now (`pull-only`, `paused`). Absent from older writers: read as 0. | 1 |
 | `counts.queued_to_wsl` | integer | Changes detected on the Windows side that the mode keeps from WSL for now (`push-only`, `paused`). | 1 |
 | `current_cycle` | object \| null | The round running now (see below); `null` between rounds. | 1 |
@@ -145,7 +146,7 @@ schema version that added the field.
 | `error` | object \| null | Why the state is `error` or `offline` (see below); `null` after a successful round. | 1 |
 | `conflicts` | array | First 100 unresolved conflicts, by path (see below). | 1 |
 | `blocked` | array | First 100 blocked paths, by path (see below). | 1 |
-| `held_lots` | array | Deletions held back by the mass-deletion guard, one entry per lot and side (see below). | 1 |
+| `held_lots` | array | Changes held back by the mass-change guard, one entry per lot and side (see below). | 1 |
 
 `current_cycle`:
 
@@ -202,17 +203,21 @@ Conflicts the policy decided are not listed: they are settled (see the `conflict
 | `path` | string | Tree-relative path. | 1 |
 | `truncated` | boolean, optional | Present and true if `path` was cut. | 1 |
 | `side` | string | Where the problem was found: `windows` or `wsl`. | 1 |
-| `reason` | string | A skip reason, as `jumelle sync --json` writes it (ADR 0004): `Symlink`, `Special`, `HardLink`, `InvalidName`, `NonUtf8Name`, `TooLarge`, `Placeholder`, `CaseCollision`, `TypeConflict`, `Changed`, `Exists`, `Io`, `Protected`, `MassDeletion`, `Identity`. New reasons may appear: treat an unknown one as "blocked". | 1 |
+| `reason` | string | A skip reason, as `jumelle sync --json` writes it (ADR 0004): `Symlink`, `Special`, `HardLink`, `InvalidName`, `NonUtf8Name`, `TooLarge`, `Placeholder`, `CaseCollision`, `TypeConflict`, `Changed`, `Exists`, `Io`, `Protected`, `MassDeletion`, `Identity`, `MassOverwrite`. New reasons may appear: treat an unknown one as "blocked". | 1 |
 | `detail` | string | Human-readable detail (capped, may be empty). | 1 |
 
-`held_lots[]`: deletions held back by the mass-deletion guard (SPEC I6). They are also
-in `blocked` with reason `MassDeletion`.
+`held_lots[]`: changes held back by the mass-change guard (SPEC I6, §8.6, ADR 0021):
+deletions on either side, and on Windows the existing files a round would replace with
+WSL's version (an edit, a folder in place of the file, a conflict WSL wins). They are also
+in `blocked`, with reason `MassDeletion` (a deletion) or `MassOverwrite` (an overwrite).
 
 | Field | Type | Meaning | Since |
 |---|---|---|---|
 | `id` | integer \| null | The id of the lot waiting for approval: `jumelle approve <id>` applies it (ADR 0017). `null` when no lot was recorded (no state folder, or a dry run). | 1 |
-| `side` | string | Where the deletions would happen. | 1 |
-| `count` | integer | Held deletions. | 1 |
+| `side` | string | Where the changes would happen. | 1 |
+| `count` | integer | Held changes: `deletions + overwrites`. | 1 |
+| `deletions` | integer | Held deletions. Absent from older writers: read `count` as deletions. | 1 |
+| `overwrites` | integer | Held overwrites of Windows files (always 0 for `wsl`). Absent from older writers: read as 0. | 1 |
 | `created` | timestamp | When they were first seen held. | 1 |
 
 ## How `state` is derived
@@ -281,7 +286,7 @@ and exits with `2`.
 
 The human output starts with `<state>: <command> (pid N), updated <age>` (or
 `offline (<reason>): ...`), then the pair, the round in progress, the last round,
-conflicts, blocked paths, held deletions and the file path. Every string from the file is
+conflicts, blocked paths, held changes (as deletions and overwrites) and the file path. Every string from the file is
 shown through `printable`.
 
 ## `jumelle conflicts --json`
@@ -292,7 +297,7 @@ jumelle conflicts [--windows PATH] [--wsl PATH] [--config FILE | --session NAME]
 
 Lists what waits for a decision, from the pair's saved decisions and agreed state. It
 takes no lock and starts no peer (it works while a `run` or the daemon owns the pair).
-Exit code `1` if a conflict is frozen, `0` otherwise (held deletions alone are not
+Exit code `1` if a conflict is frozen, `0` otherwise (held changes alone are not
 conflicts), `2` on an error. A damaged decisions file or agreed state lists nothing, as a
 session opening the pair would load nothing from it, and prints a warning on stderr.
 
@@ -301,7 +306,7 @@ session opening the pair would load nothing from it, and prints a warning on std
 | Field | Type | Meaning |
 |---|---|---|
 | `frozen` | array | Conflicts frozen by their policy, by path (see below). |
-| `held` | array | Deletions held back by the mass-deletion guard: at most one lot, one entry per side that holds deletions, Windows first (see below). |
+| `held` | array | Changes held back by the mass-change guard: at most one lot, one entry per side that holds changes, Windows first (see below). |
 
 `frozen[]`:
 
@@ -318,8 +323,10 @@ session opening the pair would load nothing from it, and prints a warning on std
 | Field | Type | Meaning |
 |---|---|---|
 | `id` | integer | The lot id: `jumelle approve <id>` applies it. |
-| `side` | string | Where the deletions would happen: `windows` or `wsl`. |
-| `count` | integer | Held deletions on that side. |
+| `side` | string | Where the changes would happen: `windows` or `wsl`. |
+| `count` | integer | Held changes on that side: `deletions + overwrites`. |
+| `deletions` | integer | Held deletions on that side. |
+| `overwrites` | integer | Held overwrites of Windows files (always 0 for `wsl`). |
 | `created` | timestamp | When the lot was held (RFC 3339 UTC, as in `status.json`). |
 
 ## `events.jsonl`
@@ -358,8 +365,8 @@ Each line is one compact JSON object with these common fields, then the event's 
 | `cycle-start` | `cycle` | A round starts. |
 | `cycle-end` | `cycle`, `outcome`, `state` (after the round), `duration_ms`, `cause`, `targeted`, `lot`, `changes` (as in `last_cycle`), `conflicts`, `blocked` (totals) | A round ends. |
 | `conflict` | `id`, `path`, `truncated` (optional), `resolution` (`unresolved` or `resolved`), `winner` (`windows`, `wsl` or `null`), `kept` (path of the loser in the conflicts store, relative to the losing side's folder, or `null`) | A conflict the policy decided (`resolved`, every time), or a new unresolved one (once per writer while it stands). |
-| `blocked` | `path`, `truncated` (optional), `side`, `reason`, `detail` | A path becomes blocked (once per writer while it stays blocked). Held deletions are not listed one by one. |
-| `mass-deletion-held` | `id`, `side`, `count` | The guard holds deletions back (new, or a different lot or count). |
+| `blocked` | `path`, `truncated` (optional), `side`, `reason`, `detail` | A path becomes blocked (once per writer while it stays blocked). Held changes are not listed one by one. |
+| `mass-deletion-held` | `id`, `side`, `count`, `deletions`, `overwrites` | The mass-change guard holds changes back (new, or a different lot or count). `count` is `deletions + overwrites`; overwrites are Windows files WSL would replace (ADR 0021, always 0 for `wsl`). The event keeps its name. |
 | `mode-changed` | `mode` | The session's mode changed (`jumelle mode`, ADR 0020). |
 | `events-omitted` | `kind` (`conflict`, `blocked` or `queue`), `count` | More than 100 `conflict` or `blocked` events in one round (the rest are counted here), or events dropped because the writer fell behind. |
 
@@ -418,6 +425,7 @@ checked by the tests):
     "conflicts": 0,
     "blocked": 0,
     "held_deletions": 0,
+    "held_overwrites": 0,
     "queued_to_windows": 0,
     "queued_to_wsl": 0
   },
@@ -451,14 +459,14 @@ checked by the tests):
 ```
 
 A round in progress with a frozen conflict, blocked paths (one with a hostile name) and
-held deletions:
+held changes:
 [`status-v1-troubled.json`](../crates/jumelle/tests/golden/status-v1-troubled.json).
 Every event type:
 [`events-v1.jsonl`](../crates/jumelle/tests/golden/events-v1.jsonl), for example:
 
 ```json
 {"schema":1,"time":"2026-12-18T09:30:05.250Z","pid":4242,"seq":6,"event":"blocked","path":"evil\u001b[2J\u202e","side":"wsl","reason":"InvalidName","detail":"name not allowed on Windows"}
-{"schema":1,"time":"2026-12-18T09:30:06.250Z","pid":4242,"seq":7,"event":"mass-deletion-held","id":18,"side":"windows","count":1500}
+{"schema":1,"time":"2026-12-18T09:30:06.250Z","pid":4242,"seq":7,"event":"mass-deletion-held","id":18,"side":"windows","count":1500,"deletions":900,"overwrites":600}
 ```
 
 A shell check:

@@ -1141,7 +1141,7 @@ pub(crate) fn released_folders(
 /// added: the next round decides again from what it finds). A decided path that
 /// both sides now hold in the same state gets that state; every other path keeps its
 /// previous entry (or stays absent): failed, frozen, refused, held back by the
-/// mass-deletion guard or by the direction, or outside the scope.
+/// mass-change guard or by the direction, or outside the scope.
 ///
 /// Do not call it after an interrupted round: the previous state, plus the entries the
 /// journal recorded as they became true, is what makes a partial round reconcile

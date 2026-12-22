@@ -304,7 +304,7 @@ impl Session {
     }
 
     /// What waits for the user on this pair, as the last rounds left it: conflicts frozen
-    /// by their policy, and the lot of deletions the mass-deletion guard holds back.
+    /// by their policy, and the lot of changes the mass-change guard holds back.
     /// Read from the saved state when the session opened (with
     /// [`SyncOptions::state_dir`]), then kept up to date by each round.
     pub fn pending_decisions(&self) -> PendingDecisions {

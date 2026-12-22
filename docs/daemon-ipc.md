@@ -50,9 +50,11 @@ are up (that start, up to 2 minutes on a cold WSL, is not counted), and a round 
 outlives it is abandoned; the next round recovers it (I8).
 
 `jumelle resolve` and `jumelle approve` work in the session's mode. `approve` is refused
-while the mode does not write a side the lot deletes on (`paused` writes neither; a lot
-of deletions on Windows in `pull-only`); the lot keeps waiting under its id while that
-mode only queues its deletions, for an approval once the mode writes there. Exit code of `resolve`: 0 once the conflict is resolved (whatever
+while the mode does not write a side the lot changes (`paused` writes neither; a lot of
+deletions or overwrites on Windows in `pull-only`); the lot keeps waiting under its id
+while that mode only queues its changes, for an approval once the mode writes there. A
+lot holds deletions and, on Windows, overwrites of existing files (ADR 0021): the
+round's report lists them as skipped paths with reason `MassDeletion` or `MassOverwrite`. Exit code of `resolve`: 0 once the conflict is resolved (whatever
 else the round left), 1 no answer in time, 2 refused or failed.
 
 Reference turn-based integration: register the pair as a session, let the daemon run it
@@ -87,6 +89,11 @@ first word that names no registered session is the Windows folder.
   takes the pair back then.
 - The peer (`wsl.exe`) runs in a hidden console of its own, so Ctrl+C reaches only
   Jumelle, which still has a peer for its final flush.
+- `--allow-mass-delete` approves the mass changes of the **first full round only**
+  (ADR 0021), in whichever connection it happens: later rounds, in the same connection
+  or after WSL restarts, hold them as a lot for `jumelle approve`. A round that fails
+  before it starts applying them does not use the approval. A daemon session never
+  approves mass changes by itself: its configuration has no such option.
 
 ## Sessions
 
