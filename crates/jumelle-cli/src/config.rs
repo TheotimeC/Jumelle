@@ -62,8 +62,8 @@ pub struct SyncArgs {
     pub reset_state: bool,
     /// Apply deletions and replacements of Windows files even past the mass-change limit
     /// (`mass-delete` in jumelle.toml), the held lot's included: for this sync, or the
-    /// first full round of `run` and `watch` that completes, if within 10 minutes of the
-    /// start (later rounds hold them for `jumelle approve`). Refused by `repair`.
+    /// first full round of `run` and `watch` that completes, if it starts within 10 minutes
+    /// of the command (later rounds hold them for `jumelle approve`). Refused by `repair`.
     #[arg(long)]
     pub allow_mass_delete: bool,
     /// Exclude paths (gitignore syntax); repeatable. Added to the config's list.

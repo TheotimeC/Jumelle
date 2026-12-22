@@ -198,7 +198,7 @@ pair take only the folder flags, `--config`, `--distro` and `--json`, plus: `--s
 | `--mode two-way\|push-only\|pull-only\|paused` | Which directions apply ([modes](#modes)); `--direction to-wsl\|to-windows\|both` is the older form. |
 | `--session NAME` | The folders of a registered session (`jumelle session add`). |
 | `--conflicts alpha-wins\|beta-wins\|freeze` | Who wins when both sides changed a file: Windows (default), WSL, or nobody (both kept, reported until `jumelle resolve`). The loser is kept in `.jumelle/conflicts/`. Replaces the default policy only: per-path rules still apply. |
-| `--allow-mass-delete` | Apply the deletions and replacements of Windows files the mass-change guard would hold, the held lot's included: for every round of `sync`, but for the **first full round only** of `run` and `watch`, if it completes within 10 minutes of the start (later rounds hold them for `jumelle approve`, which applies one reviewed lot). Refused by `repair`. |
+| `--allow-mass-delete` | Apply the deletions and replacements of Windows files the mass-change guard would hold, the held lot's included: for every round of `sync`, but for the **first full round only** of `run` and `watch`, if it starts within 10 minutes of the command (later rounds hold them for `jumelle approve`, which applies one reviewed lot). Refused by `repair`. |
 | `--reset-state` | Forget the saved agreed state (after a tree identity error, or to start over); the next pass behaves like a first sync. |
 | `-i, --ignore PATTERN` | Extra exclusion, gitignore syntax (repeatable). |
 | `--fast` | Skip power-loss flushes (see [durability](#durability)). |
@@ -368,8 +368,9 @@ until you approve. New files and renames are never counted, and a first sync has
 guard. A held change then **stays held**, path by path, in every later sync, full or
 limited to a folder (`watch`), whatever the limit and whatever WSL does to the file
 meanwhile, until you approve it, `jumelle resolve` decides it, `--allow-mass-delete`
-applies it, or there is nothing left to apply (both sides agree again, or Windows changed
-the file so that it would no longer be replaced or deleted). Held changes do not count
+applies it, or there is nothing left to apply (both sides agree again, Windows changed
+the file so that it would no longer be replaced or deleted, or WSL gave a held deletion's
+content another name: that is a rename, and Windows keeps the content under it). Held changes do not count
 toward the limit of other changes, which go through as usual. Changes held later join the
 same lot. The lot takes a new id whenever its content changes (a change joins, or WSL
 saves a held file again); check the changes, then run `jumelle approve <LOT-ID>` with the

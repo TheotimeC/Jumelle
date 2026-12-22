@@ -820,14 +820,17 @@ pub fn hosted_session(r: &Resolved) -> io::Result<Option<String>> {
     })
 }
 
-/// [`hosted_session`] on a connection already tried: no daemon, or one too slow to
-/// answer, is `None`.
+/// [`hosted_session`] on a connection already tried: no daemon, or one too slow or too
+/// busy to answer, is `None`.
 fn hosted_in(
     client: io::Result<Option<ipc::Client>>,
     pick: impl FnOnce(&[ListEntry]) -> Option<String>,
 ) -> io::Result<Option<String>> {
     let slow = |e: io::Error| {
-        if e.kind() == io::ErrorKind::TimedOut {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::ResourceBusy
+        ) {
             Ok(None)
         } else {
             Err(e)
@@ -1046,6 +1049,9 @@ mod tests {
         assert_eq!(got, None);
         let took = start.elapsed();
         assert!(took < Duration::from_secs(5), "the lookup took {took:?}");
+        // Every connection slot taken: the same.
+        let busy = daemon::ipc_error(ipc::Error::Busy);
+        assert_eq!(hosted_in(Err(busy), |_| Some("x".into())).unwrap(), None);
         // Other failures still come back.
         let refused = io::Error::new(io::ErrorKind::PermissionDenied, "refused");
         assert!(hosted_in(Err(refused), |_| None).is_err());

@@ -102,10 +102,11 @@ pub fn endpoint() -> Result<ipc::Endpoint, ipc::Error> {
     }
 }
 
-fn ipc_error(e: ipc::Error) -> io::Error {
+pub fn ipc_error(e: ipc::Error) -> io::Error {
     let kind = match &e {
         ipc::Error::NoDaemon { .. } => io::ErrorKind::NotFound,
         ipc::Error::TimedOut(_) => io::ErrorKind::TimedOut,
+        ipc::Error::Busy => io::ErrorKind::ResourceBusy,
         ipc::Error::Refused(_) | ipc::Error::Squatted { .. } => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::Other,
     };

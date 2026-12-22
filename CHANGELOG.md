@@ -49,7 +49,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   folder included, and a later sync holding a different set replaced the lot. Now a
   held change stays held, path by path, in every later round, whatever the limit and
   whatever WSL does to the file, until `jumelle approve`, `jumelle resolve` or
-  `--allow-mass-delete` applies it, or there is nothing left to apply. Changes held
+  `--allow-mass-delete` applies it, or there is nothing left to apply (a held deletion
+  whose content WSL gives another name becomes a rename). Changes held
   later join the lot, under a new id; `jumelle approve` with an older id applies what
   it listed and is unchanged since, and leaves the rest held (exit code `1`). Held
   changes do not count toward the limit of other changes.
