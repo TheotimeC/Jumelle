@@ -4,7 +4,7 @@ use crate::peer::Duplex;
 use crate::{
     Session, SyncOptions, SyncReport,
     tree::lock,
-    wire::{authenticate, invalid, random},
+    wire::{Waiting, authenticate, invalid, random},
 };
 use std::{
     io::{self, Read, Write},
@@ -15,6 +15,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -373,20 +374,51 @@ impl<T: Write> Write for Watched<T> {
     }
 }
 
-/// The running `wsl.exe` process: its stderr, the watchdog and shutdown.
+/// The running `wsl.exe` process: its stderr, the watchdog and shutdown. Dropping it
+/// stops its threads and the process, whatever happened before (a failed connect, a
+/// session that never opened).
 pub(crate) struct Link {
     child: Arc<Mutex<Child>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     timed_out: Arc<AtomicBool>,
     timeout: Mutex<Option<Duration>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
+    /// What the watchdog looks at, once [`watch`](Self::watch) was called.
+    activity: Mutex<Option<Arc<Activity>>>,
+    /// The watchdog and socket closer, joined on drop (both wake on `stop`).
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Lets another thread cut the connection of a session whose peer stopped answering:
+/// a stop that has waited long enough (see `watch`). Cutting it is like WSL dying
+/// mid-round: the round fails and the next one recovers from the journal.
+#[derive(Clone)]
+pub(crate) struct Breaker {
+    child: Arc<Mutex<Child>>,
+    activity: Option<Arc<Activity>>,
+    waiting: Arc<Waiting>,
+}
+
+impl Breaker {
+    /// How long the session has been waiting for the peer: a read or write blocked, or an
+    /// answer that keepalives alone have been putting off. `None` while it is not waiting.
+    pub(crate) fn stalled_for(&self) -> Option<Duration> {
+        let blocked = self.activity.as_ref().and_then(|a| a.stalled_for());
+        blocked.max(self.waiting.elapsed())
+    }
+
+    /// Stops the peer process, which closes the connection: the blocked read or write
+    /// returns an error.
+    pub(crate) fn cut(&self) {
+        let _ = lock(&self.child).kill();
+    }
 }
 
 /// Keep at most this much of the peer's stderr for error messages.
 const STDERR_TAIL: usize = 16 << 10;
 
 impl Link {
-    fn new(child: Child, mut stderr: std::process::ChildStderr) -> Self {
+    pub(crate) fn new(child: Child, mut stderr: std::process::ChildStderr) -> Self {
         let tail = Arc::new(Mutex::new(Vec::new()));
         let sink = tail.clone();
         std::thread::spawn(move || {
@@ -409,19 +441,32 @@ impl Link {
             timed_out: Arc::new(AtomicBool::new(false)),
             timeout: Mutex::new(None),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
+            activity: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A handle that can cut this link from another thread; `waiting` is the session
+    /// reader's.
+    pub(crate) fn breaker(&self, waiting: Arc<Waiting>) -> Breaker {
+        Breaker {
+            child: self.child.clone(),
+            activity: lock(&self.activity).clone(),
+            waiting,
         }
     }
 
     /// Kills the peer when a read or write stays blocked longer than `timeout`.
     fn watch(&self, activity: Arc<Activity>, timeout: Option<Duration>) {
         *lock(&self.timeout) = timeout;
+        *lock(&self.activity) = Some(activity.clone());
         let Some(timeout) = timeout else { return };
         let (child, timed_out, stop) = (
             self.child.clone(),
             self.timed_out.clone(),
             self.stop.clone(),
         );
-        std::thread::spawn(move || {
+        let watchdog = std::thread::spawn(move || {
             let (flag, wake) = &*stop;
             let mut stopped = lock(flag);
             loop {
@@ -439,12 +484,13 @@ impl Link {
                 }
             }
         });
+        lock(&self.threads).push(watchdog);
     }
 
     /// Shuts `stream` down as soon as the peer process exits.
     fn close_on_exit(&self, stream: TcpStream) {
         let (child, stop) = (self.child.clone(), self.stop.clone());
-        std::thread::spawn(move || {
+        let closer = std::thread::spawn(move || {
             let (flag, wake) = &*stop;
             let mut stopped = lock(flag);
             while !*stopped {
@@ -458,6 +504,7 @@ impl Link {
                     .0;
             }
         });
+        lock(&self.threads).push(closer);
     }
 
     /// Adds what the peer printed (and a timeout diagnosis) to a connection error.
@@ -509,32 +556,43 @@ impl Link {
 
     /// Stops the peer now.
     fn kill(self) {
-        {
-            let (flag, wake) = &*self.stop;
-            *lock(flag) = true;
-            wake.notify_all();
-        }
-        let mut child = lock(&self.child);
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(self);
     }
 
     /// Waits briefly for the peer to exit after its input closed, then kills it.
     pub(crate) fn shutdown(self) {
+        self.halt();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !matches!(lock(&self.child).try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Dropping kills what is still running.
+    }
+
+    /// Ends the watchdog and the socket closer, and waits for them. Idempotent.
+    fn halt(&self) {
         {
             let (flag, wake) = &*self.stop;
             *lock(flag) = true;
             wake.notify_all();
         }
-        let mut child = lock(&self.child);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if !matches!(child.try_wait(), Ok(None)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        for thread in threads {
+            let _ = thread.join();
         }
-        let _ = child.kill();
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.halt();
+        let mut child = lock(&self.child);
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
         let _ = child.wait();
     }
 }
@@ -558,10 +616,56 @@ fn decode_stderr(bytes: &[u8]) -> String {
     crate::report::printable(&text).into_owned()
 }
 
+/// A process that runs until it is stopped, with its output piped, to stand for
+/// `wsl.exe` in tests.
+#[cfg(test)]
+pub(crate) fn long_running_child() -> io::Result<Child> {
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = Command::new("ping");
+        c.args(["-n", "600", "127.0.0.1"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = Command::new("sleep");
+        c.arg("600");
+        c
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_dropped_link_ends_its_threads_and_its_process() -> io::Result<()> {
+        let mut child = long_running_child()?;
+        let stderr = child.stderr.take().expect("piped");
+        let link = Link::new(child, stderr);
+        let child = link.child.clone();
+        link.watch(Activity::new(), Some(Duration::from_secs(3600)));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        link.close_on_exit(TcpStream::connect(listener.local_addr()?)?);
+        // A connect that failed after the process started: no shutdown, no kill.
+        drop(link);
+        assert_eq!(
+            Arc::strong_count(&child),
+            1,
+            "the watchdog and the socket closer still hold the process"
+        );
+        assert!(
+            matches!(lock(&child).try_wait(), Ok(Some(_))),
+            "the process still runs"
+        );
+        Ok(())
+    }
 
     #[test]
     fn connect_waits_for_a_delayed_loopback_listener() -> io::Result<()> {

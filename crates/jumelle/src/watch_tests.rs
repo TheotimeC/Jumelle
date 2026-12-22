@@ -606,13 +606,20 @@ fn a_file_that_was_locked_is_retried_without_new_events() {
         _ => None,
     });
     assert_eq!(skipped[0].1, SkipReason::Io, "{skipped:?}");
-    // A late notification of the write (Windows may report it twice) must be handled
-    // while the file is still locked, or its round would copy the file instead of the
-    // retry. Wait until no event comes for a while, however late they arrive.
-    h.until_quiet(Duration::from_millis(800));
+    // While the file stays locked it is tried again on a timer, without any new event
+    // (each attempt fails and plans the next one, whatever late notifications do).
+    h.wait("a retry round", |s| match s {
+        Seen::Round {
+            cause: RoundCause::Retry,
+            ..
+        } => Some(()),
+        _ => None,
+    });
     lock.release();
-    let (cause, _, _) = h.copied("locked/data.bin");
-    assert_eq!(cause, RoundCause::Retry);
+    // The next round copies it: a retry, or one caused by a late notification of the
+    // write (Windows may report it twice; on a loaded machine, late). Asserting which
+    // one would depend on timing.
+    h.copied("locked/data.bin");
     assert_eq!(
         fs::read(h.remote.join("locked/data.bin")).unwrap(),
         b"payload"

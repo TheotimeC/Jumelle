@@ -35,7 +35,7 @@ use crate::{
     transfer::{Outcome, parse, receive_files, send_files},
     transport::Link,
     tree::Tree,
-    wire::{FrameReader, Idle, SharedWriter, invalid},
+    wire::{self, FrameReader, Idle, SharedWriter, invalid},
 };
 use std::{
     collections::{BTreeSet, HashSet},
@@ -136,7 +136,8 @@ impl Session {
     }
 
     /// `pair` is the Linux folder and the distribution, which identify the folder pair
-    /// together with the Windows folder.
+    /// together with the Windows folder. On failure the link is dropped, which stops the
+    /// peer process and the link's threads.
     pub(crate) fn open(
         local_root: &Path,
         input: Box<dyn Read + Send>,
@@ -184,6 +185,9 @@ impl Session {
             Some(store) => store.load_decisions(saved.is_some())?,
             None => (Decisions::default(), false),
         };
+        // A peer may look alive (keepalives) while never answering: past this, give up.
+        let patience = (options.idle_timeout).map(|t| t.saturating_mul(wire::PATIENCE_FACTOR));
+        let reader = FrameReader::new(input).with_patience(patience);
         let mut session = Self {
             tree,
             options,
@@ -200,7 +204,7 @@ impl Session {
             memory_lots: 0,
             refused: None,
             saved,
-            reader: FrameReader::new(input),
+            reader,
             writer: SharedWriter::new(output),
             link,
             broken: false,
@@ -558,6 +562,7 @@ impl Session {
         body: impl FnOnce() -> R,
     ) -> io::Result<R> {
         self.guarded(|s| {
+            let waiting = s.reader.waiting();
             let (reader, writer) = (&mut s.reader, &s.writer);
             let ended = AtomicBool::new(false);
             let (out, ping, listened) = std::thread::scope(|scope| {
@@ -578,6 +583,9 @@ impl Session {
                 let ping = if ended.load(Ordering::Acquire) {
                     Ok(())
                 } else {
+                    // From now on keepalives and hints may put the pong off for the
+                    // patience at most (and a stop that waited cuts the link).
+                    waiting.begin();
                     writer.message(&Request::Ping)
                 };
                 let listened = listener
@@ -585,10 +593,18 @@ impl Session {
                     .unwrap_or_else(|_| Err(io::Error::other("listener thread panicked")));
                 (out, ping, listened)
             });
+            waiting.end();
             listened?;
             ping?;
             Ok(out)
         })
+    }
+
+    /// A handle that cuts this session's connection from another thread, for a peer that
+    /// stopped answering (`None` for a session over caller-provided streams).
+    pub(crate) fn breaker(&self) -> Option<crate::transport::Breaker> {
+        let link = self.link.as_ref()?;
+        Some(link.breaker(self.reader.waiting()))
     }
 
     /// Lists the versions kept in the trash and conflicts stores (`.jumelle/` of each
@@ -1855,8 +1871,15 @@ mod tests {
         );
         assert_eq!(v["rule"], "default (alpha-wins)");
         assert!(first.starts_with("{\"version\":1,\"time\":\"t\",\"path\":"));
+    }
 
-        // 50 000 conflicts decided in one round: a quadratic lookup would take minutes.
+    /// 50 000 conflicts decided in one round: a quadratic lookup would take minutes. A
+    /// wall-clock bound fails on a loaded machine, so this runs on demand
+    /// (`cargo test -p jumelle --lib conflict_lines_scale -- --ignored`).
+    #[test]
+    #[ignore = "timing: run on an idle machine"]
+    fn conflict_lines_scale() {
+        let rules = Rules::new::<&str>(Policy::AlphaWins, &[]).unwrap();
         let (actions, report, view) = decided(50_000);
         let started = std::time::Instant::now();
         let lines = conflict_lines("t", &rules, &actions, &report, [&view, &View::default()]);

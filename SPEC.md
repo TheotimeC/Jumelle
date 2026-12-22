@@ -289,7 +289,11 @@ Rules:
 - Both ways run the same engine code; the daemon only adds the IPC server and the session
   registry.
 - Stopping either way does a final flush and refuses to report success if paths remain
-  unpublished (exit code 1).
+  unpublished (exit code 1). A stop is read before every round, also while rounds run back
+  to back. A round in progress finishes first, unless the peer keeps the session waiting
+  (a blocked read or write, or keepalives without an answer) for 30 s after the stop: the
+  peer is then stopped, the round fails (recovered by the next sync from the journal) and
+  the stop reports that no final flush ran. A round that makes progress is never cut.
 
 > As built (ADR 0020; reference `docs/daemon-ipc.md`). `jumelle run [SESSION]` and
 > `jumelle watch` (its 0.3 name) and each daemon session run one engine loop under a
@@ -466,7 +470,10 @@ Hints are never the source of truth; they only say where to look first.
   once per `min_full_gap` (5 s); every `rescan` (5 min) whatever the hints said; and when
   the exclusions change (the watchers are restarted first). If a source cannot be trusted
   (watch limit reached, folder replaced) or is unavailable, the session falls back to timed
-  full scans (`interval`, 2 s) like 0.2.
+  full scans (`interval`, 2 s) like 0.2. Timed and lost-event full scans wait from the
+  end of the previous full round, so a round longer than its interval still leaves a gap;
+  a stop and waiting commands are read before every round, even when rounds are due back
+  to back.
 - **Transient failures** (`Changed`, `Io`, `Exists`) are retried with growing delays
   (1 s to 60 s) without waiting for a new event.
 - **Idle.** No timers other than the rescan, the retry and the peer's keepalive (a quarter
@@ -474,7 +481,11 @@ Hints are never the source of truth; they only say where to look first.
   `Ping`/`PONG` exchange before the next round.
 - **Hostile peer.** Hints are validated by the same path parser, bounded, and can only
   cause scans of directories the peer could legitimately change, at most once per
-  `max_delay`.
+  `max_delay`. Keepalives and hints prove the peer alive, not that it makes progress:
+  while the controller waits for an answer (a reply, a manifest, the `PONG`), they may
+  put it off for 15 × `idle_timeout` at most (30 min by default; never with
+  `idle-timeout = "none"`), then the round fails. A read or write blocked for
+  `idle_timeout` stops the peer as before.
 
 ---
 
@@ -639,6 +650,10 @@ The path guard, used for every write, rename, trash and conflict placement:
 - Every message from the peer is validated: sizes bounded, paths parsed by the single path
   parser, hashes checked against content received.
 - Limits (configurable): frame size, path length, entries per scan, file size.
+- No peer can hold a round forever: a read or write blocked for `idle_timeout` stops the
+  peer process; keepalives and hints may put an awaited answer off for 15 ×
+  `idle_timeout` at most (§7); a stop cuts a connection whose peer has kept the session
+  waiting for 30 s (§5.4). A cut round is recovered by the next one, like a crash (§11).
 - The decoder is fuzzed (§14.6).
 
 ---

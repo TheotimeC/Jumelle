@@ -100,21 +100,20 @@ pub fn run_with(
     if let Some(reporter) = reporter {
         reporter.set_mode(control.mode());
     }
-    // `--reset-state` applies to the first connection only: a reconnection must not
-    // forget what the rounds since then agreed on. Both share one lock slot, so a
-    // reconnection keeps the pair locked (ADR 0011).
+    // `--reset-state` applies to the first connection that opens: a reconnection must not
+    // forget what the rounds since then agreed on, but attempts that failed before (WSL
+    // still starting) opened nothing. Both share one lock slot, so a reconnection keeps
+    // the pair locked (ADR 0011).
     let base = r.options.clone().keep_pair_lock();
     let reset = base.clone();
     let later = base.reset_state(false);
     let mut first = true;
     let result = jumelle::run(
         || {
-            let o = if std::mem::replace(&mut first, false) {
-                &reset
-            } else {
-                &later
-            };
-            connect(r, options(o, show, reporter), reporter, open)
+            let o = if first { &reset } else { &later };
+            let session = connect(r, options(o, show, reporter), reporter, open)?;
+            first = false;
+            Ok(session)
         },
         watch,
         control,
@@ -130,4 +129,50 @@ pub fn run_with(
         reporter.finish();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{self, SyncArgs};
+    use std::{sync::Mutex, time::Duration};
+
+    #[test]
+    fn reset_state_waits_for_the_first_connection_that_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = tmp.path().join("jumelle.toml");
+        let windows = tmp.path().join("w");
+        std::fs::write(
+            &toml,
+            format!(
+                "windows = '{}'
+linux = '/x'
+",
+                windows.display()
+            ),
+        )
+        .unwrap();
+        let mut r = config::resolve(&SyncArgs {
+            config: Some(toml),
+            ..SyncArgs::default()
+        })
+        .unwrap();
+        r.options = r.options.clone().reset_state(true);
+        let mut watch = WatchOptions::default();
+        watch.poll_interval = Duration::from_millis(100);
+        let control = Control::new(jumelle::Mode::TwoWay);
+        let seen = Mutex::new(Vec::new());
+        let open = |_: &Resolved, o: jumelle::SyncOptions| -> io::Result<Session> {
+            let mut seen = seen.lock().unwrap();
+            seen.push(format!("{o:?}").contains("reset_state: true"));
+            if seen.len() == 2 {
+                control.stop();
+            }
+            // WSL still starting: nothing was opened.
+            Err(io::Error::new(io::ErrorKind::NotFound, "cold start"))
+        };
+        let result = run_with(&r, &watch, &control, None, None, &open, |_| {});
+        assert!(matches!(result, Ok(None)), "{result:?}");
+        assert_eq!(*seen.lock().unwrap(), [true, true]);
+    }
 }

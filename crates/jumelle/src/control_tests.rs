@@ -331,3 +331,139 @@ fn a_final_flush_that_failed_is_not_reported_as_a_lost_peer() {
         assert!(e.to_string().contains("the round failed"), "{e}");
     }
 }
+
+/// Rounds that run back to back (here a poll interval of 1 ms, shorter than any round)
+/// must not keep the loop from reading commands and the stop.
+#[test]
+fn commands_and_stop_are_served_while_rounds_run_back_to_back() {
+    let mut options = WatchOptions::default();
+    options.events = false;
+    options.poll_interval = Duration::from_millis(1);
+    options.rescan = None;
+    let mut e = Engine::start_with(Mode::TwoWay, SyncOptions::default(), options);
+    for i in 0..200 {
+        write(&e.windows, &format!("d/f{i}"), "x");
+    }
+    e.round(RoundCause::Poll);
+    let flush = e.control.request(Command::Flush, Duration::from_secs(10));
+
+    let started = Instant::now();
+    e.control.shutdown();
+    let thread = e.thread.take().unwrap();
+    while !thread.is_finished() && started.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !thread.is_finished() {
+        // Joining would hang the test run: report instead.
+        e.control.stop();
+        std::mem::forget(thread);
+        panic!(
+            "shutdown not honoured in {WAIT:?} (flush: {:?})",
+            flush.map(|_| ())
+        );
+    }
+    assert!(flush.is_ok(), "flush: {:?}", flush.map(|_| ()));
+    let report = thread.join().unwrap().unwrap();
+    assert!(report.is_some(), "the final flush ran");
+}
+
+/// A peer that sends its magic, then keepalives every 100 ms and nothing else (it never
+/// answers), until `alive` turns false; then it closes the connection.
+fn pretending_peer(alive: impl Fn() -> bool + Send + 'static) -> (io::PipeReader, io::PipeWriter) {
+    use std::io::{Read, Write};
+    let (from_peer, mut to_controller) = io::pipe().unwrap();
+    let (mut from_controller, to_peer) = io::pipe().unwrap();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 4096];
+        while from_controller.read(&mut b).is_ok_and(|n| n > 0) {}
+    });
+    std::thread::spawn(move || {
+        if to_controller.write_all(crate::wire::MAGIC).is_err() {
+            return;
+        }
+        while alive() && to_controller.write_all(&[4, 0, 0, 0, 0]).is_ok() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    (from_peer, to_peer)
+}
+
+#[test]
+fn keepalives_alone_cannot_hold_a_round_forever() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (from_peer, to_peer) = pretending_peer(|| true);
+    // Patience: 15 idle timeouts, here 3 s.
+    let options = SyncOptions::default().idle_timeout(Some(Duration::from_millis(200)));
+    let mut s = Session::from_streams(tmp.path(), from_peer, to_peer, options).unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(s.sync().map(|_| ()));
+    });
+    let got = rx.recv_timeout(WAIT).expect("the round still waits");
+    let e = got.expect_err("the peer never answered");
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+}
+
+/// A stop cuts the connection of a round whose peer keeps it waiting (here with
+/// keepalives, which reset the idle watchdog) once the grace period has passed, even with
+/// a patience far longer: `daemon stop` and Ctrl+C do not hang on such a peer.
+#[test]
+fn a_stop_cuts_a_round_its_peer_keeps_waiting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let windows = tmp.path().to_owned();
+    let mut options = WatchOptions::default();
+    options.events = false;
+    options.poll_interval = Duration::from_secs(3600);
+    options.rescan = None;
+    options.stop_grace = Duration::from_millis(300);
+    let control = Control::new(Mode::TwoWay);
+    let (connected_tx, connected) = mpsc::channel();
+    let connect = move || {
+        let mut child = crate::transport::long_running_child()?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let link = crate::transport::Link::new(child, stderr.expect("piped"));
+        // The pretender lives as long as the process (its output ends when it is stopped).
+        let alive = Arc::new(AtomicBool::new(true));
+        let flag = alive.clone();
+        std::thread::spawn(move || {
+            if let Some(mut out) = stdout {
+                let _ = io::copy(&mut out, &mut io::sink());
+            }
+            flag.store(false, Ordering::SeqCst);
+        });
+        let (from_peer, to_peer) = pretending_peer(move || alive.load(Ordering::SeqCst));
+        let session = Session::open(
+            &windows,
+            Box::new(from_peer),
+            Box::new(to_peer),
+            SyncOptions::default(),
+            Some(link),
+            None,
+        );
+        let _ = connected_tx.send(());
+        session
+    };
+    let handle = control.clone();
+    let thread = std::thread::spawn(move || run(connect, &options, &handle, |_| {}));
+    connected.recv_timeout(WAIT).expect("connected");
+    // The startup round now waits for a manifest that never comes.
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    control.shutdown();
+    while !thread.is_finished() && started.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !thread.is_finished() {
+        std::mem::forget(thread);
+        panic!("the stop did not cut the connection in {WAIT:?}");
+    }
+    let e = thread
+        .join()
+        .unwrap()
+        .expect_err("no final flush could run");
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "cut before the grace"
+    );
+}

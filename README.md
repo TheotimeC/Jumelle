@@ -218,7 +218,7 @@ durability = "durable"                # or "fast"
 max-file-size = "2GiB"
 max-entries = 1000000
 workers = 8                           # threads per side (default: CPU count, 2 to 8)
-idle-timeout = "120s"                 # stop a peer that makes no progress; "none" to disable
+idle-timeout = "120s"                 # stop a peer that makes no progress (keepalives alone: 15x this); "none" to disable
 ignore-file = ".jumelleignore"        # "" to disable
 hash-cache = true                     # keep Windows file hashes between runs (see below)
 conflicts = "alpha-wins"              # or "beta-wins", "freeze"; or the table below
@@ -581,7 +581,9 @@ figures, caveats and public sources:
   default `stdio` transport, which is also faster.
 - **Something is slow or stuck**: set `JUMELLE_TRACE=1` (and `WSLENV=JUMELLE_TRACE/u` to
   trace the peer too) to print each phase with timings. A session that makes no progress
-  for `idle-timeout` (120 s) is stopped with an explanation.
+  for `idle-timeout` (120 s) is stopped with an explanation; a peer that only sends
+  keepalives without answering, after 15 times that (30 min). Stopping (Ctrl+C, `daemon
+  stop`) cuts a peer that keeps the session waiting for 30 s.
 - **Many skipped "changed during the copy"**: a build or editor was writing at that
   moment; the next pass copies them.
 - **"kept: it still holds entries that are not synced"**: a folder was deleted on one side

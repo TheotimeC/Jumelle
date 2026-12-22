@@ -78,7 +78,11 @@ last one cut short.
 - When the writer opens the file again, it removes a cut tail before appending, so a cut
   line never glues itself to the next one.
 - Rotation renames `events.jsonl` to `events.1.jsonl` (and `.1` to `.2`...); a follower
-  (`tail -F`) reopens by name. Lines are never rewritten.
+  (`tail -F`) reopens by name. Lines are never rewritten. A reader that keeps the file open
+  without sharing deletion (most Windows programs) blocks the rename: the lines go on to
+  `events.jsonl`, which grows past the limit, the rotated files stay as they are, and the
+  next batch tries again. A transient `events.0.jsonl` may exist while a rotation is
+  completed.
 
 **Untrusted text.** Paths, details and error messages may come from the WSL side, which is
 untrusted. Both files:

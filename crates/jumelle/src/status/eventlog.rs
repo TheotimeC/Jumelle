@@ -6,11 +6,17 @@
 //! skip a last line without a newline, and lines that do not parse, never mistake it for an
 //! event. When the file is opened again, a cut tail is removed before anything is
 //! appended, so it cannot glue itself to the next line.
+//!
+//! A rotation that fails (a reader holds the file open without sharing deletion, as most
+//! Windows programs do) loses nothing: the lines go on to the current file, older files
+//! stay as they are, and the next batch tries again.
 
+use crate::trace::trace;
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Size and number of the rotated files.
@@ -70,12 +76,18 @@ impl EventLog {
 
     /// Appends complete lines (each ends with `\n`) and flushes them to the system.
     pub(crate) fn append(&mut self, lines: &[Vec<u8>]) -> io::Result<()> {
+        // One failed rotation per batch: the next batch tries again.
+        let mut may_rotate = true;
         for line in lines {
             if self.file.is_none() {
                 self.open()?;
             }
-            if self.size > 0 && self.size + line.len() as u64 > self.options.max_bytes {
-                self.rotate()?;
+            if may_rotate && self.size > 0 && self.size + line.len() as u64 > self.options.max_bytes
+            {
+                if let Err(e) = self.rotate() {
+                    trace!("status", "{} not rotated: {e}", self.path.display());
+                    may_rotate = false;
+                }
                 self.open()?;
             }
             if let Some(file) = &mut self.file {
@@ -107,6 +119,8 @@ impl EventLog {
     }
 
     /// `events.jsonl` becomes `events.1.jsonl`, `.1` becomes `.2`..., the oldest goes.
+    /// The current file moves aside first (to `.0`): if it cannot, nothing else moved,
+    /// and the caller keeps appending to it.
     fn rotate(&mut self) -> io::Result<()> {
         if let Some(mut file) = self.file.take() {
             file.flush()?;
@@ -116,15 +130,44 @@ impl EventLog {
             File::create(&self.path)?;
             return Ok(());
         }
+        let aside = rotated(&self.path, 0);
+        // A `.0` left by a rotation that failed halfway holds lines: finish that one
+        // first, and rotate the current file next time.
+        if !aside.exists() {
+            rename_retrying(&self.path, &aside)?;
+        }
         remove_if_present(&rotated(&self.path, keep))?;
         for n in (1..keep).rev() {
             let from = rotated(&self.path, n);
             if from.exists() {
-                std::fs::rename(&from, rotated(&self.path, n + 1))?;
+                rename_retrying(&from, &rotated(&self.path, n + 1))?;
             }
         }
-        std::fs::rename(&self.path, rotated(&self.path, 1))
+        rename_retrying(&aside, &rotated(&self.path, 1))
     }
+}
+
+/// A reader that opened the file without sharing deletion (most Windows programs) blocks
+/// a rename for the moment of its read, or for as long as it keeps the file open.
+fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if blocked(&e) && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Access denied, or a sharing violation (`ERROR_SHARING_VIOLATION`, which the standard
+/// library does not categorize).
+fn blocked(e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    e.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -259,6 +302,62 @@ mod tests {
         all.extend(numbers(&path));
         assert_eq!(all.last(), Some(&99));
         assert!(all.windows(2).all(|w| w[1] == w[0] + 1), "{all:?}");
+    }
+
+    /// Every line written, in order, across the rotated files and the current one.
+    fn history(path: &Path, keep: usize) -> Vec<u64> {
+        let mut all = Vec::new();
+        for n in (1..=keep).rev() {
+            if rotated(path, n).exists() {
+                all.extend(numbers(&rotated(path, n)));
+            }
+        }
+        all.extend(numbers(path));
+        all
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rotation_blocked_by_a_reader_loses_no_line_and_no_history() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.events.jsonl");
+        let mut log = EventLog::new(path.clone(), EventLogOptions::new(4096, 2));
+        let mut n = 0;
+        for _ in 0..60 {
+            log.append(&[line(n, 200)]).unwrap();
+            n += 1;
+        }
+        let before = (numbers(&rotated(&path, 2)), numbers(&rotated(&path, 1)));
+        assert!(!before.0.is_empty() && !before.1.is_empty());
+
+        // A reader that does not share deletion: the current file cannot be renamed.
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&path)
+            .unwrap();
+        for _ in 0..3 {
+            let batch: Vec<Vec<u8>> = (0..30).map(|i| line(n + i, 200)).collect();
+            log.append(&batch).unwrap();
+            n += 30;
+        }
+        let during = (numbers(&rotated(&path, 2)), numbers(&rotated(&path, 1)));
+        assert_eq!(during, before, "older files are kept as they were");
+        let all = history(&path, 2);
+        assert_eq!(all.last(), Some(&(n as u64 - 1)));
+        assert!(all.windows(2).all(|w| w[1] == w[0] + 1), "{all:?}");
+
+        // Once the reader is gone, the next batch rotates.
+        drop(reader);
+        log.append(&[line(n, 200)]).unwrap();
+        drop(log);
+        assert!(std::fs::metadata(&path).unwrap().len() <= 4096);
+        let all = history(&path, 2);
+        assert_eq!(all.last(), Some(&(n as u64)));
+        assert!(all.windows(2).all(|w| w[1] == w[0] + 1), "{all:?}");
+        assert!(!rotated(&path, 0).exists());
     }
 
     #[test]
