@@ -261,8 +261,10 @@ pub fn human(s: &Status, seen: &Observed, path: &Path) -> String {
         };
         let _ = writeln!(
             out,
-            "held deletions: {} on {}{id}, since {}; apply them with `{apply}`",
-            lot.count, lot.side, lot.created
+            "held changes: {} on {}{id}, since {}; apply them with `{apply}`",
+            lot.changes(),
+            lot.side,
+            lot.created
         );
     }
     let _ = writeln!(out, "status file: {}", path.display());

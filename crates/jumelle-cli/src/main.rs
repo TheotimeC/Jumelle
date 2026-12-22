@@ -102,7 +102,7 @@ enum Command {
     /// src/main.old.rs`.
     Restore(restore::RestoreArgs),
     /// Show what the last or running `sync`/`watch` of this pair reports in its
-    /// status.json: state, last round, conflicts, blocked paths, held deletions. Reads a
+    /// status.json: state, last round, conflicts, blocked paths, held changes. Reads a
     /// file only: takes no lock and starts no peer. A session that stopped, or whose
     /// heartbeat is older than three intervals, is shown as offline. Exit code: 0 synced, 1
     /// syncing, pending, conflict or offline, 2 error or no status.

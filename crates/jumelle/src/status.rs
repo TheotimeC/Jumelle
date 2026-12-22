@@ -89,7 +89,7 @@ pub enum State {
     Synced,
     /// A round is running.
     Syncing,
-    /// The last round left paths blocked or skipped (held deletions included).
+    /// The last round left paths blocked or skipped (held changes included).
     Pending,
     /// The last round left unresolved conflicts (and maybe blocked paths too).
     Conflict,
@@ -372,6 +372,20 @@ pub struct HeldLot {
     pub created: Timestamp,
 }
 
+impl HeldLot {
+    /// The held changes in words, as `jumelle conflicts` and `jumelle status` print them:
+    /// `3 deletion(s)`, `2 overwrite(s)` or `3 deletion(s) and 2 overwrite(s)`. A lot
+    /// written before the two counts existed reads as `count` deletions.
+    pub fn changes(&self) -> String {
+        let (d, o) = match (self.deletions, self.overwrites) {
+            (0, 0) => (self.count, 0),
+            counts => counts,
+        };
+        let n = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        crate::decisions::describe(n(d), n(o))
+    }
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -547,7 +561,7 @@ pub struct Facts {
     pub failure: Option<Failure>,
     /// Unresolved conflicts after the last successful round.
     pub conflicts: u64,
-    /// Blocked paths after the last successful round (held deletions included).
+    /// Blocked paths after the last successful round (held changes included).
     pub blocked: u64,
     /// Changes the mode or direction keeps queued after the last successful round.
     pub queued: u64,
@@ -561,7 +575,7 @@ pub struct Facts {
 /// | last failure is a lost connection | `offline` |
 /// | last failure is another error | `error` |
 /// | unresolved conflicts | `conflict` |
-/// | blocked paths (held deletions included) | `pending` |
+/// | blocked paths (held changes included) | `pending` |
 /// | changes queued by the mode or direction | `pending` |
 /// | otherwise | `synced` |
 pub fn derive_state(f: &Facts) -> State {

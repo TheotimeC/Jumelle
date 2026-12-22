@@ -31,7 +31,7 @@
 //!   alone is an older agreed state, which is safe, and the next write starts again from
 //!   a snapshot. A journal of format 1 names no snapshot: it is replayed only on a
 //!   snapshot of format 2 (which 0.3 cannot write), or if it holds nothing to replay.
-//! * `<key>.decisions`, what waits for the user (held deletions, frozen conflicts) as
+//! * `<key>.decisions`, what waits for the user (held changes, frozen conflicts) as
 //!   described in [`crate::decisions`]; replaced atomically when it changes (ADR 0017).
 //!
 //! A missing or damaged snapshot reads as "no agreed state" (its journal is then

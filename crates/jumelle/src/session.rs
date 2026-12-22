@@ -74,11 +74,11 @@ pub struct Session {
     open_lots: Vec<OpenLot>,
     /// Held while `state_file` is set: one owner per folder pair.
     lock: Option<PairLock>,
-    /// What waits for the user: held deletions and frozen conflicts (ADR 0017).
+    /// What waits for the user: held changes and frozen conflicts (ADR 0017).
     decisions: Decisions,
     /// The decisions file does not match `decisions`: rewrite it at the next round.
     decisions_dirty: bool,
-    /// Lot ids of held deletions when there is no journal to number them.
+    /// Lot ids of held changes when there is no journal to number them.
     memory_lots: u64,
     /// Why the last round refused to resolve a path; the session stays usable.
     refused: Option<String>,
@@ -1833,7 +1833,7 @@ pub(crate) fn saved_decisions(
         && matches!(Decisions::decode(&bytes), Ok(None))
     {
         Some(format!(
-            "the decisions file of this pair ({}) is damaged: the held deletions and frozen \
+            "the decisions file of this pair ({}) is damaged: the held changes and frozen \
              conflicts it recorded cannot be listed",
             decisions_file.display()
         ))

@@ -121,7 +121,7 @@ pub(crate) struct Decisions {
     /// The latest held lot; a newer one supersedes it.
     pub held: Option<HeldLotRecord>,
     pub frozen: BTreeMap<String, FrozenRecord>,
-    /// The highest lot id ever given to held deletions on this pair (0: none). The
+    /// The highest lot id ever given to held changes on this pair (0: none). The
     /// journal never numbers a record at or below it again, even after losing records,
     /// so an id a report showed never names another lot.
     pub last_lot: u64,
@@ -150,6 +150,14 @@ pub struct HeldLot {
     pub created: SystemTime,
 }
 
+impl HeldLot {
+    /// The held changes in words: `3 deletion(s)`, `2 overwrite(s)` or
+    /// `3 deletion(s) and 2 overwrite(s)`.
+    pub fn changes(&self) -> String {
+        describe(self.deletions, self.overwrites)
+    }
+}
+
 /// A conflict left in place by its policy (`freeze`), as the last round that looked at it
 /// found it, waiting for `jumelle resolve <path> --keep windows|wsl` (or
 /// [`Session::resolve`](crate::Session::resolve)).
@@ -173,7 +181,7 @@ pub struct FrozenConflict {
     pub rule: String,
 }
 
-/// What waits for the user on a folder pair: frozen conflicts and held deletions.
+/// What waits for the user on a folder pair: frozen conflicts and held changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PendingDecisions {
