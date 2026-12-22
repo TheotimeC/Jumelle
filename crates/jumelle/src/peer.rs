@@ -9,6 +9,7 @@ use crate::{
     Side, Transport,
     apply::{LocalPlan, apply},
     events::EventSource,
+    limits::{PEER_ACK, Pacer, peer_limits_from_env},
     protocol::{
         DisplaceOutcome, Entry, Failure, Identity, MoveOutcome, PreservedQuery, Reply, Request,
         RestoreReply, RestoreRequest, RoundConfig, WatchConfig, WatchStatus, WireDisplace,
@@ -18,7 +19,7 @@ use crate::{
     scan::{HashCache, ScanConfig, matcher, scan},
     scope::{Dirty, Wake},
     store::{self, Bin, Meta, RestoreError, Restored},
-    transfer::{Outcome, parse, receive_files, send_files},
+    transfer::{Outcome, Pacing, parse, receive_files, send_files},
     tree::Tree,
     wire::{FrameReader, SharedWriter, authenticate, invalid},
 };
@@ -52,7 +53,7 @@ pub fn serve(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
-    serve_with(root, input, output, Duplex::Full, None)
+    serve_with(root, input, output, Duplex::Full, None, None)
 }
 
 /// How the data phase of a round uses the stream.
@@ -147,6 +148,7 @@ pub(crate) fn serve_with(
     output: impl Write + Send + 'static,
     duplex: Duplex,
     tap: Option<DirtyTap>,
+    pacer: Option<Arc<Pacer>>,
 ) -> io::Result<()> {
     let out = SharedWriter::new(Box::new(output));
     out.magic()?;
@@ -213,7 +215,16 @@ pub(crate) fn serve_with(
         if let Some(w) = &watch {
             w.dirty.hold(true);
         }
-        let result = round(tree, &cfg, ignore, &mut cache, &mut input, &out, duplex);
+        let result = round(
+            tree,
+            &cfg,
+            ignore,
+            &mut cache,
+            &mut input,
+            &out,
+            duplex,
+            pacer.as_ref(),
+        );
         // Cached folder handles would keep others from renaming those folders (Windows).
         tree.reset();
         if let Some(w) = &watch {
@@ -224,6 +235,7 @@ pub(crate) fn serve_with(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn round(
     tree: &Tree,
     cfg: &RoundConfig,
@@ -232,8 +244,12 @@ fn round(
     input: &mut FrameReader,
     out: &SharedWriter,
     duplex: Duplex,
+    pacer: Option<&Arc<Pacer>>,
 ) -> io::Result<()> {
     tree.reset();
+    if let Some(p) = pacer {
+        p.begin_round();
+    }
     let max_entries = usize::try_from(cfg.max_entries).unwrap_or(usize::MAX);
     let mut scan_cfg = ScanConfig {
         ignore,
@@ -241,6 +257,9 @@ fn round(
         max_entries,
         workers: usize::from(cfg.workers).max(1),
         scope: cfg.scope.clone(),
+        // Only the scan is paced here: the copies are paced by the controller, which
+        // knows which of them replace a file moved aside (ADR 0023).
+        pace: pacer.cloned(),
     };
     if let Some(scope) = &mut scan_cfg.scope
         && !scope.sanitize()
@@ -261,7 +280,16 @@ fn round(
         let result = (|| {
             let (identity, meta) = open_meta(tree, cfg);
             out.message(&identity)?;
-            let scanned = scan(tree, &scan_cfg, cache, Side::Wsl)?;
+            let scanned = match pacer {
+                // On a thread of its own, which ends with it: Linux does not let a thread
+                // take back the priority it gave up.
+                Some(_) => std::thread::scope(|s| {
+                    s.spawn(|| scan(tree, &scan_cfg, cache, Side::Wsl))
+                        .join()
+                        .unwrap_or_else(|_| Err(io::Error::other("scan thread panicked")))
+                })?,
+                None => scan(tree, &scan_cfg, cache, Side::Wsl)?,
+            };
             let entries: Vec<Entry> = scanned.files.iter().map(|(k, v)| (k.clone(), *v)).collect();
             out.list(&entries)?;
             out.list(&scanned.dirs.iter().collect::<Vec<_>>())?;
@@ -372,16 +400,23 @@ fn round(
             tree.reset();
 
             if duplex == Duplex::Half {
-                send_files(tree, &outgoing, out, workers)?;
+                send_files(tree, &outgoing, out, workers, Pacing::default())?;
                 trace!("peer", "send done");
             }
             let outcomes = std::thread::scope(|data| {
                 let sender = data.spawn(|| match duplex {
-                    Duplex::Full => send_files(tree, &outgoing, out, workers),
+                    Duplex::Full => send_files(tree, &outgoing, out, workers, Pacing::default()),
                     Duplex::Half => Ok(()),
                 });
-                let received =
-                    receive_files(tree, &incoming, input, cfg.durability, workers, &|_| {});
+                let received = receive_files(
+                    tree,
+                    &incoming,
+                    input,
+                    cfg.durability,
+                    workers,
+                    Pacing::default(),
+                    &|_| {},
+                );
                 trace!("peer", "receive done: {:?}", received.as_ref().map(|_| ()));
                 let sent = sender
                     .join()
@@ -530,10 +565,27 @@ pub(crate) fn expand_home(root: &Path) -> io::Result<PathBuf> {
 /// This is what the `jumelle-peer` binary does.
 pub fn serve_peer(root: &Path, transport: Transport) -> io::Result<()> {
     let root = expand_home(root)?;
+    // Limits come only from the controller, in the environment of the `wsl.exe` it
+    // started (ADR 0023). The line on stderr tells it they were understood.
+    let pacer = match peer_limits_from_env() {
+        Some(Ok((limits, budget))) if !limits.is_unlimited() => {
+            eprintln!("{PEER_ACK}: {}", limits.describe());
+            Some(Arc::new(Pacer::peer(limits, budget)))
+        }
+        Some(Ok(_)) => {
+            eprintln!("{PEER_ACK}: none");
+            None
+        }
+        Some(Err(e)) => {
+            eprintln!("jumelle-peer: limits ignored: {e}");
+            None
+        }
+        None => None,
+    };
     let stdin = raw_stdin()?;
     let stdout = raw_stdout()?;
     match transport {
-        Transport::WslStdio => serve(&root, stdin, stdout),
+        Transport::WslStdio => serve_with(&root, stdin, stdout, Duplex::Full, None, pacer),
         Transport::LocalTcp => {
             let (mut stdin, mut stdout) = (stdin, stdout);
             let mut key = [0; 32];
@@ -545,7 +597,14 @@ pub fn serve_peer(root: &Path, transport: Transport) -> io::Result<()> {
             stream.set_nodelay(true)?;
             let mut auth = stream.try_clone()?;
             authenticate(&mut auth, &key, true)?;
-            serve_with(&root, stream.try_clone()?, stream, Duplex::Half, None)
+            serve_with(
+                &root,
+                stream.try_clone()?,
+                stream,
+                Duplex::Half,
+                None,
+                pacer,
+            )
         }
     }
 }

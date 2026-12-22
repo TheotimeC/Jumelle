@@ -78,10 +78,12 @@ impl FolderPair {
     /// the process start (about 100-200 ms) and re-reads only changed files.
     pub fn connect(&self, transport: Transport, options: SyncOptions) -> io::Result<Session> {
         self.validate()?;
+        let limits = crate::limits::peer_env(&options);
+        let limits = limits.as_deref();
         let (input, output, link): (Box<dyn Read + Send>, Box<dyn Write + Send>, Link) =
             match transport {
                 Transport::WslStdio => {
-                    let (link, stdin, stdout) = self.spawn("stdio")?;
+                    let (link, stdin, stdout) = self.spawn("stdio", limits)?;
                     let activity = Activity::new();
                     link.watch(activity.clone(), options.idle_timeout);
                     (
@@ -91,7 +93,8 @@ impl FolderPair {
                     )
                 }
                 Transport::LocalTcp => {
-                    let (link, stream, (input, output)) = self.spawn_tcp(options.idle_timeout)?;
+                    let (link, stream, (input, output)) =
+                        self.spawn_tcp(options.idle_timeout, limits)?;
                     // The WSL relay does not always forward a dead peer's reset: close the
                     // socket ourselves when the process ends.
                     link.close_on_exit(stream);
@@ -158,31 +161,16 @@ impl FolderPair {
         )
     }
 
-    /// Starts `jumelle-peer <mode> <linux_root>` inside WSL.
-    fn spawn(&self, mode: &str) -> io::Result<(Link, ChildStdin, ChildStdout)> {
-        let mut command = Command::new("wsl.exe");
-        if !self.distribution.is_empty() {
-            command.args(["--distribution", &self.distribution]);
-        }
-        command.arg("--exec");
-        match self.peer.strip_prefix("~/") {
-            // `--exec` does not expand `~`: let a shell prefix $HOME, passing every value
-            // as a positional argument (nothing is interpolated into the script).
-            Some(relative) => command.args(["/bin/sh", "-c", r#"exec "$HOME/$0" "$@""#, relative]),
-            None => command.arg(&self.peer),
-        };
-        // A console of its own, hidden: Ctrl+C in the user's console must reach only the
-        // controller, which then runs its final flush over this peer (SPEC §5.4), and a
-        // daemon (no console) must not flash a window for each peer it starts.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+    /// Starts `jumelle-peer <mode> <linux_root>` inside WSL, with its limits (ADR 0023)
+    /// in its environment: a variable of this process's child only, passed into WSL by
+    /// `WSLENV`. No shell sees its value, and a peer that does not know it ignores it.
+    fn spawn(
+        &self,
+        mode: &str,
+        limits: Option<&str>,
+    ) -> io::Result<(Link, ChildStdin, ChildStdout)> {
+        let mut command = self.command(mode, limits);
         let mut child = command
-            .arg(mode)
-            .arg(&self.linux_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -202,16 +190,57 @@ impl FolderPair {
         Ok((Link::new(child, stderr), stdin, stdout))
     }
 
+    /// The `wsl.exe` command line of [`spawn`](Self::spawn), without its pipes.
+    fn command(&self, mode: &str, limits: Option<&str>) -> Command {
+        let mut command = Command::new("wsl.exe");
+        if let Some(value) = limits {
+            let name = crate::limits::PEER_ENV;
+            let wslenv = match std::env::var("WSLENV") {
+                Ok(list) if !list.is_empty() => format!("{list}:{name}"),
+                _ => name.to_owned(),
+            };
+            command.env(name, value).env("WSLENV", wslenv);
+        } else {
+            // Only the config file sets limits: not a variable this process inherited.
+            command.env_remove(crate::limits::PEER_ENV);
+        }
+        if !self.distribution.is_empty() {
+            command.args(["--distribution", &self.distribution]);
+        }
+        command.arg("--exec");
+        match self.peer.strip_prefix("~/") {
+            // `--exec` does not expand `~`: let a shell prefix $HOME, passing every value
+            // as a positional argument (nothing is interpolated into the script).
+            Some(relative) => command.args(["/bin/sh", "-c", r#"exec "$HOME/$0" "$@""#, relative]),
+            None => command.arg(&self.peer),
+        };
+        // A console of its own, hidden: Ctrl+C in the user's console must reach only the
+        // controller, which then runs its final flush over this peer (SPEC §5.4), and a
+        // daemon (no console) must not flash a window for each peer it starts.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        command.arg(mode).arg(&self.linux_root);
+        command
+    }
+
     /// Starts a TCP peer and connects to it. The WSL localhost relay usually exposes the
     /// peer's port within about a second, but now and then never does (measured: about one
     /// start in twenty, under load); such a peer is replaced by a fresh one.
-    fn spawn_tcp(&self, idle: Option<Duration>) -> io::Result<(Link, TcpStream, Streams)> {
+    fn spawn_tcp(
+        &self,
+        idle: Option<Duration>,
+        limits: Option<&str>,
+    ) -> io::Result<(Link, TcpStream, Streams)> {
         // Measured: the port shows up after 0.6 or 1.1 s (the relay polls); the last
         // start gets a long budget in case the machine is just very slow.
         let budgets = [4, 4, 20].map(Duration::from_secs);
         let mut last = None;
         for budget in budgets {
-            let (link, stdin, stdout) = self.spawn("tcp")?;
+            let (link, stdin, stdout) = self.spawn("tcp", limits)?;
             match tcp(stdin, stdout, budget, idle) {
                 Ok((stream, streams)) => return Ok((link, stream, streams)),
                 Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
@@ -488,6 +517,22 @@ impl Link {
         }
     }
 
+    /// Whether the peer printed `needle` on its standard error, waiting up to `wait` for
+    /// it (the reader thread may not have read it yet).
+    pub(crate) fn stderr_has(&self, needle: &str, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            let found = {
+                let tail = lock(&self.stderr);
+                tail.windows(needle.len()).any(|w| w == needle.as_bytes())
+            };
+            if found || Instant::now() >= deadline {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A handle that can cut this link from another thread; `waiting` is the session
     /// reader's.
     pub(crate) fn breaker(&self, waiting: Arc<Waiting>) -> Breaker {
@@ -658,8 +703,17 @@ fn decode_stderr(bytes: &[u8]) -> String {
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     };
+    // The line that says the limits were applied explains no failure.
+    let text: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with(crate::limits::PEER_ACK))
+        .collect();
     // The peer is untrusted: what it prints must not drive the terminal.
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     crate::report::printable(&text).into_owned()
 }
 
@@ -690,6 +744,111 @@ pub(crate) fn long_running_child() -> io::Result<Child> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    fn pair(peer: &str) -> FolderPair {
+        FolderPair {
+            windows_root: std::env::temp_dir(),
+            distribution: "Ubuntu".into(),
+            linux_root: "~/app".into(),
+            peer: peer.into(),
+        }
+    }
+
+    fn env_of(command: &Command, name: &str) -> Option<Option<String>> {
+        command
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(name))
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    /// The limits reach the peer in its environment (listed in WSLENV so that WSL passes
+    /// it in), never on its command line, through the `~/` shell too; without limits the
+    /// variable is removed, so an inherited one never reaches it (ADR 0023).
+    #[test]
+    fn limits_reach_the_peer_in_its_environment_only() {
+        let options = SyncOptions::default().limits(crate::Limits {
+            cpu: Some(0.25),
+            max_rate: Some(50 << 20),
+            priority: crate::Priority::Low,
+        });
+        let value = crate::limits::peer_env(&options).unwrap();
+        assert_eq!(
+            value,
+            "v1;cpu=0.25;rate=52428800;priority=low;budget-ms=30000"
+        );
+        for peer in ["~/.local/bin/jumelle-peer", "/opt/jumelle-peer"] {
+            let command = pair(peer).command("stdio", Some(&value));
+            assert_eq!(
+                env_of(&command, crate::limits::PEER_ENV),
+                Some(Some(value.clone()))
+            );
+            let wslenv = env_of(&command, "WSLENV").flatten().unwrap();
+            assert!(
+                wslenv.split(':').any(|v| v == crate::limits::PEER_ENV),
+                "{wslenv}"
+            );
+            assert!(
+                command
+                    .get_args()
+                    .all(|a| !a.to_string_lossy().contains("rate=")),
+                "never an argument"
+            );
+            let unlimited = pair(peer).command("stdio", None);
+            assert_eq!(env_of(&unlimited, crate::limits::PEER_ENV), Some(None));
+            assert_eq!(env_of(&unlimited, "WSLENV"), None);
+        }
+        // Nothing to pace (priority only): no budget, and no limits at all: no variable.
+        let low = SyncOptions::default().limits(crate::Limits {
+            priority: crate::Priority::Low,
+            ..crate::Limits::default()
+        });
+        assert_eq!(
+            crate::limits::peer_env(&low).as_deref(),
+            Some("v1;priority=low;budget-ms=0")
+        );
+        assert_eq!(crate::limits::peer_env(&SyncOptions::default()), None);
+        // A short idle timeout shortens the budget to a quarter of the patience.
+        let short = options.idle_timeout(Some(Duration::from_secs(4)));
+        assert_eq!(crate::limits::peer_budget(&short), Duration::from_secs(15));
+    }
+
+    /// A peer that applies its limits says so on stderr; an older one says nothing, and
+    /// the line never shows in an error's "peer output".
+    #[test]
+    fn the_peer_acknowledgement_is_read_from_stderr() -> io::Result<()> {
+        let spawn = |text: &str| -> io::Result<Link> {
+            #[cfg(windows)]
+            let mut command = {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", &format!("echo {text} 1>&2")]);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut command = {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", &format!("echo '{text}' >&2")]);
+                c
+            };
+            let mut child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let stderr = child.stderr.take().unwrap();
+            Ok(Link::new(child, stderr))
+        };
+        let new = spawn("jumelle-peer: limits applied: cpu 25%")?;
+        assert!(new.stderr_has(crate::limits::PEER_ACK, Duration::from_secs(5)));
+        let old = spawn("something else")?;
+        let started = Instant::now();
+        assert!(!old.stderr_has(crate::limits::PEER_ACK, Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            decode_stderr(b"jumelle-peer: limits applied: cpu 25%\nboom\n"),
+            "boom"
+        );
+        Ok(())
+    }
 
     #[test]
     fn time_in_writes_a_slow_reader_drains_adds_up() -> io::Result<()> {

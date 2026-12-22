@@ -284,6 +284,80 @@ struct Config {
     watch: WatchConfig,
     #[serde(default)]
     status: StatusConfig,
+    #[serde(default)]
+    limits: LimitsConfig,
+}
+
+/// The `[limits]` table of `jumelle.toml` (ADR 0023): what Jumelle may use on each side.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct LimitsConfig {
+    /// Share of all logical processors, `"25%"` (1% to 100%).
+    cpu: Option<String>,
+    /// Content bytes per second, `"50MiB/s"` (at least 1MiB/s).
+    max_rate: Option<String>,
+    /// `"normal"` (default) or `"low"`.
+    priority: Option<PriorityArg>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PriorityArg {
+    Normal,
+    Low,
+}
+
+impl LimitsConfig {
+    fn resolve(&self) -> io::Result<jumelle::Limits> {
+        let limits = jumelle::Limits {
+            cpu: self
+                .cpu
+                .as_deref()
+                .map(parse_percent)
+                .transpose()
+                .map_err(invalid)?,
+            max_rate: self
+                .max_rate
+                .as_deref()
+                .map(parse_rate)
+                .transpose()
+                .map_err(invalid)?,
+            priority: match self.priority {
+                Some(PriorityArg::Low) => jumelle::Priority::Low,
+                Some(PriorityArg::Normal) | None => jumelle::Priority::Normal,
+            },
+        };
+        limits.validate().map_err(invalid)?;
+        Ok(limits)
+    }
+}
+
+/// `"25%"` as 0.25. Only a percentage is accepted, so that `cpu = "2"` (cores? percent?)
+/// is not guessed.
+pub fn parse_percent(text: &str) -> Result<f64, String> {
+    let bad = || format!("limits.cpu must be a percentage such as \"25%\", not {text:?}");
+    let number = text.trim().strip_suffix('%').ok_or_else(bad)?;
+    let value: f64 = number.trim().parse().map_err(|_| bad())?;
+    if !(1.0..=100.0).contains(&value) {
+        return Err(format!(
+            "limits.cpu must be between 1% and 100%, not {text:?}"
+        ));
+    }
+    Ok(value / 100.0)
+}
+
+/// `"50MiB/s"` (also `"50MiB"`, per second implied) as bytes per second.
+pub fn parse_rate(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let size = t.strip_suffix("/s").unwrap_or(t);
+    let bytes =
+        parse_size(size).map_err(|e| format!("limits.max-rate: {e} (example: \"50MiB/s\")"))?;
+    if bytes < jumelle::MIN_RATE {
+        return Err(format!(
+            "limits.max-rate must be at least 1MiB/s, not {text:?}"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// The `[status]` table of `jumelle.toml` (ADR 0018).
@@ -547,6 +621,10 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
     }
     if let Some(n) = args.workers.or(config.workers) {
         options = options.workers(n);
+    }
+    let limits = config.limits.resolve()?;
+    if !limits.is_unlimited() {
+        options = options.limits(limits);
     }
     if !args.no_hash_cache && config.hash_cache != Some(false) {
         options = options.hash_cache_dir(local_dir("hash-cache"));
@@ -995,6 +1073,13 @@ ignore = [
 # events-max-size = "8MiB"               # rotate above this size
 # events-keep = 3                        # rotated files kept
 # heartbeat = "5s"                       # status.json rewritten at least this often
+
+# What Jumelle may use on each side while it syncs (nothing is limited by default). The
+# limits slow bursts down, never change what is synced; `workers` above sets the threads.
+# [limits]
+# cpu = "25%"                            # share of all logical processors, over about 1 s
+# max-rate = "50MiB/s"                   # file content copied or read for hashing, per side
+# priority = "low"                       # let other programs go first (default "normal")
 "#;
 
 pub fn init(windows: Option<PathBuf>, linux: Option<String>, force: bool) -> io::Result<()> {
@@ -1574,6 +1659,70 @@ mod mode_tests {
         let cli = <Cli as clap::Parser>::try_parse_from(argv)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         resolve(&cli.sync)
+    }
+
+    #[test]
+    fn limits_table_parses_is_checked_and_is_absent_by_default() {
+        use jumelle::{Limits, Priority};
+        let limits = |file: &str| resolved(file, &[]).map(|r| r.options.resource_limits().clone());
+        assert_eq!(limits("").unwrap(), Limits::default());
+        assert_eq!(limits("[limits]").unwrap(), Limits::default());
+        assert_eq!(
+            limits("[limits]\ncpu = '25%'\nmax-rate = '50MiB/s'\npriority = 'low'").unwrap(),
+            Limits {
+                cpu: Some(0.25),
+                max_rate: Some(50 << 20),
+                priority: Priority::Low,
+            }
+        );
+        assert_eq!(
+            limits("[limits]\nmax-rate = '2MB'\npriority = 'normal'").unwrap(),
+            Limits {
+                max_rate: Some(2_000_000),
+                ..Limits::default()
+            }
+        );
+        assert_eq!(limits("[limits]\ncpu = '100 %'").unwrap().cpu, Some(1.0));
+        for bad in [
+            "cpu = '0%'",
+            "cpu = '0.5%'",
+            "cpu = '101%'",
+            "cpu = '25'",
+            "cpu = 25",
+            "cpu = 'a lot'",
+            "max-rate = '100KiB/s'",
+            "max-rate = '50MiB/h'",
+            "max-rate = 50",
+            "priority = 'high'",
+            "memory = '1GiB'",
+            "workers = 2",
+        ] {
+            let e = limits(&format!("[limits]\n{bad}")).expect_err(bad);
+            assert!(
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+                ),
+                "{bad}: {e}"
+            );
+        }
+        // The template's table, uncommented, is valid.
+        let text = TEMPLATE
+            .replace("{windows}", &toml_string("C:/x"))
+            .replace("{linux}", &toml_string("~/x"))
+            .replace("# [limits]", "[limits]")
+            .replace("# cpu =", "cpu =")
+            .replace("# max-rate =", "max-rate =")
+            .replace("# priority =", "priority =");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            c.limits.resolve().unwrap(),
+            Limits {
+                cpu: Some(0.25),
+                max_rate: Some(50 << 20),
+                priority: Priority::Low,
+            }
+        );
     }
 
     #[test]

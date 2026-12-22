@@ -275,6 +275,10 @@ pub struct SyncOptions {
     pub(crate) trash_max_bytes: u64,
     pub(crate) progress: Option<ProgressFn>,
     pub(crate) lock_slot: Option<crate::lock::LockSlot>,
+    /// Resource limits on each side (ADR 0023); the pacer exists only when one is set,
+    /// shared by every clone so that a stop that lifts it lifts it for all.
+    pub(crate) limits: crate::Limits,
+    pub(crate) pacer: Option<Arc<crate::limits::Pacer>>,
 }
 
 /// Which rounds may go past the mass-change guard ([`SyncOptions::allow_mass_delete`]).
@@ -339,6 +343,8 @@ impl Default for SyncOptions {
             trash_max_bytes: 2 << 30,
             progress: None,
             lock_slot: None,
+            limits: crate::Limits::default(),
+            pacer: None,
         }
     }
 }
@@ -417,6 +423,23 @@ impl SyncOptions {
     pub fn workers(mut self, workers: usize) -> Self {
         self.workers = workers.clamp(1, 64);
         self
+    }
+
+    /// Limits what the session uses on each side (`[limits]` in jumelle.toml, ADR 0023):
+    /// CPU time and content bytes paced in the worker loops, and a lower priority for the
+    /// worker threads. They may slow a sync, never change its result. The WSL side gets
+    /// them through the environment of the peer it starts; a peer older than 0.4 ignores
+    /// them (the copies are still paced, by this side). Unlimited by default.
+    pub fn limits(mut self, limits: crate::Limits) -> Self {
+        self.pacer = (!limits.is_unlimited())
+            .then(|| Arc::new(crate::limits::Pacer::controller(limits.clone())));
+        self.limits = limits;
+        self
+    }
+
+    /// The limits set with [`limits`](Self::limits).
+    pub fn resource_limits(&self) -> &crate::Limits {
+        &self.limits
     }
 
     /// Plans without writing anything: the report lists what would be copied, deleted
@@ -663,6 +686,7 @@ impl fmt::Debug for SyncOptions {
             .field("trash_max_bytes", &self.trash_max_bytes)
             .field("progress", &self.progress.is_some())
             .field("keep_pair_lock", &self.lock_slot.is_some())
+            .field("limits", &self.limits)
             .finish()
     }
 }

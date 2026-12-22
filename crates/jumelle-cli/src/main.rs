@@ -363,6 +363,7 @@ fn run_sync(args: &SyncArgs) -> io::Result<u8> {
         &engine::wsl,
     )?;
     let result = session.sync();
+    let warning = result.is_ok().then(|| session.limits_warning()).flatten();
     if let Some(reporter) = &reporter {
         reporter.sync_result(&result);
         // Before the session releases the pair lock.
@@ -371,6 +372,9 @@ fn run_sync(args: &SyncArgs) -> io::Result<u8> {
     drop(session);
     let report = result?;
     clear_progress(out);
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
+    }
     print_report(&report, out);
     Ok(if report.is_converged() { 0 } else { 1 })
 }
@@ -556,6 +560,7 @@ fn on_watch_event(
                 Some(io::Error::new(error.kind(), error.to_string()));
             control.stop();
         }
+        WatchEvent::Warning(warning) => eprintln!("warning: {warning}"),
         WatchEvent::Disconnected { error, retry_in } => {
             // WSL restarted, laptop resumed...: reconnected with a growing delay.
             eprintln!(

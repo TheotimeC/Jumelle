@@ -21,7 +21,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   `jumelle daemon status` exits `2` asking to restart it.
 - **The peer can stay.** The wire protocol is unchanged (`JUMELLE4`, protocol 4), so the
   0.3.0 peer works; `jumelle doctor` warns that it comes from another release until
-  `jumelle install-peer` replaces it.
+  `jumelle install-peer` replaces it. A 0.3.0 peer ignores the new `[limits]` (Jumelle
+  warns once); the Windows side and the copies still apply them.
 - **The agreed state is migrated**: the 0.3 `<pair>.state` is read as it is and rewritten
   as format 3 plus a `<pair>.journal` at the first write. No `--reset-state`; nothing is
   copied again.
@@ -182,6 +183,19 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - Fuzz targets `decisions_decode`, `journal_decode` (the journal of the agreed state,
   replayed and recovered), `ipc_decode` (the daemon's named-pipe frames) and
   `sddl_decode` (the owner and label of whatever holds the daemon's pipe name).
+- Resource limits (ADR 0023): an optional `[limits]` table in `jumelle.toml` with `cpu`
+  (Jumelle's CPU time as a share of all logical processors, per side, `"1%"` to
+  `"100%"`), `max-rate` (content bytes hashed plus copied per second, per side, at least
+  `1MiB/s`) and `priority = "low"` (background CPU, I/O and memory priority for the
+  worker threads on Windows; nice 10 and the idle I/O class in WSL). Limits make rounds
+  longer, never different: steps that move a file aside and replace it never wait, and a
+  stop lifts the limits for the final flush. Each daemon session has its own. The peer
+  receives its limits at launch, in its environment (no protocol change), and slows its
+  scan and hashing by at most 30 s per round; the stop grace and the final-flush bound
+  grow by that much when it has limits. A 0.3.0 peer ignores them, and `sync`, `run` and
+  the daemon warn once: run `jumelle install-peer`. Without `[limits]` nothing changes
+  (measured: `docs/measurements/2026-12-22-resource-limits.md`). No memory limit: memory
+  grows with the number of files (bounded by `max-entries`) and with `workers`.
 
 ### Fixed
 

@@ -217,6 +217,9 @@ pub enum WatchEvent<'a> {
     Mode(&'a WatchMode),
     /// A round finished.
     Round(&'a Round),
+    /// Something the user should know that is not an error, given once (a WSL peer that
+    /// ignores `[limits]`, ADR 0023). Already safe to print.
+    Warning(&'a str),
     /// The connection failed (WSL restarted, laptop resumed...); reconnecting.
     Disconnected {
         /// What went wrong.
@@ -1202,7 +1205,18 @@ fn serve(
     let flush_wait = patience.map_or(options.final_flush_wait, |p| {
         options.final_flush_wait.min(p)
     });
-    let _armed = stop.arm(session.breaker(), options.stop_grace, flush_wait);
+    // A stop lifts this side's pacing at once; the peer cannot be told (no protocol
+    // change), so a stopping round may wait for its paced scan: at most its budget more
+    // (ADR 0023).
+    if let Some(pacer) = &session.options().pacer {
+        pacer.attach(stop);
+    }
+    let extra = crate::limits::peer_budget(session.options());
+    let _armed = stop.arm(
+        session.breaker(),
+        options.stop_grace + extra,
+        flush_wait + extra,
+    );
     let mut run = Run {
         options,
         stop,
@@ -1281,6 +1295,9 @@ fn serve(
                     on_event(WatchEvent::Round(&round));
                     round.report
                 });
+                if let Some(warning) = session.limits_warning() {
+                    on_event(WatchEvent::Warning(&warning));
+                }
                 return Ok(report);
             }
             Action::Stop => return Ok(None),
@@ -1309,6 +1326,9 @@ fn serve(
         *established = true;
         if let Some(round) = round {
             on_event(WatchEvent::Round(&round));
+        }
+        if let Some(warning) = session.limits_warning() {
+            on_event(WatchEvent::Warning(&warning));
         }
         if let Some(reason) = run.degraded.take() {
             on_event(WatchEvent::Mode(&WatchMode::Polling { reason }));

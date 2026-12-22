@@ -1190,6 +1190,9 @@ impl Worker {
                         .line(&self.name, &format!("{} round: {r}", round.cause));
                 }
             }
+            WatchEvent::Warning(warning) => {
+                self.log.line(&self.name, &format!("warning: {warning}"));
+            }
             WatchEvent::Disconnected { error, retry_in } => {
                 let busy = error.kind() == io::ErrorKind::ResourceBusy;
                 self.set_note(if busy {

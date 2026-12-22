@@ -42,6 +42,7 @@ fn scan_stamps(tree: &Tree, listing: Listing) -> HashCache {
         max_entries: 100_000,
         workers: 4,
         scope: None,
+        pace: None,
     };
     tree.reset();
     let mut cache = HashCache::default();

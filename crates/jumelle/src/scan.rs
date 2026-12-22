@@ -9,6 +9,7 @@ mod ntfs;
 
 use crate::{
     SkipReason, Skipped,
+    limits::{Pacer, Worker},
     options::Side,
     scope::{Scope, is_ignored},
     trace::trace,
@@ -43,6 +44,8 @@ pub(crate) struct ScanConfig {
     pub workers: usize,
     /// Scan only these directories (a targeted round); `None` scans the whole tree.
     pub scope: Option<Scope>,
+    /// The session's resource limits (ADR 0023): listing and hashing are calm work.
+    pub pace: Option<Arc<Pacer>>,
 }
 
 /// Builds a case-insensitive gitignore matcher from patterns.
@@ -519,6 +522,7 @@ pub(crate) fn scan_with(
     let mut lister = Lister::new(listing);
     // `(prefix, directory, whether to descend into its sub-directories)`
     let mut stack: Vec<(String, Arc<Dir>, bool)> = Vec::new();
+    let mut walker = Worker::new(cfg.pace.as_deref(), true);
     match &cfg.scope {
         None => stack.push((String::new(), tree.root().clone(), true)),
         Some(scope) => {
@@ -557,6 +561,7 @@ pub(crate) fn scan_with(
         }
     }
     while let Some((prefix, dir, recursive)) = stack.pop() {
+        walker.tick();
         let listing = match lister.list(&dir, prefix.is_empty()) {
             Ok(listing) => listing,
             Err(e) if !prefix.is_empty() => {
@@ -662,6 +667,7 @@ pub(crate) fn scan_with(
         }
     }
 
+    drop(walker);
     // Hash cache misses in parallel.
     let mut files = Manifest::new();
     let mut misses = Vec::new();
@@ -685,10 +691,11 @@ pub(crate) fn scan_with(
         for _ in 0..workers {
             scope.spawn(|| {
                 let mut buffer = vec![0u8; CHUNK];
+                let mut worker = Worker::new(cfg.pace.as_deref(), true);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(c) = misses.get(i) else { break };
-                    let r = hash_file(c, cfg.max_file_size, &mut buffer, side);
+                    let r = hash_file(c, cfg.max_file_size, &mut buffer, side, &mut worker);
                     *lock(&results[i]) = Some(r);
                 }
             });
@@ -780,7 +787,13 @@ fn hashing_threads(workers: usize) -> usize {
     }
 }
 
-fn hash_file(c: &Candidate, max: u64, buffer: &mut [u8], side: Side) -> Result<Version, Skipped> {
+fn hash_file(
+    c: &Candidate,
+    max: u64,
+    buffer: &mut [u8],
+    side: Side,
+    worker: &mut Worker<'_>,
+) -> Result<Version, Skipped> {
     let skip = |reason, detail: String| Skipped::new(c.key.clone(), side, reason, detail);
     let mut file = match open_regular(&c.dir, &c.name) {
         Ok(f) => f,
@@ -808,6 +821,10 @@ fn hash_file(c: &Candidate, max: u64, buffer: &mut [u8], side: Side) -> Result<V
             Ok(n) => {
                 hasher.update(&buffer[..n]);
                 len += n as u64;
+                // A shared read handle (others may write, rename, delete): pacing here
+                // holds nothing anyone waits for.
+                worker.content(n as u64);
+                worker.tick();
                 if len > max {
                     return Err(skip(SkipReason::TooLarge, format!("more than {max} bytes")));
                 }
@@ -834,6 +851,7 @@ mod tests {
             max_entries: 1000,
             workers: 4,
             scope: None,
+            pace: None,
         }
     }
 
@@ -1383,13 +1401,28 @@ mod tests {
                 stamp,
             };
             let mut buffer = vec![0u8; CHUNK];
-            assert!(hash_file(&candidate(f.stamp), 1 << 20, &mut buffer, Side::Windows).is_ok());
+            assert!(
+                hash_file(
+                    &candidate(f.stamp),
+                    1 << 20,
+                    &mut buffer,
+                    Side::Windows,
+                    &mut Worker::none()
+                )
+                .is_ok()
+            );
             // ...and a stale one means another file or folder is now behind the name.
             let stale = Stamp {
                 file_id: f.stamp.file_id ^ 1,
                 ..f.stamp
             };
-            let refused = hash_file(&candidate(stale), 1 << 20, &mut buffer, Side::Windows);
+            let refused = hash_file(
+                &candidate(stale),
+                1 << 20,
+                &mut buffer,
+                Side::Windows,
+                &mut Worker::none(),
+            );
             assert_eq!(refused.unwrap_err().reason, SkipReason::Changed);
             let stale = Stamp {
                 file_id: d.stamp.file_id ^ 1,
@@ -1465,6 +1498,7 @@ mod tests {
             max_entries: 50_000_000,
             workers: 8,
             scope: None,
+            pace: None,
         };
         let variants = [("portable", Listing::Portable), ("batched", Listing::Auto)];
         let mut caches = [HashCache::default(), HashCache::default()];

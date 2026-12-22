@@ -156,7 +156,9 @@ naming the file (exit code 2), never an empty list. Wherever a command takes the
   it had not read yet. Past that the peer is stopped: the round fails, the session
   reports that the final flush did not run, and the next sync recovers the round from the
   journal. The clients (`daemon stop`, `session remove`, `take-over`) wait up to 10
-  minutes. That covers both bounds, which count only the waits for the peer, but not
+  minutes. With `[limits]`, both bounds grow by the peer's sleep budget (30 s at most) and
+  the session's pacing is lifted at the stop (ADR 0023). That covers both bounds, which
+  count only the waits for the peer, but not
   unlimited work on the Windows side: a very long final flush can outlast the client,
   which then reports a timeout while the daemon goes on and stops by itself. Exit code:
   the worst session's, 0 all converged, 1 paths may remain unpublished in at least one (not converged, peer not reachable, or no flush ran because the session
