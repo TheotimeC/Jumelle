@@ -274,6 +274,11 @@ pub struct Placed {
 
 /// The registered sessions other than `except`, with their Windows folders (a session
 /// whose config cannot be read is left out: it has no folder anyone syncs).
+///
+/// Only registered sessions are listed, so only they are compared: two pairs run from
+/// config files that were never added with `jumelle session add` are not checked
+/// against each other (their folders, configs and stores), only each against itself and
+/// against the registered sessions. Register every pair to have them all compared.
 pub fn placed(registry: &Registry, except: &str) -> Vec<Placed> {
     registry
         .sessions
@@ -352,7 +357,8 @@ pub fn check_placement(
 /// Refuses Windows stores (`store-dir`, ADR 0022) the WSL side of a registered pair could
 /// write, which would let it forge a tree identity or reach kept versions: `store`
 /// inside another session's Windows folder, and, with `windows_root` (adding a session),
-/// another session's store inside this pair's Windows folder.
+/// another session's store inside this pair's Windows folder. Pairs that are not
+/// registered are not compared (see [`placed`]).
 pub fn check_stores(
     name: &str,
     store: Option<&Path>,
