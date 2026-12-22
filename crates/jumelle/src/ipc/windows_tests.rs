@@ -233,9 +233,13 @@ fn a_second_server_or_a_squatter_makes_bind_fail() {
     drop(c);
     r.finish();
 
-    // A squatter that took the name first, with a permissive descriptor.
+    // Another program of this user that took the name first, with a permissive descriptor.
+    // (Its owner is spelled out: left out, Windows gives an elevated process's objects to
+    // the Administrators group, which is not this user.)
     let ep = endpoint();
-    let _squat = raw::raw_instance(ep.path(), "D:(A;;GA;;;WD)", true).unwrap();
+    let me = sys::own_identity().unwrap();
+    let permissive = format!("O:{}D:(A;;GA;;;WD)", me.user_sid);
+    let _squat = raw::raw_instance(ep.path(), &permissive, true).unwrap();
     let e = Server::bind(&ep, ServerOptions::default()).unwrap_err();
     assert!(matches!(e, Error::AddrInUse { .. }), "{e:?}");
 
