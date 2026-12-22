@@ -33,6 +33,9 @@
 //! decisions file is sometimes damaged between rounds (a flipped byte, an outside
 //! truncation), and the controller restarts.
 //!
+//! Mass changes: many files deleted on one side at once, or rewritten (some replaced by a
+//! folder) on one side at once, as an agent rewriting a tree does.
+//!
 //! Conflicts follow per-path rules (a random default and up to two gitignore rules, ADR
 //! 0017). What waits for the user is kept as the controller keeps it ([`Decisions`] on the
 //! same disk): the deletions the guard held (a held lot) and the frozen conflicts. Some
@@ -55,6 +58,13 @@
 //! * **I6**: no side loses more files than the threshold unless approved: by the option,
 //!   or as a held deletion approved by its lot whose path both sides still hold as held
 //!   (the intent records `mass_approved` only then);
+//! * **mass-change guard** (ADR 0021): no unapproved round displaces more Windows files
+//!   than the threshold, deletions and overwrites together (counted here from the
+//!   planned displacements, not with the guard's code); an approval exempts a held
+//!   overwrite only while both sides hold what they held, the new WSL version included;
+//!   a file/folder replacement is never half held: when a held change lies at or below a
+//!   path whose type the unguarded plan changes on a side, that side displaces nothing
+//!   there;
 //! * **lot ids**: every lot id (intent sequence number) is above every id issued before,
 //!   across crashes, torn writes, damaged journal records, compactions and resets; after
 //!   an outside truncation or a damaged snapshot, above every held lot id;
@@ -90,7 +100,9 @@ use crate::{
     Direction, Side, SkipReason, Skipped, SyncReport,
     apply::{Applied, NOT_EMPTY},
     conflict_rules::Rules,
-    decisions::{Approved, Decided, Decisions, FrozenRecord, HeldChange, held_round, mode_refuses},
+    decisions::{
+        Approved, Decided, Decisions, FrozenRecord, HeldChange, HeldKind, held_round, mode_refuses,
+    },
     journal::{self, Change, Early, Intent, OpenLot, Summary},
     plan::{Protection, ancestors, fold, plan},
     protocol::{DisplaceReply, MoveReply},
@@ -174,6 +186,20 @@ struct Stats {
     protected_contested: AtomicUsize,
     /// Repair-held deletions (also of lots replaced since) checked in later rounds.
     repair_held_checked: AtomicUsize,
+    /// Overwrites of Windows files held by the guard, and those by a folder.
+    held_overwrites: AtomicUsize,
+    held_folder_replacements: AtomicUsize,
+    /// Held overwrites an approval applied (both sides still as held).
+    approved_overwrites: AtomicUsize,
+    /// Held overwrites whose WSL version changed before their lot was approved.
+    changed_before_approval: AtomicUsize,
+    /// Held changes at or below a path whose type the unguarded plan changes.
+    half_held_checked: AtomicUsize,
+    /// Folders replaced by a file around a change a repair held (pinned).
+    replaced_around_pinned: AtomicUsize,
+    /// Rounds that displaced Windows files past the threshold only because of overwrites
+    /// (the deletions alone were within it), checked against the threshold.
+    overwrites_past_limit: AtomicUsize,
     /// Rounds of the mode scenario, its mode switches and triggers, its queue checks
     /// and the paths they queued.
     mode_rounds: AtomicUsize,
@@ -953,6 +979,62 @@ impl World {
         self.log.push(format!("{name}: rm {gone:?}"));
     }
 
+    /// Many files rewritten on one side at once (past the threshold often), a few replaced
+    /// by a folder: what an agent rewriting a tree does in WSL.
+    fn mass_edit(&mut self, rng: &mut Rng, windows: bool) {
+        let name = if windows { "windows" } else { "wsl" };
+        let mut files: Vec<String> = self.side(windows).files.keys().cloned().collect();
+        let n = files.len().min(3 + rng.below(8));
+        let mut done = Vec::new();
+        for _ in 0..n {
+            let p = files.swap_remove(rng.below(files.len()));
+            let id = self.fresh();
+            let m = self.side(windows);
+            if rng.chance(15) {
+                m.remove_file(&p);
+                m.dirs.insert(p.clone());
+                m.write(&format!("{p}/b"), id);
+                self.hints.gone(&p);
+                done.push(format!("{p}->dir(+b={id})"));
+            } else {
+                m.write(&p, id);
+                self.hints.file(&p);
+                done.push(format!("{p}={id}"));
+            }
+        }
+        self.log.push(format!("{name}: rewrite {done:?}"));
+    }
+
+    /// The other side replaces the folder holding a change of the lot `jumelle repair`
+    /// held (pinned) by a file: the folder's other files become deletions the threshold
+    /// would let through, while the pinned one is held whatever the threshold. The guard
+    /// must hold them together (never half a replacement).
+    fn replace_around_pinned(&mut self, rng: &mut Rng) {
+        let Some(lot) = self.decisions.held.as_ref().filter(|h| h.pinned) else {
+            return;
+        };
+        let around: Vec<(Side, String)> = (lot.paths.iter())
+            .filter_map(|p| Some((p.side, p.path.rsplit_once('/')?.0.to_owned())))
+            .collect();
+        let Some((side, dir)) = rng.pick(&around) else {
+            return;
+        };
+        let windows = side == Side::Wsl;
+        let id = self.fresh();
+        let m = self.side(windows);
+        if !m.dirs.contains(&dir) {
+            return;
+        }
+        m.remove_tree(&dir);
+        m.write(&dir, id);
+        self.hints.gone(&dir);
+        count(&self.stats.replaced_around_pinned, 1);
+        self.log.push(format!(
+            "{}: dir->file {dir}={id} (around a pinned change)",
+            side_of(windows)
+        ));
+    }
+
     /// The same new content written on both sides.
     fn same_edit(&mut self, rng: &mut Rng) {
         let p = random_path(rng);
@@ -1281,11 +1363,12 @@ impl World {
                     &actions.mkdir_wsl,
                 ),
             ] {
+                let replaced = |d: &&Displace| {
+                    copied.iter().any(|(p, _)| *p == d.path) || mkdirs.contains(&d.path)
+                };
                 let deletions: Vec<&String> = list
                     .iter()
-                    .filter(|d| {
-                        !copied.iter().any(|(p, _)| *p == d.path) && !mkdirs.contains(&d.path)
-                    })
+                    .filter(|d| !replaced(d))
                     .map(|d| &d.path)
                     .collect();
                 // Approved: held by the lot, and both sides still hold what was held.
@@ -1302,8 +1385,30 @@ impl World {
                         "I6: {counted} unapproved deletions on {side}, limit {limit}"
                     ));
                 }
-                over |= deletions.len() > limit;
-                exempt_applied |= approved_here > 0 && deletions.len() > limit;
+                // ADR 0021: on Windows, every displaced file counts (deleted or overwritten
+                // by WSL's version or a folder; a move is no displacement).
+                let guarded: Vec<&String> = if side == Side::Windows {
+                    list.iter().map(|d| &d.path).collect()
+                } else {
+                    deletions
+                };
+                let counted = guarded.iter().filter(|p| !exempt(p)).count();
+                let approved_here = guarded.len() - counted;
+                if side == Side::Windows {
+                    let overwrites = list.iter().filter(replaced);
+                    count(
+                        &self.stats.approved_overwrites,
+                        overwrites.filter(|d| exempt(&d.path)).count(),
+                    );
+                }
+                if !round.allow && counted > limit {
+                    return Err(format!(
+                        "mass-change guard: {counted} unapproved Windows files displaced \
+                         (deleted or overwritten) on {side}, limit {limit}"
+                    ));
+                }
+                over |= guarded.len() > limit;
+                exempt_applied |= approved_here > 0 && guarded.len() > limit;
             }
             if actions.mass_approved && !(round.allow || approved.is_some()) {
                 return Err("mass_approved without approval".into());
@@ -1314,11 +1419,51 @@ impl World {
             if round.allow && over && !actions.mass_approved {
                 return Err("deletions past the threshold approved, mass_approved false".into());
             }
-            // Held deletions name what both sides hold now.
+            // Held changes name what both sides hold now, and what they would have done.
             for h in &actions.held {
                 if h.states != now(&h.path) {
                     return Err(format!("held {h:?}: the sides hold {:?}", now(&h.path)));
                 }
+                if h.kind == HeldKind::Overwrite {
+                    count(&self.stats.held_overwrites, 1);
+                    if h.states[1] == Some(Entry::Dir) {
+                        count(&self.stats.held_folder_replacements, 1);
+                    }
+                    if h.side != Side::Windows || h.states[1].is_none() {
+                        return Err(format!("held overwrite {h:?} of no Windows file"));
+                    }
+                }
+            }
+            // A held overwrite leaves both sides as they are (so the agreed entry too).
+            for h in actions
+                .held
+                .iter()
+                .filter(|h| h.kind == HeldKind::Overwrite)
+            {
+                if action_paths(&actions).any(|p| p == h.path) {
+                    return Err(format!("held overwrite {h:?}, yet the round acts there"));
+                }
+            }
+            if !actions.held.is_empty() {
+                self.check_never_half_held(&inputs, &actions)?;
+            }
+            // An approval that finds a held overwrite's WSL version changed does not
+            // apply that version as approved.
+            if let Some(lot) = self.decisions.held.as_ref().filter(|_| approved.is_some()) {
+                for p in lot.paths.iter().filter(|p| p.kind == HeldKind::Overwrite) {
+                    if now(&p.path)[1] != p.states[1] {
+                        count(&self.stats.changed_before_approval, 1);
+                    }
+                }
+            }
+            // Rounds the guard held because of overwrites: the deletions alone were within
+            // the threshold.
+            let windows_held = actions.held.iter().filter(|h| h.side == Side::Windows);
+            let deletions_held = (windows_held.clone())
+                .filter(|h| h.kind == HeldKind::Deletion)
+                .count();
+            if !round.repair && windows_held.count() > limit && deletions_held <= limit {
+                count(&self.stats.overwrites_past_limit, 1);
             }
             if round.allow && !actions.held.is_empty() {
                 return Err("deletions held although approved".into());
@@ -1894,6 +2039,63 @@ impl World {
 
     /// A file conflict decided by the policy leaves the winner on both sides and the
     /// loser in the loser's conflicts store.
+    /// A file/folder replacement is never half held: the plan without the guard (the same
+    /// inputs, approved) tells which paths change type on each side; a held change at or
+    /// below such a path means that side displaces nothing at or below it.
+    fn check_never_half_held(&self, inputs: &Inputs, actions: &Actions) -> Result<(), String> {
+        let unguarded = reconcile(&Inputs {
+            allow_mass_delete: true,
+            ..*inputs
+        });
+        for (side, displaced, rmdir, mkdir, copies) in [
+            (
+                Side::Windows,
+                &unguarded.displace_windows,
+                &unguarded.rmdir_windows,
+                &unguarded.mkdir_windows,
+                &unguarded.pull,
+            ),
+            (
+                Side::Wsl,
+                &unguarded.displace_wsl,
+                &unguarded.rmdir_wsl,
+                &unguarded.mkdir_wsl,
+                &unguarded.push,
+            ),
+        ] {
+            // A folder becoming a file, or a file becoming a folder.
+            let roots: BTreeSet<&str> = (rmdir.iter())
+                .filter(|p| copies.iter().any(|(c, _)| c == *p))
+                .map(String::as_str)
+                .chain(
+                    (displaced.iter())
+                        .filter(|d| mkdir.contains(&d.path))
+                        .map(|d| d.path.as_str()),
+                )
+                .collect();
+            let done = match side {
+                Side::Windows => &actions.displace_windows,
+                Side::Wsl => &actions.displace_wsl,
+            };
+            for h in actions.held.iter().filter(|h| h.side == side) {
+                for root in ancestors(&h.path).chain([h.path.as_str()]) {
+                    if !roots.contains(root) {
+                        continue;
+                    }
+                    count(&self.stats.half_held_checked, 1);
+                    if let Some(d) = done.iter().find(|d| d.path == root || under(&d.path, root)) {
+                        return Err(format!(
+                            "half held: {h:?} is held below {root}, whose type changes on \
+                             {side:?}, yet {} is displaced there",
+                            d.path
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_conflict_winners(
         &self,
         rules: &Rules,
@@ -2566,6 +2768,15 @@ fn run_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), String
                 let windows = rng.chance(50);
                 world.mass_delete(&mut rng, windows);
             }
+            if rng.chance(12) {
+                // Mostly in WSL: overwrites of Windows files are what the guard counts.
+                let windows = rng.chance(25);
+                world.mass_edit(&mut rng, windows);
+            }
+        }
+        // Not only in the bursts: a repair's lot often waits a single step.
+        if rng.chance(40) {
+            world.replace_around_pinned(&mut rng);
         }
         if rng.chance(2) {
             world.reset_state();
@@ -2719,6 +2930,13 @@ const FLOOR_TORN: u64 = 130;
 const FLOOR_COMPACTIONS: u64 = 3800;
 const FLOOR_DISPLACED_CONFLICTS: u64 = 620;
 const FLOOR_PROTECTED_CONTESTED: u64 = 6400;
+const FLOOR_HELD_OVERWRITES: u64 = 500;
+const FLOOR_HELD_FOLDER_REPLACEMENTS: u64 = 200;
+const FLOOR_APPROVED_OVERWRITES: u64 = 15;
+const FLOOR_CHANGED_BEFORE_APPROVAL: u64 = 20;
+const FLOOR_HALF_HELD_CHECKED: u64 = 250;
+const FLOOR_OVERWRITES_PAST_LIMIT: u64 = 110;
+const FLOOR_REPLACED_AROUND_PINNED: u64 = 30;
 
 /// Runs the seeds on every core; the smallest failing seed is reported.
 fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
@@ -2810,6 +3028,41 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
                 &s.protected_contested,
                 FLOOR_PROTECTED_CONTESTED,
             ),
+            (
+                "held overwrites of Windows files",
+                &s.held_overwrites,
+                FLOOR_HELD_OVERWRITES,
+            ),
+            (
+                "held replacements of a Windows file by a folder",
+                &s.held_folder_replacements,
+                FLOOR_HELD_FOLDER_REPLACEMENTS,
+            ),
+            (
+                "held overwrites applied by an approval",
+                &s.approved_overwrites,
+                FLOOR_APPROVED_OVERWRITES,
+            ),
+            (
+                "held overwrites changed in WSL before the approval",
+                &s.changed_before_approval,
+                FLOOR_CHANGED_BEFORE_APPROVAL,
+            ),
+            (
+                "held changes below a replaced path",
+                &s.half_held_checked,
+                FLOOR_HALF_HELD_CHECKED,
+            ),
+            (
+                "rounds past the threshold only with overwrites",
+                &s.overwrites_past_limit,
+                FLOOR_OVERWRITES_PAST_LIMIT,
+            ),
+            (
+                "folders replaced around a repair-held change",
+                &s.replaced_around_pinned,
+                FLOOR_REPLACED_AROUND_PINNED,
+            ),
         ] {
             let floor = (per_1000 * runs / 1000).max(1);
             assert!(
@@ -2834,7 +3087,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
          unexpected), {} crashes checked against the trees, {} power cuts, {} snapshots \
          written, {} rounds with a protected path contested, {} repair-held deletions \
-         checked in later rounds",
+         checked in later rounds, {} held overwrites ({} by a folder, {} approved, {} changed \
+         before approval), {} held changes below a replaced path, {} rounds past the \
+         threshold only with overwrites, {} folders replaced around a repair-held change",
         n(&s.rounds),
         n(&s.first_sync_compared),
         n(&s.actions),
@@ -2878,6 +3133,13 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.compactions),
         n(&s.protected_contested),
         n(&s.repair_held_checked),
+        n(&s.held_overwrites),
+        n(&s.held_folder_replacements),
+        n(&s.approved_overwrites),
+        n(&s.changed_before_approval),
+        n(&s.half_held_checked),
+        n(&s.overwrites_past_limit),
+        n(&s.replaced_around_pinned),
     );
 }
 
@@ -3063,6 +3325,10 @@ fn run_mode_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), S
                 world.outside(&mut rng, windows);
             }
         }
+        if rng.chance(8) {
+            let windows = rng.chance(25);
+            world.mass_edit(&mut rng, windows);
+        }
         if rng.chance(15) {
             let next = MODES[rng.below(4)];
             widened |= !next.within(mode);
@@ -3144,6 +3410,8 @@ fn run_mode_seeds(seeds: std::ops::Range<u64>, steps: usize) {
                 "rounds with a protected path contested",
                 &s.protected_contested,
             ),
+            // The modes with the mass-change guard counting overwrites (ADR 0021).
+            ("held overwrites", &s.held_overwrites),
         ] {
             assert!(
                 n(c) > 0,

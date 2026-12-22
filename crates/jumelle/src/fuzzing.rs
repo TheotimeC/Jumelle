@@ -120,7 +120,8 @@ pub fn saved_files(data: &[u8]) {
 
 /// What waits for the user (`<pair>.decisions`, ADR 0017). The input is used as is, and
 /// also with its checksum appended, so the fuzzer reaches the parser behind it; what
-/// decodes must encode back to the same bytes, and is used as the controller uses it.
+/// decodes must encode back to the same bytes (a file of the previous format, version 1,
+/// to a current one that decodes the same), and is used as the controller uses it.
 pub fn decisions_files(data: &[u8]) {
     let mut sealed = data.to_vec();
     sealed.extend_from_slice(blake3::hash(data).as_bytes());
@@ -128,7 +129,17 @@ pub fn decisions_files(data: &[u8]) {
         let Ok(Some(found)) = Decisions::decode(bytes) else {
             continue;
         };
-        assert_eq!(found.encode(), bytes, "decisions decode is not canonical");
+        if bytes.get(7) == Some(&decisions::VERSION) {
+            assert_eq!(found.encode(), bytes, "decisions decode is not canonical");
+        } else {
+            let again = found.encode();
+            assert_eq!(again.get(7), Some(&decisions::VERSION));
+            assert_eq!(
+                Decisions::decode(&again),
+                Ok(Some(found.clone())),
+                "an older decisions file is not rewritten as read"
+            );
+        }
         let _ = PendingDecisions::from(&found);
         if let Some(lot) = &found.held {
             let _ = lot.approved();
@@ -143,6 +154,12 @@ pub fn decisions_files(data: &[u8]) {
 pub fn sample_decisions() -> Vec<u8> {
     let bytes = decisions::sample().encode();
     bytes[..bytes.len() - 32].to_vec()
+}
+
+/// A well-formed decisions file of the previous format (version 1, deletions only),
+/// without its checksum.
+pub fn sample_decisions_v1() -> Vec<u8> {
+    decisions::sample_v1().1
 }
 
 /// The journal of the agreed state (and a snapshot). The first byte is the sequence
@@ -656,6 +673,7 @@ mod tests {
             (sample_journal(), journal_files as fn(&[u8])),
             (sample_state_files(), state_files as fn(&[u8])),
             (sample_decisions(), decisions_files as fn(&[u8])),
+            (sample_decisions_v1(), decisions_files as fn(&[u8])),
             (sample_ipc_client(), ipc_decode as fn(&[u8])),
             (sample_ipc_server(), ipc_decode as fn(&[u8])),
             (sample_sddl()[0].clone(), sddl_decode as fn(&[u8])),
@@ -728,6 +746,10 @@ mod tests {
             Decisions::decode(&seal(&sample_decisions())),
             Ok(Some(decisions::sample()))
         );
+        assert_eq!(
+            Decisions::decode(&seal(&sample_decisions_v1())),
+            Ok(Some(decisions::sample_v1().0))
+        );
         // The paired state sample is read with its records (none ignored).
         let sample = sample_state_files();
         let mut journal = journal::header(&[0; 32]).to_vec();
@@ -771,6 +793,11 @@ mod tests {
             ("saved_files", "state", state),
             ("saved_files", "cache", cache),
             ("decisions_decode", "held-and-frozen", sample_decisions()),
+            (
+                "decisions_decode",
+                "held-and-frozen-v1",
+                sample_decisions_v1(),
+            ),
             ("ipc_decode", "client", sample_ipc_client()),
             ("ipc_decode", "server", sample_ipc_server()),
             ("sddl_decode", "daemon-pipe", own),

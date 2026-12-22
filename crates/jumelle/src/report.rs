@@ -37,14 +37,22 @@ pub enum SkipReason {
     /// [`SyncOptions::protect`](crate::SyncOptions::protect)) that exists only in WSL.
     /// Settings are never copied to Windows: the WSL side must not choose them.
     Protected,
-    /// Deleting it would take this round over the mass-deletion threshold (a count and
-    /// a fraction of the agreed files on one side). Nothing was deleted; approve the
-    /// held lot (`jumelle approve <lot-id>`, see [`SyncReport::held_lot`]) or run again
-    /// with `--allow-mass-delete` to apply the deletions.
+    /// Deleting it would take this round over the mass-change threshold (a count and a
+    /// fraction of the agreed files on one side; on Windows, deletions and overwrites
+    /// count together). Nothing was deleted; approve the held lot (`jumelle approve
+    /// <lot-id>`, see [`SyncReport::held_lot`]) or run again with `--allow-mass-delete` to
+    /// apply the changes.
     MassDeletion,
     /// The root's tree identity does not match the agreed state. Reserved: this version
     /// stops the whole sync with an error instead (nothing is reconciled, SPEC I7).
     Identity,
+    /// Replacing this Windows file by WSL's version or by a folder (an edit made in WSL, a
+    /// file replaced by a folder there, a conflict WSL wins) would take this round over
+    /// the mass-change threshold, with the deletions on Windows (ADR 0021). Neither side
+    /// was changed; approve the held lot, as for [`MassDeletion`](Self::MassDeletion). The
+    /// lot approves exactly the WSL version it held: if WSL changes the file again, that
+    /// version is not approved.
+    MassOverwrite,
 }
 
 impl fmt::Display for SkipReason {
@@ -65,6 +73,7 @@ impl fmt::Display for SkipReason {
             Self::Protected => "settings file, never copied from WSL",
             Self::MassDeletion => "deletion held back by the mass-deletion guard",
             Self::Identity => "tree identity does not match the agreed state",
+            Self::MassOverwrite => "overwrite of a Windows file held back by the mass-change guard",
         })
     }
 }
@@ -262,10 +271,11 @@ pub struct SyncReport {
     /// the agreed state is saved ([`SyncOptions::state_dir`](crate::SyncOptions::state_dir))
     /// and the round had actions to apply. `None` otherwise.
     pub lot: Option<u64>,
-    /// The id of the lot of deletions the mass-deletion guard held back in this sync
-    /// (listed in [`skipped`](Self::skipped) as [`SkipReason::MassDeletion`]), to approve
-    /// with `jumelle approve <id>` or [`Session::approve`](crate::Session::approve). `None`
-    /// in a dry run, or when nothing was held.
+    /// The id of the lot of changes the mass-change guard held back in this sync (listed
+    /// in [`skipped`](Self::skipped) as [`SkipReason::MassDeletion`] and
+    /// [`SkipReason::MassOverwrite`]), to approve with `jumelle approve <id>` or
+    /// [`Session::approve`](crate::Session::approve). `None` in a dry run, or when nothing
+    /// was held.
     pub held_lot: Option<u64>,
     /// Changes the direction ([`SyncOptions::direction`](crate::SyncOptions::direction))
     /// kept back, sorted by side then path: detected and left queued for a round that

@@ -430,7 +430,8 @@ impl Session {
         let full = scope.is_none() && special.resolve.is_none();
         let result = self.round(scope, special);
         if full && result.is_ok() {
-            // `--allow-mass-delete` on `jumelle run` covers one full round (ADR 0021).
+            // `--allow-mass-delete` on `jumelle run` covers one full round (ADR 0021); a
+            // round that fails before applying anything with it leaves it.
             self.options.mass_round_done();
         }
         // Cached folder handles would keep the user from renaming or deleting those
@@ -1032,6 +1033,12 @@ impl Session {
             }),
             _ => None,
         };
+        if inputs.allow_mass_delete && actions.mass_approved {
+            // A one-round `--allow-mass-delete` is used up once a plan that needed it starts
+            // to apply, even if the round then fails: a peer that breaks every round must
+            // not keep it for the changes made since (ADR 0021).
+            options.mass_round_done();
+        }
         let done = execute(
             &self.tree,
             &mut self.reader,
@@ -1155,7 +1162,10 @@ impl Session {
             report.held_lot = Some(lot.id);
             let hint = format!("; approve them with `jumelle approve {}`", lot.id);
             for s in &mut report.skipped {
-                if s.reason == SkipReason::MassDeletion {
+                if matches!(
+                    s.reason,
+                    SkipReason::MassDeletion | SkipReason::MassOverwrite
+                ) {
                     s.detail.push_str(&hint);
                 }
             }

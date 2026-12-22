@@ -525,7 +525,9 @@ impl SyncOptions {
     /// the first *full* round that completes with these options or any clone of them,
     /// the sessions of later connections included: targeted rounds and every round after
     /// it hold mass changes for [`Session::approve`](crate::Session::approve). A round or a
-    /// connection that fails before completing does not use it. What `jumelle run` and
+    /// connection that fails before completing does not use it, unless the round had
+    /// started to apply changes past the threshold with it (a peer that breaks every
+    /// round must not keep the approval for the changes made since). What `jumelle run` and
     /// `jumelle watch` do with `--allow-mass-delete` (ADR 0021). Without an approval,
     /// nothing changes.
     pub fn allow_mass_delete_once(mut self) -> Self {
