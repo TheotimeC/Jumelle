@@ -43,7 +43,7 @@ use std::{
 /// What a session may use on each side, every field optional.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Limits {
-    /// Share of all the logical processors of a side, `0 < cpu <= 1` (`cpu = "25%"`).
+    /// Share of all the logical processors of a side, `0.01 <= cpu <= 1` (`cpu = "25%"`).
     pub cpu: Option<f64>,
     /// Bytes per second of file content each side reads or writes (copies, and reads for
     /// hashing), at least [`MIN_RATE`].
@@ -106,8 +106,10 @@ impl Limits {
 
     /// Checks the ranges; the error names the key.
     pub fn validate(&self) -> Result<(), String> {
+        // At least 1%: a smaller share (which only another peer could send) would make
+        // a sleep longer than any round.
         if let Some(cpu) = self.cpu
-            && !(cpu > 0.0 && cpu <= 1.0)
+            && !(0.01..=1.0).contains(&cpu)
         {
             return Err(format!(
                 "limits.cpu must be between 1% and 100%, not {}%",
@@ -1043,6 +1045,10 @@ mod tests {
             "v2;cpu=0.5",
             "v1;cpu=2",
             "v1;cpu=0",
+            "v1;cpu=1e-300",
+            "v1;cpu=0.009",
+            "v1;cpu=NaN",
+            "v1;cpu=inf",
             "v1;rate=10",
             "v1;nice=5",
             "v1;priority=high",
