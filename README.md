@@ -267,7 +267,8 @@ heartbeat = "5s"                      # status.json rewritten at least this ofte
 ```
 
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
-defaults, except `windows`, `linux`, `distro` and `ignore`. `store-dir` has no default:
+defaults, except `windows`, `linux`, `distro`, `ignore` and the commented `[limits]`
+example: by default nothing is limited. `store-dir` has no default:
 without it, the Windows side's `.jumelle` stays in the folder.
 
 ### Exclusions
@@ -398,6 +399,9 @@ max-rate = "100MiB/s"   # content hashed plus copied, per side
   does not slow copies to WSL, but on Windows its I/O also waits behind Defender scanning
   the files Jumelle just wrote: a copy of 10 000 files to Windows took 3.5 times as long.
   Fine for a daemon nobody waits on; leave it out for a big first sync you watch.
+- Any `[limits]`, `priority = "low"` alone included, also changes the **order of copies**
+  within a round: copies that replace a file first, then the others, smallest first, so
+  small edits land early during a large copy. What is copied stays the same.
 - **`cpu`** is Jumelle's own CPU time, as a share of all logical processors (`25%` of 12
   processors is 3 processors' worth). On Windows it covers everything Jumelle does. In WSL
   it covers only the peer's **scanning and hashing**: the CPU the peer spends sending and

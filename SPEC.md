@@ -1043,8 +1043,10 @@ since the last time, the round's cached Windows handles are dropped and every la
 resolves its folder again (no-follow walk, spelling check), so only the folders of files
 open for a copy (and those a running scan holds) stay locked against renaming.
 A stop lifts the pacing; priority stays. A hostile peer can ignore its limits; the
-Windows side's hold regardless. Memory has no limit: it grows with entries, bounded by
-`max-entries`, and with `workers`.
+Windows side's hold regardless. Any `[limits]`, `priority = "low"` alone included, orders
+a round's copies (replacing copies first, then smallest first). Memory has no limit: it
+grows with entries, bounded by `max-entries`, and barely with `workers` (its in-flight
+buffers).
 
 ---
 

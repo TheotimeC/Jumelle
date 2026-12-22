@@ -195,7 +195,9 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   grow by that much when it has limits. A 0.3.0 peer ignores them, and `sync`, `run` and
   the daemon warn once: run `jumelle install-peer`. Without `[limits]` nothing changes
   (measured: `docs/measurements/2026-12-22-resource-limits.md`). No memory limit: memory
-  grows with the number of files (bounded by `max-entries`) and with `workers`.
+  grows with the number of files (bounded by `max-entries`), and barely with `workers`.
+  Any `[limits]`, `priority = "low"` alone included, copies replacing files first, then
+  smallest first.
 
 ### Fixed
 
