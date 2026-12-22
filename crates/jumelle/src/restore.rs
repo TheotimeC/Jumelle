@@ -12,7 +12,7 @@
 use crate::{Side, scan::MAX_PATH, store::parse_batch_name};
 use jumelle_path::TreePath;
 use serde::Serialize;
-use std::{fmt, time::SystemTime};
+use std::{cmp::Ordering, fmt, time::SystemTime};
 
 /// One of the two stores of a side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -92,6 +92,17 @@ pub struct Preserved {
     pub id: PreservedId,
     /// Size in bytes.
     pub size: u64,
+}
+
+impl Preserved {
+    /// The order of a listing: newest batch first, then side, path and store. Two versions
+    /// of one listing never compare equal.
+    pub fn listing_order(&self, other: &Self) -> Ordering {
+        (other.id.batch.cmp(&self.id.batch))
+            .then(self.side.cmp(&other.side))
+            .then_with(|| self.id.path.cmp(&other.id.path))
+            .then(self.id.store.cmp(&other.id.store))
+    }
 }
 
 /// What [`Session::restore`](crate::Session::restore) did.

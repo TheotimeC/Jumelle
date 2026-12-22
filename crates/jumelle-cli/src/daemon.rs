@@ -14,8 +14,11 @@ use crate::{
 };
 use clap::{Args, Subcommand};
 use jumelle::{
-    Command, CommandError, Control, Mode, Session, Side, SyncOptions, SyncReport, WatchEvent,
-    ipc::{self, ClientInfo, ExitClass, Handler, Keep, Reply, ReplyKind, Request, ServerEvent},
+    Command, CommandError, Control, Mode, Preserved, PreservedId, RestoreOutcome, Session, Side,
+    SyncOptions, SyncReport, WatchEvent,
+    ipc::{
+        self, ClientInfo, ExitClass, Handler, Keep, KeptKey, Reply, ReplyKind, Request, ServerEvent,
+    },
     printable,
     status::{
         OfflineReason, Reporter, Status, Timestamp, is_lost_connection, observe, process_alive,
@@ -431,6 +434,33 @@ pub struct ReportBody {
     pub mode: Mode,
     /// The round's report, as `jumelle sync --json` prints it.
     pub report: serde_json::Value,
+}
+
+/// `kept`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeptBody {
+    pub session: String,
+    /// In the order of `jumelle restore --list`.
+    pub versions: Vec<KeptVersion>,
+    /// There are others after the last one.
+    pub more: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeptVersion {
+    pub side: Side,
+    pub id: String,
+    pub size: u64,
+}
+
+/// `restore`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestoredBody {
+    pub session: String,
+    pub mode: Mode,
+    /// False: the same content was already there.
+    pub restored: bool,
+    pub bytes: u64,
 }
 
 /// `status`.
@@ -1278,7 +1308,13 @@ fn report_reply(name: &str, mode: Mode, result: Result<SyncReport, CommandError>
                 report: config::report_value(&report),
             })
         }
-        Err(CommandError::TimedOut) => Reply::new(
+        Err(e) => error_reply(name, e),
+    }
+}
+
+fn error_reply(name: &str, e: CommandError) -> Reply {
+    match e {
+        CommandError::TimedOut => Reply::new(
             ExitClass::Pending,
             ReplyKind::Timeout,
             format!(
@@ -1286,20 +1322,63 @@ fn report_reply(name: &str, mode: Mode, result: Result<SyncReport, CommandError>
                  and finishes if it had"
             ),
         ),
-        Err(CommandError::Offline) => Reply::error(
+        CommandError::Offline => Reply::error(
             ReplyKind::Failed,
             format!(
                 "{name}: the session is not connected to its peer right now (see `jumelle \
                  status`)"
             ),
         ),
-        Err(CommandError::Stopped) => Reply::error(
+        CommandError::Stopped => Reply::error(
             ReplyKind::ShuttingDown,
             format!("{name}: the session is stopping"),
         ),
-        Err(CommandError::Failed(e)) => Reply::error(ReplyKind::Failed, format!("{name}: {e}")),
-        Err(e) => Reply::error(ReplyKind::Failed, format!("{name}: {e}")),
+        CommandError::Failed(e) => Reply::error(ReplyKind::Failed, format!("{name}: {e}")),
+        e => Reply::error(ReplyKind::Failed, format!("{name}: {e}")),
     }
+}
+
+/// [`error_reply`] for `kept` and `restore`: there is no round to go on without them, so no
+/// answer in time is a failure.
+fn kept_error(name: &str, e: CommandError) -> Reply {
+    let mut reply = error_reply(name, e);
+    reply.exit = ExitClass::Failure;
+    reply
+}
+
+/// JSON bytes of kept versions one reply carries: well below a frame, whatever wraps them.
+const KEPT_PAGE: usize = ipc::MAX_FRAME / 2;
+
+/// The versions of `list` (in listing order) that follow `after`, up to `budget` bytes of
+/// JSON but at least one, and whether others are left.
+fn kept_page(
+    list: Vec<Preserved>,
+    after: Option<&Preserved>,
+    budget: usize,
+) -> (Vec<KeptVersion>, bool) {
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    let rest = (list.into_iter()).filter(|p| after.is_none_or(|a| a.listing_order(p).is_lt()));
+    for p in rest {
+        let version = KeptVersion {
+            side: p.side,
+            id: p.id.to_string(),
+            size: p.size,
+        };
+        bytes += serde_json::to_string(&version).map_or(budget, |s| s.len() + 1);
+        if bytes > budget && !page.is_empty() {
+            return (page, true);
+        }
+        page.push(version);
+    }
+    (page, false)
+}
+
+fn not_kept(id: &str) -> Reply {
+    Reply::error(
+        ReplyKind::InvalidRequest,
+        format!("`{}` is not the id of a kept version", printable(id)),
+    )
 }
 
 impl Daemon {
@@ -1310,6 +1389,77 @@ impl Daemon {
         };
         let result = control.request(command, Duration::from_millis(timeout_ms));
         report_reply(&name, control.mode(), result)
+    }
+
+    fn kept(
+        &self,
+        session: Option<&str>,
+        side: Option<Side>,
+        path: Option<String>,
+        after: Option<KeptKey>,
+    ) -> Reply {
+        let (name, control) = match self.host.pick(session) {
+            Ok(found) => found,
+            Err(reply) => return reply,
+        };
+        let after = match after {
+            None => None,
+            Some(key) => match PreservedId::parse(&key.id) {
+                Some(id) => Some(Preserved {
+                    side: key.side,
+                    id,
+                    size: 0,
+                }),
+                None => return not_kept(&key.id),
+            },
+        };
+        match control.preserved(side, path, FINAL_FLUSH_WAIT) {
+            Ok(list) => {
+                let (versions, more) = kept_page(list, after.as_ref(), KEPT_PAGE);
+                Reply::ok(format!("{name}: {} kept version(s)", versions.len())).with_body(
+                    &KeptBody {
+                        session: name,
+                        versions,
+                        more,
+                    },
+                )
+            }
+            Err(e) => kept_error(&name, e),
+        }
+    }
+
+    fn restore(&self, session: Option<&str>, side: Side, id: &str, to: Option<String>) -> Reply {
+        let (name, control) = match self.host.pick(session) {
+            Ok(found) => found,
+            Err(reply) => return reply,
+        };
+        let Some(id) = PreservedId::parse(id) else {
+            return not_kept(id);
+        };
+        let done = control.restore(side, id.clone(), to, FINAL_FLUSH_WAIT);
+        let (restored, bytes) = match done {
+            Ok(RestoreOutcome::Restored { bytes }) => (true, bytes),
+            Ok(RestoreOutcome::AlreadyThere) => (false, 0),
+            Err(CommandError::Failed(e)) => {
+                return kept_error(&name, CommandError::Failed(crate::restore::advise(e)));
+            }
+            Err(e) => return kept_error(&name, e),
+        };
+        let what = if restored {
+            "restored"
+        } else {
+            "already there"
+        };
+        self.host.log.line(
+            &name,
+            &format!("{what} on {side}: {}", printable(&id.to_string())),
+        );
+        Reply::ok(format!("{name}: {what}")).with_body(&RestoredBody {
+            session: name,
+            mode: control.mode(),
+            restored,
+            bytes,
+        })
     }
 
     fn set_mode(&self, session: Option<&str>, mode: Mode) -> Reply {
@@ -1520,6 +1670,18 @@ impl Handler for Daemon {
                 Command::Approve { lot },
                 FINAL_FLUSH_WAIT.as_millis() as u64,
             ),
+            Request::Kept {
+                session,
+                side,
+                path,
+                after,
+            } => self.kept(session.as_deref(), side, path, after),
+            Request::Restore {
+                session,
+                side,
+                id,
+                to,
+            } => self.restore(session.as_deref(), side, &id, to),
             Request::Stop => self.stop(),
         }
     }

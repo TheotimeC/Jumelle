@@ -291,6 +291,72 @@ fn resolve_and_approve_run_on_the_session_thread_and_refusals_keep_it_alive() {
     assert!(!e.windows.join("d1").exists());
 }
 
+/// Kept versions are listed and restored between rounds; a refusal is an answer, and the
+/// running session then copies the restored file by itself.
+#[test]
+fn kept_versions_are_restored_in_a_running_session() {
+    let mut options = WatchOptions::default();
+    options.debounce = Duration::from_millis(30);
+    options.rescan = None;
+    let e = Engine::start_with(Mode::TwoWay, SyncOptions::default(), options);
+    for (kept_on, deleted_on) in [(&e.wsl, &e.windows), (&e.windows, &e.wsl)] {
+        write(deleted_on, "a", "first");
+        e.request(Command::Flush);
+        fs::remove_file(deleted_on.join("a")).unwrap();
+        e.request(Command::Flush);
+        assert!(!kept_on.join("a").exists());
+
+        let side = if std::ptr::eq(kept_on, &e.wsl) {
+            Side::Wsl
+        } else {
+            Side::Windows
+        };
+        let list = e
+            .control
+            .preserved(Some(side), Some("a".into()), WAIT)
+            .unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        let id = list[0].id.clone();
+
+        // Refused: nothing kept under that id, a path that leaves the folder, another file.
+        let missing = PreservedId {
+            path: "b".into(),
+            ..id.clone()
+        };
+        write(deleted_on, "taken", "other");
+        e.request(Command::Flush);
+        for (id, to) in [(&missing, "a"), (&id, "../a"), (&id, "taken")] {
+            let refused = e
+                .control
+                .restore(side, id.clone(), Some(to.into()), WAIT)
+                .unwrap_err();
+            assert!(matches!(refused, CommandError::Failed(_)), "{refused:?}");
+        }
+        // A restore nobody waits for is not run.
+        let late = (e.control).restore(side, id.clone(), Some("late".into()), Duration::ZERO);
+        assert!(matches!(late, Err(CommandError::TimedOut)), "{late:?}");
+
+        let done = e.control.restore(side, id.clone(), None, WAIT).unwrap();
+        assert_eq!(done, RestoreOutcome::Restored { bytes: 5 });
+        let deadline = Instant::now() + WAIT;
+        while read(deleted_on, "a").as_deref() != Some("first") {
+            assert!(Instant::now() < deadline, "not copied from {side}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!kept_on.join("late").exists());
+        for root in [&e.wsl, &e.windows] {
+            fs::remove_file(root.join("a")).unwrap();
+        }
+        fs::remove_file(e.wsl.join("taken")).unwrap();
+        e.request(Command::Flush);
+    }
+    // One connection from start to end: no refusal made it start again.
+    let startups = (e.rounds.try_iter())
+        .filter(|(cause, _)| *cause == RoundCause::Startup)
+        .count();
+    assert_eq!(startups, 0);
+}
+
 #[test]
 fn a_command_whose_caller_gave_up_is_not_run() {
     let e = Engine::start(Mode::TwoWay, SyncOptions::default());

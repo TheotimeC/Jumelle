@@ -36,12 +36,19 @@ pub struct PairArgs {
 }
 
 impl PairArgs {
+    /// Without any folder, config or session: the pair of the registered session that syncs
+    /// the current folder, or else of `./jumelle.toml`.
     pub fn resolve(&self) -> io::Result<Resolved> {
+        let named = self.windows.is_some() || self.linux.is_some() || self.config.is_some();
+        let session = match &self.session {
+            None if !named => crate::up::session_here()?,
+            session => session.clone(),
+        };
         config::resolve(&SyncArgs {
             windows: self.windows.clone(),
             wsl: self.linux.clone(),
             config: self.config.clone(),
-            session: self.session.clone(),
+            session,
             distro: self.distro.clone(),
             peer: self.peer.clone(),
             transport: self.transport,

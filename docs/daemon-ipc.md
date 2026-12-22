@@ -174,12 +174,12 @@ Measured idle cost (one session of 200 files, change events on, Windows side onl
 
 ## Which commands go through the daemon
 
-`status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve` and `session
-add|remove|list` go through the daemon when it runs and runs the pair (matched by name,
+`status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve`, `restore` and
+`session add|remove|list` go through the daemon when it runs and runs the pair (matched by name,
 or by the pair's `status.json` path), with the output and exit codes they have when run
 here. Otherwise they run here: `status` reads `status.json`; `flush`, `checkpoint`,
-`pull-now`, `resolve` and `approve` run one round of their own and take the pair lock, so
-they are refused (exit code 2) while another process owns the pair, a foreground
+`pull-now`, `resolve` and `approve` run one round of their own and take the pair lock (as
+`restore` does, without a round), so they are refused (exit code 2) while another process owns the pair, a foreground
 `jumelle run` or `watch` included; `mode MODE` is refused (no running mode to change). A
 session the daemon has released to a foreground run (`host: "waiting ..."`) counts as not
 run by it. `repair` and `sync` always run here, and
@@ -195,6 +195,8 @@ request:
 | `status` | `{"sessions": [{"name", "config", "status_file", "status"}]}`: `status` is the `status.json` document as it would be written now (`null` before the config could be read). |
 | `flush`, `checkpoint`, `pull-now`, `resolve`, `approve` | `{"session", "mode", "report"}`: `report` is the round's report as `jumelle sync --json` prints it. No body when `kind` is `timeout` (`exit` 1) or the request failed. |
 | `set-mode` | `{"session", "mode", "previous"}` |
+| `kept` | `{"session", "versions": [{"side", "id", "size"}], "more"}`: the versions of `jumelle restore --list`, in its order, as many as fit in one reply. While `more` is true, the next ones come with `after` set to the `side` and `id` of the last one. |
+| `restore` | `{"session", "mode", "restored", "bytes"}`: `restored` is false when the same content was already there. The session copies the file to the other side once `mode` allows it. |
 | `session-list` | `{"sessions": [{"name", "config", "mode", "status_file", "state", "host"}]}`: `state` as in `status.json` (or `null`), `host` one of `starting`, `connecting`, `running`, `reconnecting: ...`, `waiting ...`, `restarting: ...`, `error: ...`, `stopped`. Without a daemon, `jumelle session list` builds the same entries itself, with `host` `not running (no daemon)`, or `error: ...` when the config cannot be read. |
 | `session-add` | `{"session": {"name", "config"}}` |
 | `session-remove`, `take-over`, `stop` | `{"sessions": [{"name", "exit", "message", "report"}]}`: each final flush, `exit` 0 converged, 1 paths may remain unpublished (or no flush ran), 2 the flush failed; `report` as above or `null`. The reply's own `exit` is at most 1: the removal, release or stop itself succeeded. |

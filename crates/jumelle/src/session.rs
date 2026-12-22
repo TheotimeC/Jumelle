@@ -675,7 +675,8 @@ impl Session {
     /// folder), on one side or both, newest first (by the time of the sync that kept them,
     /// then side, then path). With `prefix`, only the versions of that path or of paths
     /// below it. At most [`SyncOptions::max_entries`] versions per side; more is an error.
-    /// Nothing is created or changed. Call it between rounds.
+    /// Nothing is created or changed. Call it between rounds. A side that cannot list its
+    /// versions is an error, but the session stays usable.
     pub fn preserved(
         &mut self,
         side: Option<Side>,
@@ -703,7 +704,12 @@ impl Session {
                     }),
                 };
                 s.tree.reset();
-                for k in kept? {
+                // Nothing was sent yet: a refusal here does not end the session.
+                let kept = match kept {
+                    Ok(kept) => kept,
+                    Err(e) => return Ok(Err(e)),
+                };
+                for k in kept {
                     all.push(preserved(
                         Side::Windows,
                         k.bin.into(),
@@ -721,10 +727,10 @@ impl Session {
                 match s.reader.message::<Reply>()? {
                     Reply::Ready => {}
                     Reply::Refused(why) => {
-                        return Err(io::Error::other(format!(
+                        return Ok(Err(io::Error::other(format!(
                             "the peer refused: {}",
                             printable(&why)
-                        )));
+                        ))));
                     }
                     Reply::Watching(_) => {
                         return Err(invalid("unexpected reply to a list request"));
@@ -733,14 +739,9 @@ impl Session {
                 let listed: Vec<WireKept> = s.reader.list(limit)?;
                 all.extend(peer_kept(listed, prefix.as_deref())?);
             }
-            all.sort_by(|a, b| {
-                (b.id.batch.cmp(&a.id.batch))
-                    .then(a.side.cmp(&b.side))
-                    .then_with(|| a.id.path.cmp(&b.id.path))
-                    .then(a.id.store.cmp(&b.id.store))
-            });
-            Ok(all)
-        })
+            all.sort_by(Preserved::listing_order);
+            Ok(Ok(all))
+        })?
     }
 
     /// Copies the kept version `id` of `side` back into that side's folder, at its
@@ -749,7 +750,7 @@ impl Session {
     /// kind is [`io::ErrorKind::AlreadyExists`]; a version that does not exist gives
     /// [`io::ErrorKind::NotFound`]. The kept version stays in its store. The next sync
     /// copies the restored file to the other side like any new file. Call it between
-    /// rounds.
+    /// rounds; a refusal leaves the session usable.
     pub fn restore(
         &mut self,
         side: Side,
@@ -767,8 +768,9 @@ impl Session {
         if side == Side::Windows {
             self.check_store_record()?;
         }
-        self.guarded(|s| {
-            let reply = match side {
+        // Only a failed exchange with the peer ends the session (the outer result).
+        let reply = self.guarded(|s| {
+            Ok(match side {
                 Side::Windows => {
                     let bin = match id.store {
                         PreservedStore::Trash => Bin::Trash,
@@ -792,11 +794,11 @@ impl Session {
                     };
                     s.tree.reset();
                     match done {
-                        Ok(Restored::Copied(bytes)) => RestoreReply::Restored(bytes),
-                        Ok(Restored::AlreadyThere) => RestoreReply::AlreadyThere,
-                        Err(RestoreError::NotFound) => RestoreReply::NotFound,
-                        Err(RestoreError::Exists) => RestoreReply::Exists,
-                        Err(RestoreError::Io(e)) => return Err(e),
+                        Ok(Restored::Copied(bytes)) => Ok(RestoreReply::Restored(bytes)),
+                        Ok(Restored::AlreadyThere) => Ok(RestoreReply::AlreadyThere),
+                        Err(RestoreError::NotFound) => Ok(RestoreReply::NotFound),
+                        Err(RestoreError::Exists) => Ok(RestoreReply::Exists),
+                        Err(RestoreError::Io(e)) => Err(e),
                     }
                 }
                 Side::Wsl => {
@@ -810,29 +812,29 @@ impl Session {
                         to: to.clone(),
                         durability: s.options.durability,
                     }))?;
-                    s.reader.message::<RestoreReply>()?
+                    Ok(s.reader.message::<RestoreReply>()?)
                 }
-            };
-            match reply {
-                RestoreReply::Restored(bytes) => Ok(RestoreOutcome::Restored { bytes }),
-                RestoreReply::AlreadyThere => Ok(RestoreOutcome::AlreadyThere),
-                RestoreReply::NotFound => Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("no kept version {id} in the {side} folder"),
-                )),
-                RestoreReply::Exists => Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "{to} already exists in the {side} folder and differs from {id}; \
-                         nothing was replaced"
-                    ),
-                )),
-                RestoreReply::Failed(why) => Err(io::Error::other(format!(
-                    "{side} folder: {}",
-                    printable(&why)
-                ))),
-            }
-        })
+            })
+        })??;
+        match reply {
+            RestoreReply::Restored(bytes) => Ok(RestoreOutcome::Restored { bytes }),
+            RestoreReply::AlreadyThere => Ok(RestoreOutcome::AlreadyThere),
+            RestoreReply::NotFound => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no kept version {id} in the {side} folder"),
+            )),
+            RestoreReply::Exists => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{to} already exists in the {side} folder and differs from {id}; \
+                     nothing was replaced"
+                ),
+            )),
+            RestoreReply::Failed(why) => Err(io::Error::other(format!(
+                "{side} folder: {}",
+                printable(&why)
+            ))),
+        }
     }
 
     /// One round (ADR 0011): identity, scans of both sides, reconciliation with the

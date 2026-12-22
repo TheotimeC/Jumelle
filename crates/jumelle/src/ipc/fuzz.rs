@@ -85,7 +85,22 @@ pub fn sample_client() -> Vec<u8> {
                 path: "src/main.rs".into(),
                 keep: Keep::Alpha,
             },
-            Request::Approve { session: s, lot: 7 },
+            Request::Approve {
+                session: s.clone(),
+                lot: 7,
+            },
+            Request::Kept {
+                session: s.clone(),
+                side: None,
+                path: Some("src".into()),
+                after: None,
+            },
+            Request::Restore {
+                session: s,
+                side: crate::Side::Wsl,
+                id: "trash/20261214T153012Z-3fa9/src/main.rs".into(),
+                to: Some("src/old.rs".into()),
+            },
             Request::Stop,
         ],
     )

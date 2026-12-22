@@ -48,21 +48,27 @@ pub fn exit_code(state: State) -> u8 {
 }
 
 pub fn run(args: &StatusArgs) -> io::Result<u8> {
+    let named = args.windows.is_some()
+        || args.linux.is_some()
+        || args.wsl.is_some()
+        || args.config.is_some();
+    let session = match &args.session {
+        None if !named => crate::up::session_here()?,
+        session => session.clone(),
+    };
     let sync = SyncArgs {
         windows: args.windows.clone(),
         linux: args.linux.clone(),
         wsl: args.wsl.clone(),
         config: args.config.clone(),
         distro: args.distro.clone(),
-        session: args.session.clone(),
+        session: session.clone(),
         ..SyncArgs::default()
     };
     // The daemon's live status when it hosts the pair; the same rendering either way.
-    if let Some(code) = crate::route::status_via_daemon(
-        args.session.as_deref(),
-        || config::resolve(&sync),
-        args.json,
-    )? {
+    if let Some(code) =
+        crate::route::status_via_daemon(session.as_deref(), || config::resolve(&sync), args.json)?
+    {
         return Ok(code);
     }
     let r = config::resolve(&sync)?;

@@ -194,19 +194,21 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 
 ## 🧭 Everyday use
 
-`app` is the session's name: the folder's name, unless you chose another with `--name`.
-`jumelle session list` shows them all.
+Run these in the project's folder. From anywhere else, add the session's name:
+`--session app`, or just `app` for `flush` and `mode`. It is the folder's name, unless you
+chose another with `--name`; `jumelle session list` shows them all.
 
 | To | Run |
 |---|---|
-| see how it goes | `jumelle status --session app` |
+| see how it goes | `jumelle status` |
 | see everything that runs | `jumelle daemon status` |
 | stop syncing a project (the files stay on both sides) | `jumelle down`, in the project |
 | start it again, or apply edited settings | `jumelle up`, in the project |
-| pause, then go on | `jumelle mode paused app`, `jumelle mode two-way app` |
-| be sure everything is copied now | `jumelle flush app` |
-| see what waits for you (conflicts, large deletions) | `jumelle conflicts --session app` |
-| let a large deletion through | `jumelle approve <LOT-ID> --session app` |
+| pause, then go on | `jumelle mode paused`, `jumelle mode two-way` |
+| be sure everything is copied now | `jumelle flush` |
+| see what waits for you (conflicts, large deletions) | `jumelle conflicts` |
+| let a large deletion through | `jumelle approve <LOT-ID>` |
+| get a replaced or deleted file back | `jumelle restore <PATH>` |
 | find out what is wrong | `jumelle doctor --session app` |
 
 **Git.** `.git` is never synced, so the WSL copy is the working tree only: commit, switch
@@ -216,14 +218,11 @@ branches and read the diff on Windows. `git status` there shows what the agent c
 install dependencies and build on each side.
 
 **Get a file back.** Replaced and deleted files are kept
-([details](#%EF%B8%8F-restore-a-file)). Restoring needs the project to be stopped:
+([details](#%EF%B8%8F-restore-a-file)). In the project's folder, while it goes on syncing:
 
 ```powershell
-jumelle down
-$app = "$env:LOCALAPPDATA\jumelle\sessions\app.toml"
-jumelle restore --list --config $app
-jumelle restore src/main.rs --config $app
-jumelle up
+jumelle restore --list
+jumelle restore src/main.rs
 ```
 
 ### With an AI agent
@@ -292,7 +291,8 @@ error, not a silent default. Everything else: [Configuration](#%EF%B8%8F-configu
 Common flags for `sync`, `run`, `watch`, `repair` and `doctor`. The other commands on a
 pair take only the folder flags, `--config`, `--distro` and `--json`, plus: `--session`,
 `--peer` and `--transport` (`conflicts`, `resolve`, `approve`, `flush`, `checkpoint`,
-`pull-now`, `mode`); `--peer` and `--transport` (`restore`); `--session` (`status`).
+`pull-now`, `mode`, `restore`); `--session` (`status`). In the folder of a registered
+session, none of these is needed.
 
 | Flag | Meaning |
 |---|---|
@@ -656,7 +656,7 @@ A branch switched in WSL that changes more files than the limit leaves Windows p
 switched until you approve: new files and renames land at once, edits of existing files
 and deletions wait in the lot.
 
-**One sync at a time.** A `sync`, `watch` or `restore` holds a lock on its pair of
+**One sync at a time.** A `sync` or `watch` (and a `restore` the daemon does not do) holds a lock on its pair of
 folders (`%LOCALAPPDATA%\jumelle\state\<pair>.lock`) for its whole run; a second one on
 the same pair stops at once with exit code `2` and names the holder. It is an operating
 system lock, released when the process exits or is killed, so there is never a stale lock
@@ -700,9 +700,7 @@ windows  2026-12-13 18:02:11    3.1 KiB  conflicts/20261213T180211Z-91c0/src/lib
 2 version(s). Restore one: jumelle restore <ID> [--side windows|wsl] [--to NEW-PATH]
 ```
 
-A project that `jumelle up` keeps in sync must be stopped first, and its settings file
-named: see [Everyday use](#-everyday-use). Then restore by ID, or by path for its newest
-version:
+Restore by ID, or by path for its newest version. Paths start from the synced folder:
 
 ```powershell
 jumelle restore trash/20261214T101500Z-3f2a/src/main.rs
@@ -710,7 +708,8 @@ jumelle restore src/lib.rs --to src/lib.old.rs
 ```
 
 - The kept version is **copied** back to its original path (or `--to`) on the side that
-  kept it, and stays in the store. The next sync copies it to the other side.
+  kept it, and stays in the store. A session the daemon runs (`jumelle up`) goes on during
+  a restore and copies the file to the other side at once; otherwise the next sync does.
 - It **never replaces** a different file: if something else is at that path, nothing is
   written and the message suggests `--to`. If the same content is already there, it says
   so and does nothing.
