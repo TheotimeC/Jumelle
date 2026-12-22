@@ -52,7 +52,8 @@ pub struct SyncArgs {
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     /// How a file changed differently on both sides is decided. The losing version is
-    /// kept in `.jumelle/conflicts/` of its side [default: alpha-wins].
+    /// kept in the conflicts store of its side (`.jumelle/conflicts/`, or on Windows the
+    /// `store-dir` store) [default: alpha-wins].
     #[arg(long, value_enum, value_name = "POLICY")]
     pub conflicts: Option<ConflictsArg>,
     /// Forget what both folders held at the last sync: copy what each side lacks, delete
@@ -158,7 +159,8 @@ impl From<Mode> for ModeArg {
 pub enum ConflictsArg {
     /// Windows' version wins; the WSL version is kept in WSL's .jumelle/conflicts.
     AlphaWins,
-    /// WSL's version wins; the Windows version is kept in Windows' .jumelle/conflicts.
+    /// WSL's version wins; the Windows version is kept in Windows' .jumelle/conflicts (or
+    /// its store-dir store).
     BetaWins,
     /// Change nothing; report the path until one side changes it.
     Freeze,
@@ -945,7 +947,7 @@ linux = {linux}
 # peer = "~/.local/bin/jumelle-peer"     # where `jumelle install-peer` puts it
 # transport = "stdio"                    # or "tcp"
 # mode = "two-way"                       # or "push-only", "pull-only", "paused" (SPEC 4.1)
-# conflicts = "alpha-wins"               # or "beta-wins", "freeze" (loser kept in .jumelle/conflicts)
+# conflicts = "alpha-wins"               # or "beta-wins", "freeze" (loser kept in its side's conflicts store)
 # mass-delete = { count = 1000, fraction = 0.2 }  # deletions held back above max(count, fraction)
 # durability = "durable"                 # or "fast" (skips power-loss flushes)
 # max-file-size = "2GiB"
@@ -953,9 +955,9 @@ linux = {linux}
 # workers = 8
 # idle-timeout = "120s"                  # or "none"
 # hash-cache = true                      # keep Windows file hashes between runs
-# Each folder gets a .jumelle/ folder (tree identity, trash, conflicts): list it in .gitignore.
-# store-dir = "~/.jumelle-stores"        # keep Windows' .jumelle there instead, outside the
-#                                        # folder (same drive; WSL keeps its own .jumelle/)
+# Each folder gets a .jumelle/ folder (tree identity, trash, conflicts): list it in
+# .gitignore, or set store-dir to keep the Windows one outside the folder (WSL keeps its own).
+# store-dir = "~/.jumelle-stores"        # same drive as the folder, local NTFS or ReFS
 # ignore-file = ".jumelleignore"         # more patterns, at the Windows root; "" disables
 
 # Excluded from both sides (gitignore syntax).
