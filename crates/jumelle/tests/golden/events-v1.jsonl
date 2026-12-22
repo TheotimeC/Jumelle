@@ -1,0 +1,13 @@
+{"schema":1,"time":"2026-12-18T09:30:00.250Z","pid":4242,"seq":1,"event":"session-start","command":"watch","version":"0.3.0","roots":{"windows":"C:\\work\\app","wsl":"~/app","distribution":"Ubuntu"}}
+{"schema":1,"time":"2026-12-18T09:30:01.250Z","pid":4242,"seq":2,"event":"peer-connected","connection":1}
+{"schema":1,"time":"2026-12-18T09:30:02.250Z","pid":4242,"seq":3,"event":"cycle-start","cycle":1}
+{"schema":1,"time":"2026-12-18T09:30:03.250Z","pid":4242,"seq":4,"event":"conflict","id":"f6d2b82b2e962232","path":"docs/notes.md","resolution":"unresolved","winner":null,"kept":null}
+{"schema":1,"time":"2026-12-18T09:30:04.250Z","pid":4242,"seq":5,"event":"conflict","id":"de1bb3f69f2f5ad8","path":"src/main.rs","resolution":"resolved","winner":"windows","kept":".jumelle/conflicts/20261218-093000/src/main.rs"}
+{"schema":1,"time":"2026-12-18T09:30:05.250Z","pid":4242,"seq":6,"event":"blocked","path":"evil\u001b[2J\u202e","side":"wsl","reason":"InvalidName","detail":"name not allowed on Windows"}
+{"schema":1,"time":"2026-12-18T09:30:06.250Z","pid":4242,"seq":7,"event":"mass-deletion-held","id":18,"side":"windows","count":1500,"deletions":900,"overwrites":600}
+{"schema":1,"time":"2026-12-18T09:30:07.250Z","pid":4242,"seq":8,"event":"events-omitted","kind":"blocked","count":12}
+{"schema":1,"time":"2026-12-18T09:30:08.250Z","pid":4242,"seq":9,"event":"cycle-end","cycle":1,"outcome":"ok","state":"conflict","duration_ms":812,"cause":"startup","targeted":false,"lot":18,"changes":{"copied_to_windows":3,"copied_to_wsl":0,"bytes_to_windows":900,"bytes_to_wsl":0,"deleted_windows":0,"deleted_wsl":0,"moved_windows":0,"moved_wsl":0,"resolved":1},"conflicts":1,"blocked":1513}
+{"schema":1,"time":"2026-12-18T09:30:09.250Z","pid":4242,"seq":10,"event":"peer-lost","kind":"UnexpectedEof","message":"the WSL side closed the connection"}
+{"schema":1,"time":"2026-12-18T09:30:10.250Z","pid":4242,"seq":11,"event":"error","kind":"InvalidData","message":"WSL folder: tree identity does not match"}
+{"schema":1,"time":"2026-12-18T09:30:11.250Z","pid":4242,"seq":12,"event":"mode-changed","mode":"push-only"}
+{"schema":1,"time":"2026-12-18T09:30:12.250Z","pid":4242,"seq":13,"event":"session-stop","state":"offline"}

@@ -8,14 +8,14 @@ description = "Experiment: sparse-file transfer between NTFS and ext4 over stdio
 
 [dependencies]
 jumelle-path = { path = "../jumelle-path" }
-cap-std = "3"
+cap-std = "4"
 blake3 = { version = "1", features = ["pure"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

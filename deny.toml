@@ -1,0 +1,61 @@
+# cargo-deny configuration: `cargo deny check` (.github/workflows/audit.yml).
+# Every exception needs a reason next to it.
+
+[graph]
+# The platforms Jumelle ships on (the controller, the peers) and the Linux CI host.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound crates always fail; unmaintained only for direct dependencies.
+unmaintained = "workspace"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Every dependency must be usable in an MIT-licensed binary distributed as is. The list
+# holds the usual permissive licences, some not used today: no warning for those.
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = []
+
+[licenses.private]
+# The workspace crates are not published (`publish = false`).
+ignore = true
+
+[bans]
+# Duplicates cost build time and binary size, not safety: reported, not fatal.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl-sys", reason = "no native TLS in a sync tool; nothing here talks to the network" },
+]
+skip = [
+    { crate = "io-lifetimes@2.0.4", reason = "fs-set-times 0.20, under cap-primitives 4, still uses 2.x; cap-* use 3.x" },
+]
+skip-tree = [
+    { crate = "windows-sys", reason = "foundational bindings that bump too often to share one version" },
+]
+
+[sources]
+# crates.io only: no git dependencies, no other registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []

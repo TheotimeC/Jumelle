@@ -46,9 +46,11 @@
 //!   [`SyncReport::conflicts`]. An edit wins over a deletion.
 //! * Nothing is destroyed: a replaced or deleted file is moved to `.jumelle/trash/` on its
 //!   own side, a conflict loser to `.jumelle/conflicts/` ([`SyncReport::deleted`],
-//!   [`SyncReport::resolved`]). A round deleting many files on one side is held back
-//!   ([`SkipReason::MassDeletion`]), and a root whose tree identity (`.jumelle/id`) does
-//!   not match the saved state stops the round with an error.
+//!   [`SyncReport::resolved`]). A round deleting many files on one side, or replacing
+//!   many Windows files, is held back ([`SkipReason::MassDeletion`],
+//!   [`SkipReason::MassOverwrite`]), and a root whose tree identity (`.jumelle/id`) does
+//!   not match the saved state stops the round with an error. On Windows,
+//!   [`SyncOptions::windows_store`] moves `.jumelle` out of the folder (ADR 0022).
 //! * Without an agreed state (first sync), files present on one side are copied, different
 //!   contents are reported as conflicts and nothing is deleted.
 //! * Anything that cannot be synced (links, special files, names Windows forbids, files
@@ -64,10 +66,15 @@
 //! moved into the trash or conflicts store first.
 
 mod apply;
+mod conflict_rules;
+mod decisions;
 mod events;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+pub mod ipc;
+mod journal;
+mod limits;
 mod lock;
 mod options;
 mod peer;
@@ -84,6 +91,7 @@ mod scope;
 mod session;
 mod settle;
 mod state;
+pub mod status;
 mod store;
 mod trace;
 mod transfer;
@@ -92,18 +100,25 @@ mod tree;
 mod watch;
 mod wire;
 
+pub use decisions::{FrozenConflict, HeldLot, PendingDecisions};
+pub use limits::{Limits, MIN_RATE, PEER_BUDGET, Priority};
 pub use options::{
-    ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Progress, ProgressFn, Side,
+    ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Mode, Progress, ProgressFn, Side,
     SyncOptions,
 };
 pub use peer::{serve, serve_peer};
 pub use report::{
-    Copied, Deleted, Moved, Resolved, SkipReason, Skipped, SyncReport, human_bytes, printable,
+    Copied, Deleted, Moved, Queued, Resolved, SkipReason, Skipped, SyncReport, human_bytes,
+    printable,
 };
 pub use restore::{Preserved, PreservedId, PreservedStore, RestoreOutcome};
 pub use session::Session;
 pub use transport::{FolderPair, Transport};
-pub use watch::{Round, RoundCause, StopToken, WatchEvent, WatchMode, WatchOptions, watch};
+pub use watch::{
+    Command, CommandError, Control, Round, RoundCause, StopToken, WatchEvent, WatchMode,
+    WatchOptions, run, watch,
+};
+pub use wire::process_text;
 
 /// Version of this crate, also reported by `jumelle-peer --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -57,3 +57,31 @@ path = "fuzz_targets/saved_files.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decisions_decode"
+path = "fuzz_targets/decisions_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_decode"
+path = "fuzz_targets/journal_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_decode"
+path = "fuzz_targets/ipc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sddl_decode"
+path = "fuzz_targets/sddl_decode.rs"
+test = false
+doc = false
+bench = false

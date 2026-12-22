@@ -18,8 +18,10 @@
 //! untrusted, and so is whatever it put in its own `.jumelle/`.
 //!
 //! Platform code (handle-relative opens, rename through a handle, conditional checks) is
-//! in `store/windows.rs` and `store/unix.rs`.
+//! in `store/windows.rs` and `store/unix.rs`. With `store-dir` the Windows side keeps the
+//! same layout outside its root, in `<store-dir>\<pair>\` (`store/external.rs`, ADR 0022).
 
+pub(crate) mod external;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -54,6 +56,8 @@ use std::{
 pub(crate) const META_DIR: &str = ".jumelle";
 /// Name of the tree identity file inside [`META_DIR`].
 const ID_FILE: &str = "id";
+/// Name of the root binding file of an external store (ADR 0022).
+const BINDING_FILE: &str = "root";
 /// Most alternative names tried when a displaced version's name is already taken in its
 /// batch (the same path displaced twice in one round).
 const MAX_NAME_TRIES: usize = 100;
@@ -80,8 +84,11 @@ impl Bin {
 /// The open metadata folder of one root. Cheap to share between threads: it only holds
 /// directory handles.
 pub(crate) struct Meta {
-    /// `<root>/.jumelle`
+    /// `<root>/.jumelle`, or the pair's folder in `store-dir` (ADR 0022)
     dir: Arc<Dir>,
+    /// How kept paths are reported: `None`, relative to the root (`.jumelle/...`); or the
+    /// absolute path of an external store, under which they are shown as Windows paths.
+    shown: Option<String>,
     /// `<root>/.jumelle/trash`
     trash: Arc<Dir>,
     /// `<root>/.jumelle/conflicts`
@@ -150,6 +157,11 @@ pub(crate) enum Outcome {
     Unexpected,
 }
 
+/// Trash batches younger than this are never deleted for size by [`Meta::prune_trash`]
+/// (only for their age): a constant of the controller and of the peer alike, so the wire
+/// protocol does not carry it.
+pub(crate) const KEEP_RECENT: Duration = Duration::from_secs(24 * 3600);
+
 /// What [`Meta::prune_trash`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PruneStats {
@@ -214,10 +226,17 @@ impl Meta {
             // Cosmetic: a folder that cannot be hidden is still a valid store.
             let _ = imp::hide(root, OsStr::new(META_DIR));
         }
+        Self::from_dir(dir, None)
+    }
+
+    /// The metadata folder `dir` (already opened and checked), with its `trash/` and
+    /// `conflicts/` folders created as needed. `shown`: see [`Meta::shown`].
+    pub(crate) fn from_dir(dir: Dir, shown: Option<String>) -> io::Result<Self> {
         let trash = open_or_create_dir(&dir, Bin::Trash.dir_name())?;
         let conflicts = open_or_create_dir(&dir, Bin::Conflicts.dir_name())?;
         Ok(Self {
             dir: Arc::new(dir),
+            shown,
             trash: Arc::new(trash),
             conflicts: Arc::new(conflicts),
         })
@@ -328,12 +347,7 @@ impl Meta {
             }
         };
         let (outcome, leaf) = imp::displace(&dir, name, expected, &dest, &candidate)?;
-        let mut to = format!("{META_DIR}/{}/{}/", bin.dir_name(), batch.name);
-        if !parent.is_empty() {
-            to.push_str(parent);
-            to.push('/');
-        }
-        to.push_str(&leaf);
+        let to = kept_path(self.shown.as_deref(), bin, &batch.name, parent, &leaf);
         Ok(match outcome {
             Outcome::Moved => Displaced::Moved { to },
             Outcome::Unexpected => Displaced::Unexpected { to },
@@ -341,8 +355,11 @@ impl Meta {
     }
 
     /// Deletes trash batches older than `max_age`, then the oldest ones until the trash
-    /// holds at most `max_bytes` of regular files. The newest batch is only deleted for its
-    /// age, never for size, so a large round keeps what it just displaced. Entries whose
+    /// holds at most `max_bytes` of regular files. A batch less than [`KEEP_RECENT`] old
+    /// (24 hours), or dated in the future (the clock was moved back), and the newest batch
+    /// are only deleted for their age, never for size: a round that displaces many files
+    /// (an agent rewriting a tree) cannot push the versions of the last day out of the
+    /// trash, at the cost of a trash that may exceed `max_bytes` for a day. Entries whose
     /// name is not a batch name, and entries that are not folders, are left alone. The
     /// conflicts store is never touched.
     ///
@@ -377,8 +394,10 @@ impl Meta {
         let mut total: u64 = batches.iter().map(|b| b.2).sum();
         let newest = batches.len().saturating_sub(1);
         for (i, (time, name, bytes)) in batches.iter().enumerate() {
-            let expired = now.duration_since(*time).is_ok_and(|age| age > max_age);
-            let over = total > max_bytes && i != newest;
+            let age = now.duration_since(*time).ok();
+            let expired = age.is_some_and(|age| age > max_age);
+            let recent = age.is_none_or(|age| age < KEEP_RECENT);
+            let over = total > max_bytes && i != newest && !recent;
             if !expired && !over {
                 continue;
             }
@@ -394,6 +413,25 @@ impl Meta {
         stats.kept_bytes = total;
         Ok(stats)
     }
+}
+
+/// Where a version displaced into `<bin>/<batch>/<parent>/<leaf>` is reported to be:
+/// `.jumelle/<bin>/<batch>/<path>` relative to the root (`shown` is `None`), or, in an
+/// external store at `shown`, the absolute Windows path `<shown>\<bin>\<batch>\<path>`
+/// with backslashes (ADR 0022). The two never look alike: one is relative and starts with
+/// `.jumelle/`, the other is absolute.
+fn kept_path(shown: Option<&str>, bin: Bin, batch: &str, parent: &str, leaf: &str) -> String {
+    let (base, sep) = match shown {
+        None => (META_DIR, '/'),
+        Some(base) => (base, '\\'),
+    };
+    let mut to = format!("{base}{sep}{}{sep}{batch}{sep}", bin.dir_name());
+    for part in parent.split('/').filter(|p| !p.is_empty()) {
+        to.push_str(part);
+        to.push(sep);
+    }
+    to.push_str(leaf);
+    to
 }
 
 /// Reads `id` in the metadata folder `dir`. See [`Meta::identity`].
@@ -503,16 +541,28 @@ pub(crate) struct Kept {
 /// entries, entries outside a batch folder and names that are not valid tree paths are
 /// left out. More than `limit` versions is an error (give a narrower prefix).
 pub(crate) fn list_kept(tree: &Tree, prefix: Option<&str>, limit: usize) -> io::Result<Vec<Kept>> {
+    let meta = match open_dir_checked(tree.root(), META_DIR) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    list_kept_in(meta, prefix, limit)
+}
+
+/// [`list_kept`] in the metadata folder `meta` (`None`: there is none, nothing is kept).
+pub(crate) fn list_kept_in(
+    meta: Option<Dir>,
+    prefix: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<Kept>> {
     let prefix = match prefix {
         Some(p) => Some(
             TreePath::parse(p.as_bytes(), MAX_PATH).map_err(|e| invalid(format!("{p:?}: {e}")))?,
         ),
         None => None,
     };
-    let meta = match open_dir_checked(tree.root(), META_DIR) {
-        Ok(dir) => Arc::new(dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+    let Some(meta) = meta.map(Arc::new) else {
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for bin in [Bin::Trash, Bin::Conflicts] {
@@ -676,6 +726,31 @@ pub(crate) fn restore_kept(
     to: &str,
     durability: Durability,
 ) -> Result<Restored, RestoreError> {
+    let meta = match open_dir_checked(tree.root(), META_DIR) {
+        Ok(dir) => Some(dir),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(RestoreError::Io(e)),
+    };
+    restore_kept_from(meta, tree, bin, batch, path, to, durability)
+}
+
+/// [`restore_kept`] from the metadata folder `meta` (`None`: there is none).
+pub(crate) fn restore_kept_from(
+    meta: Option<Dir>,
+    tree: &Tree,
+    bin: Bin,
+    batch: &str,
+    path: &str,
+    to: &str,
+    durability: Durability,
+) -> Result<Restored, RestoreError> {
     if parse_batch_name(batch).is_none() {
         return Err(RestoreError::Io(invalid(format!(
             "{batch:?} is not a batch name"
@@ -689,7 +764,7 @@ pub(crate) fn restore_kept(
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => RestoreError::NotFound,
         _ => RestoreError::Io(e),
     };
-    let mut dir = open_dir_checked(tree.root(), META_DIR).map_err(missing)?;
+    let mut dir = meta.ok_or(RestoreError::NotFound)?;
     let (parent, name) = src.split_parent();
     let components = [bin.dir_name(), batch]
         .into_iter()
@@ -918,7 +993,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// `now` in UTC as `YYYYMMDDTHHMMSSZ`. Times before 1970 or after 9999 are clamped.
-fn utc_stamp(now: SystemTime) -> String {
+pub(crate) fn utc_stamp(now: SystemTime) -> String {
     const MAX_SECS: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
     let secs = now
         .duration_since(SystemTime::UNIX_EPOCH)

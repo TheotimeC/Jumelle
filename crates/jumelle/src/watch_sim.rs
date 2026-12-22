@@ -197,7 +197,14 @@ fn run(seed: u64) -> io::Result<()> {
     let (from_controller, to_peer) = io::pipe()?;
     let root = wsl.clone();
     let peer = std::thread::spawn(move || {
-        serve_with(&root, from_controller, to_controller, Duplex::Full, None)
+        serve_with(
+            &root,
+            from_controller,
+            to_controller,
+            Duplex::Full,
+            None,
+            None,
+        )
     });
     let mut session = Session::from_streams(&windows, from_peer, to_peer, SyncOptions::default())?;
     // Conflicts stay frozen: with a resolving policy, a conflict found by the first sync
@@ -255,7 +262,8 @@ fn run(seed: u64) -> io::Result<()> {
             session.set_options(real.clone());
             assert!(
                 after.copied.is_empty() && after.deleted.is_empty() && after.moved.is_empty(),
-                "seed {seed} step {step}: hints were complete but {:?} {:?} was left to do                  (scope {:?})",
+                "seed {seed} step {step}: hints were complete but {:?} {:?} was left to do \
+                 (scope {:?})",
                 after.copied,
                 after.deleted,
                 hints.scope

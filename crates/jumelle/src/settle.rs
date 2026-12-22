@@ -100,6 +100,7 @@ fn hold(view: &mut View, agreed: &Agreed, prefix: &str) {
 pub(crate) fn check_identity(
     saved: Option<&Saved>,
     windows: Option<TreeId>,
+    windows_marker: &str,
     wsl: &Identity,
     dry_run: bool,
 ) -> io::Result<Option<(TreeId, TreeId)>> {
@@ -120,9 +121,10 @@ pub(crate) fn check_identity(
             _ => Err(io::Error::other("a tree identity could not be created")),
         };
     };
-    for (side, now, recorded) in [
-        (Side::Windows, windows, saved.windows_id),
-        (Side::Wsl, wsl, saved.wsl_id),
+    let wsl_marker = format!("{META_DIR}/id");
+    for (side, now, recorded, marker) in [
+        (Side::Windows, windows, saved.windows_id, windows_marker),
+        (Side::Wsl, wsl, saved.wsl_id, wsl_marker.as_str()),
     ] {
         let problem = match now {
             None => "is missing",
@@ -132,7 +134,7 @@ pub(crate) fn check_identity(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "the {side} folder's tree identity ({META_DIR}/id) {problem}: the folder may \
+                "the {side} folder's tree identity ({marker}) {problem}: the folder may \
                  have been emptied, replaced or re-created, so its missing files are not \
                  treated as deletions and nothing was changed. If this is intended, run again \
                  with --reset-state (that sync copies what each side lacks and deletes nothing)"
@@ -605,6 +607,7 @@ mod tests {
         let ok = check_identity(
             Some(&saved),
             Some([1; 16]),
+            ".jumelle/id",
             &Identity::Present([2; 16]),
             false,
         );
@@ -615,20 +618,27 @@ mod tests {
             (None, Identity::Present([2; 16]), "Windows"),
             (Some([9; 16]), Identity::Present([2; 16]), "Windows"),
         ] {
-            let e = check_identity(Some(&saved), windows, &wsl, false).unwrap_err();
+            let e = check_identity(Some(&saved), windows, ".jumelle/id", &wsl, false).unwrap_err();
             let text = e.to_string();
             assert!(text.contains(&format!("the {side} folder")), "{text}");
             assert!(text.contains("--reset-state"), "{text}");
         }
         let broken = Identity::Broken("a link\x1b[2J".into());
-        let e = check_identity(None, Some([1; 16]), &broken, false).unwrap_err();
+        let e = check_identity(None, Some([1; 16]), ".jumelle/id", &broken, false).unwrap_err();
         assert!(!e.to_string().chars().any(char::is_control));
         assert_eq!(
-            check_identity(None, Some([1; 16]), &Identity::Present([5; 16]), false).unwrap(),
+            check_identity(
+                None,
+                Some([1; 16]),
+                ".jumelle/id",
+                &Identity::Present([5; 16]),
+                false
+            )
+            .unwrap(),
             Some(([1; 16], [5; 16]))
         );
         assert_eq!(
-            check_identity(None, None, &Identity::Missing, true).unwrap(),
+            check_identity(None, None, ".jumelle/id", &Identity::Missing, true).unwrap(),
             None
         );
     }

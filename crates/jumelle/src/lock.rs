@@ -150,15 +150,21 @@ fn open_for_reading(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-/// The error of a second owner.
+/// The error of a second owner. The holder may be the daemon, a foreground `run` or
+/// `watch`, or a one-off command (`sync`, `flush`, `repair`...).
 fn busy(path: &Path) -> io::Error {
     let mut message = format!(
-        "another jumelle (sync or watch) is already running for this pair of folders (lock: {})",
+        "another jumelle (the daemon, a `run` or `watch`, or a command such as `sync` or \
+         `flush`) is already running for this pair of folders (lock: {})",
         path.display()
     );
     if let Some(holder) = read_holder(path) {
         message.push_str(&format!("; held by {holder}"));
     }
+    message.push_str(
+        "; if the daemon runs the pair, `jumelle flush` runs a round through it and \
+         `jumelle run --take-over` runs the pair here instead",
+    );
     io::Error::new(io::ErrorKind::ResourceBusy, message)
 }
 
@@ -225,6 +231,10 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
         let text = err.to_string();
         assert!(text.contains("already running for this pair"), "{text}");
+        assert!(
+            text.contains("the daemon") && text.contains("jumelle run --take-over"),
+            "{text}"
+        );
         assert!(text.contains(&path.display().to_string()), "{text}");
         assert!(
             text.contains(&format!("pid {}", std::process::id())),

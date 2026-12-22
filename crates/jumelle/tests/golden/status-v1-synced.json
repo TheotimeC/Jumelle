@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "state": "synced",
+  "running": true,
+  "command": "watch",
+  "mode": "two-way",
+  "version": "0.3.0",
+  "pid": 4242,
+  "roots": {
+    "windows": "C:\\work\\app",
+    "wsl": "~/app",
+    "distribution": "Ubuntu"
+  },
+  "started": "2026-12-18T09:30:00.250Z",
+  "heartbeat": {
+    "at": "2026-12-18T09:31:05.250Z",
+    "interval_ms": 5000
+  },
+  "peer": {
+    "connected": true,
+    "connections": 1,
+    "since": "2026-12-18T09:30:00.250Z"
+  },
+  "counts": {
+    "windows_files": 1250,
+    "wsl_files": 1250,
+    "conflicts": 0,
+    "blocked": 0,
+    "held_deletions": 0,
+    "held_overwrites": 0,
+    "queued_to_windows": 0,
+    "queued_to_wsl": 0
+  },
+  "current_cycle": null,
+  "last_cycle": {
+    "number": 3,
+    "started": "2026-12-18T09:31:00.250Z",
+    "ended": "2026-12-18T09:31:00.398Z",
+    "duration_ms": 148,
+    "cause": "changes",
+    "targeted": true,
+    "outcome": "ok",
+    "lot": 17,
+    "changes": {
+      "copied_to_windows": 0,
+      "copied_to_wsl": 2,
+      "bytes_to_windows": 0,
+      "bytes_to_wsl": 5120,
+      "deleted_windows": 0,
+      "deleted_wsl": 0,
+      "moved_windows": 0,
+      "moved_wsl": 0,
+      "resolved": 0
+    }
+  },
+  "error": null,
+  "conflicts": [],
+  "blocked": [],
+  "held_lots": []
+}

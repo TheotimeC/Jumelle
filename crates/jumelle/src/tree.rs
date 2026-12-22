@@ -135,9 +135,14 @@ impl Tree {
     /// Forgets resolved directories. Called at the start of every round, because the
     /// tree may have changed in between.
     pub fn reset(&self) {
-        lock(&self.dirs).clear();
+        // Closed after the lock is released: a slow (low-priority) thread closing many
+        // handles must not hold back the others.
+        let dirs = std::mem::take(&mut *lock(&self.dirs));
         #[cfg(windows)]
-        lock(&self.listings).clear();
+        let listings = std::mem::take(&mut *lock(&self.listings));
+        drop(dirs);
+        #[cfg(windows)]
+        drop(listings);
     }
 
     /// Forgets the resolved directory `path` and everything below it, so that no handle

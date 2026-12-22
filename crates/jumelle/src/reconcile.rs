@@ -12,7 +12,7 @@
 //! | changed to X       | changed to X       | nothing to write; X becomes agreed            |
 //! | deleted            | modified/created   | the modification wins (copied back)           |
 //! | modified/created   | deleted            | the modification wins (copied back)           |
-//! | file               | file, other content| conflict, decided by the [`Policy`]           |
+//! | file               | file, other content| conflict, decided by the [`Policy`] of its rule|
 //! | file               | folder (or reverse)| the folder wins; the file is displaced        |
 //!
 //! "Changed" covers creation, modification, deletion and a type change, for files and
@@ -31,8 +31,11 @@
 //!   file is never displaced because of WSL ([`SkipReason::Protected`]); when WSL edited
 //!   or deleted a protected file that was agreed, the Windows state is restored in WSL
 //!   (settings come from Windows), reported once with the same reason;
-//! * a round that would delete more files on one side than the [`MassDelete`]
-//!   threshold deletes none of them there ([`SkipReason::MassDeletion`]);
+//! * a round that would displace more files on one side than the [`MassDelete`]
+//!   threshold displaces none of them there (the *mass-change guard*, ADR 0021): on
+//!   Windows it counts deletions and overwrites (a Windows file replaced by WSL's version
+//!   or by a folder, a conflict WSL wins), reported as [`SkipReason::MassDeletion`] and
+//!   [`SkipReason::MassOverwrite`]; in WSL, deletions only;
 //! * a new path is refused below a file that stays ([`SkipReason::TypeConflict`]), and
 //!   when it differs only by letter case from a path that stays or that is created in
 //!   the same round ([`SkipReason::CaseCollision`]); a case-only rename converges because
@@ -40,7 +43,20 @@
 //!
 //! [`Direction`] limits which side may be written: changes that would go the other way
 //! stay queued (their agreed entries are kept). A targeted round ([`Scope`]) only decides
-//! the paths its scope covers.
+//! the paths its scope covers, and a resolve ([`Inputs::only`]) only its one path.
+//!
+//! # Conflict rules and decisions waiting for the user (ADR 0017)
+//!
+//! The policy of a file conflict comes from the first matching per-path rule, or the
+//! session default ([`Rules`]). A frozen conflict is listed in [`Actions::frozen`] with
+//! both versions, so that `jumelle resolve` can later check that nothing changed since.
+//! Changes the mass-change guard holds back are listed in [`Actions::held`] with what
+//! both sides held; approving them later ([`Inputs::approved`]) exempts exactly those
+//! changes from the guard, and only where both sides still hold what was held (an
+//! overwrite whose WSL version changed since is not approved). A held overwrite leaves
+//! both sides as they are, so the agreed entry stays too. A file/folder replacement is
+//! never half held: when one change at or below a path whose type the round changes on a
+//! side is held, every change the guard counts there below it is held too.
 //!
 //! # Moves (ADR 0012)
 //!
@@ -57,7 +73,7 @@
 //! entry present now (other than the source itself, for a case-only rename), or that
 //! needs a folder whose spelling differs from an existing one, is not paired: the old
 //! spelling must be displaced or removed first, which only the delete-and-copy path
-//! orders correctly. Moves are not deletions for the mass-deletion guard.
+//! orders correctly. Moves are not counted by the mass-change guard.
 //!
 //! Without an agreed state (first sync, reset or damaged state) the round behaves like
 //! 0.2's planner: union of both trees, different contents are
@@ -76,6 +92,8 @@
 
 use crate::{
     Direction, Side, SkipReason, Skipped,
+    conflict_rules::{Rule, Rules},
+    decisions::{Approved, HeldKind, HeldPath},
     plan::{Protection, ancestors, fold, spread_folders},
     scan::Manifest,
     scope::Scope,
@@ -105,7 +123,19 @@ pub(crate) enum Policy {
     Freeze,
 }
 
-/// Mass-deletion guard (I6): most files a round may delete on one side unapproved.
+impl Policy {
+    /// The name used in `jumelle.toml`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::AlphaWins => "alpha-wins",
+            Self::BetaWins => "beta-wins",
+            Self::Freeze => "freeze",
+        }
+    }
+}
+
+/// Mass-change guard (I6, ADR 0021): most files a round may displace on one side
+/// unapproved (Windows: deletions and overwrites; WSL: deletions).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MassDelete {
     pub count: usize,
@@ -172,12 +202,33 @@ pub(crate) struct Inputs<'a> {
     pub windows: SideView<'a>,
     pub wsl: SideView<'a>,
     pub direction: Direction,
-    pub policy: Policy,
+    /// The policy of each conflict.
+    pub rules: &'a Rules,
     pub protection: &'a Protection,
     /// `Some` for a targeted round: only the paths it covers are decided.
     pub scope: Option<&'a Scope>,
+    /// `Some` for a resolve: only this path (inside the scope) is decided.
+    pub only: Option<&'a str>,
     pub mass: MassDelete,
     pub allow_mass_delete: bool,
+    /// Changes approved by the user: each one is exempt from the mass-change guard if
+    /// both sides still hold exactly what they held when it was held back.
+    pub approved: Option<&'a Approved>,
+    /// The changes of the lot waiting for approval (ADR 0021): each one the guard would
+    /// count is held again whatever the threshold and whatever both sides hold now, unless
+    /// it is approved (and still as approved), the round has `allow_mass_delete`, or it is
+    /// the path of a resolve (`only`). Only the keys matter.
+    pub waiting: Option<&'a Approved>,
+}
+
+/// A conflict left in place by a `freeze` policy.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Frozen {
+    pub path: String,
+    /// `[Windows, WSL]`.
+    pub versions: [Version; 2],
+    pub agreed: Option<Entry>,
+    pub rule: Rule,
 }
 
 /// What lives at a path.
@@ -213,14 +264,42 @@ pub(crate) struct Actions {
     /// Files deleted by deletion propagation (not replacements), per side.
     pub deleted_windows: usize,
     pub deleted_wsl: usize,
+    /// File conflicts decided by a policy (not on a first sync), with the rule that chose
+    /// it, in path order. A decision may still be refused later (protection, direction).
+    pub decided: Vec<(String, Policy, Rule)>,
+    /// Conflicts frozen by their policy, in path order.
+    pub frozen: Vec<Frozen>,
+    /// Changes held back by the mass-change guard, sorted by side then path (their
+    /// `since` is 0: the decisions number them).
+    pub held: Vec<HeldPath>,
+    /// Changes of the waiting lot ([`Inputs::waiting`]) the round looked at and whose
+    /// change its policy still wants, but that another check refused (a mode that does
+    /// not write that side, a protection, a destination check, a folder whose content the
+    /// round did not scan): the lot keeps them as recorded. Sorted by side then path.
+    pub still_waiting: Vec<(Side, String)>,
+    /// Changes exempt from the guard because they were approved, and applied.
+    pub approved: usize,
+    /// Decided changes the [`Direction`] kept back: the side that would be written and
+    /// the path, sorted by side then path. They stay queued (their agreed entries are
+    /// kept), so a later round whose direction allows them applies them.
+    pub queued: Vec<(Side, String)>,
+    /// The round displaces more files on one side than the mass-change threshold (as the
+    /// guard counts them), or a change of the waiting lot, and does so because of an
+    /// approval (`allow_mass_delete`, or approved changes).
+    pub mass_approved: bool,
     /// Decided paths that both sides hold in the same state once every action succeeds,
     /// and that state (`None`: absent). Used by [`next_agreed`].
     settled: Vec<(String, Option<Entry>)>,
 }
 
 impl Actions {
+    /// Decided paths that both sides hold in the same state once every action succeeds,
+    /// with that state (`None`: absent), in path order.
+    pub(crate) fn settled(&self) -> &[(String, Option<Entry>)] {
+        &self.settled
+    }
+
     /// True if the round writes nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.displace_windows.is_empty()
             && self.displace_wsl.is_empty()
@@ -306,8 +385,18 @@ pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
     let mut dir_skips: Vec<Skipped> = Vec::new();
     let mut conflicts: BTreeSet<&str> = BTreeSet::new();
 
-    decide(inputs, first, &mut rows, &mut out.skipped, &mut conflicts);
+    decide(inputs, first, &mut rows, &mut out, &mut conflicts);
     folders_win(&mut rows);
+    // Which files the round would displace in two-way mode, before any check refuses it:
+    // a change of the waiting lot that is still wanted stays in the lot when it is refused.
+    let wants: Vec<[bool; 2]> = (rows.iter())
+        .map(|r| {
+            [
+                wants_displacement(r, Side::Windows),
+                wants_displacement(r, Side::Wsl) || restores_absence(inputs, first, r),
+            ]
+        })
+        .collect();
     // A targeted round that saw a folder but not its content cannot remove it or turn it
     // into a file: leave that to a round that scans it.
     for row in rows.iter_mut().filter(|r| !r.content_scanned) {
@@ -320,21 +409,65 @@ pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
             let s = ix(side);
             row.target[s] = match row.decision {
                 Some(d) if row.scoped && inputs.direction.allows(side) => d,
+                Some(d) if row.scoped && d != row.current[s] => {
+                    out.queued.push((side, row.path.to_owned()));
+                    row.current[s]
+                }
                 _ => row.current[s],
             };
         }
     }
+    out.queued.sort();
     protect(inputs, first, &mut rows, &mut out.skipped, &mut dir_skips);
     for side in SIDES {
         check_destination(side, &mut rows, &mut out.skipped, &mut dir_skips);
     }
     // After the destination checks, so that a deletion paired with an accepted creation
     // (a move) is known not to be a deletion.
-    if !first && !inputs.allow_mass_delete {
+    if !first && inputs.allow_mass_delete {
+        let threshold = inputs.mass.threshold(agreed.files.len());
+        // Approved by the option: past the threshold, or a change of the waiting lot,
+        // which only an approval applies.
+        let waiting = |side: Side, row: &Row| {
+            (inputs.waiting).is_some_and(|w| w.contains_key(&key(side, row)))
+        };
+        out.mass_approved = SIDES.into_iter().any(|side| {
+            let counted = guarded(&rows, side);
+            counted.len() > threshold || counted.iter().any(|&i| waiting(side, &rows[i]))
+        });
+    } else if !first {
         let threshold = inputs.mass.threshold(agreed.files.len());
         for side in SIDES {
-            hold_mass_deletion(side, threshold, &mut rows, &mut out.skipped, &mut dir_skips);
+            hold_mass_changes(
+                side,
+                threshold,
+                [inputs.approved, inputs.waiting],
+                inputs.only,
+                &mut rows,
+                &mut out,
+                &mut dir_skips,
+            );
         }
+        out.held.sort_by(|a, b| a.key().cmp(&b.key()));
+    }
+    if let Some(waiting) = inputs.waiting.filter(|w| !w.is_empty()) {
+        let at: HashMap<&str, usize> = (rows.iter().enumerate())
+            .map(|(i, r)| (r.path, i))
+            .collect();
+        for (side, path) in waiting.keys() {
+            let held = (out.held)
+                .binary_search_by(|h| h.key().cmp(&(*side, path.as_str())))
+                .is_ok();
+            if let Some(&i) = at.get(path.as_str())
+                && !held
+                && rows[i].scoped
+                && wants[i][ix(*side)]
+                && rows[i].target[ix(*side)] == rows[i].current[ix(*side)]
+            {
+                out.still_waiting.push((*side, path.clone()));
+            }
+        }
+        out.still_waiting.sort();
     }
     emit(&rows, &mut out, &mut conflicts);
 
@@ -390,7 +523,8 @@ fn rows<'a>(inputs: &Inputs<'a>, agreed: &'a Agreed) -> Vec<Row<'a>> {
                 parent: path
                     .rsplit_once('/')
                     .and_then(|(parent, _)| index.get(parent).copied()),
-                scoped: inputs.scope.is_none_or(|scope| scope.covers(path)),
+                scoped: inputs.scope.is_none_or(|scope| scope.covers(path))
+                    && inputs.only.is_none_or(|only| only == path),
                 // A child of `path` is covered exactly when `path`'s listing was scanned.
                 content_scanned: inputs
                     .scope
@@ -409,9 +543,10 @@ fn decide<'a>(
     inputs: &Inputs,
     first: bool,
     rows: &mut [Row<'a>],
-    skipped: &mut Vec<Skipped>,
+    out: &mut Actions,
     conflicts: &mut BTreeSet<&'a str>,
 ) {
+    let skipped = &mut out.skipped;
     for row in rows.iter_mut().filter(|r| r.scoped) {
         let [w, l] = row.current;
         let a = row.agreed;
@@ -424,13 +559,26 @@ fn decide<'a>(
             _ if !both_changed => Some(if w == a { l } else { w }),
             // Deleted against modified or created: the modification wins.
             (None, x) | (x, None) => Some(x),
-            (Some(Entry::File(_)), Some(Entry::File(_))) => {
+            (Some(Entry::File(wv)), Some(Entry::File(lv))) => {
                 conflicts.insert(row.path);
-                match inputs.policy {
-                    _ if first => None,
-                    Policy::AlphaWins => Some(w),
-                    Policy::BetaWins => Some(l),
-                    Policy::Freeze => None,
+                if first {
+                    None
+                } else {
+                    let (policy, rule) = inputs.rules.decide(row.path);
+                    out.decided.push((row.path.to_owned(), policy, rule));
+                    match policy {
+                        Policy::AlphaWins => Some(w),
+                        Policy::BetaWins => Some(l),
+                        Policy::Freeze => {
+                            out.frozen.push(Frozen {
+                                path: row.path.to_owned(),
+                                versions: [wv, lv],
+                                agreed: a,
+                                rule,
+                            });
+                            None
+                        }
+                    }
                 }
             }
             // A file against a folder.
@@ -561,50 +709,216 @@ fn check_destination(
     keep_parents(side, false, rows, skipped);
 }
 
-/// Keeps every file a round would delete on `side` if there are more than `threshold`.
-/// A file that is moved (see [`pair_moves`]) is not deleted and does not count; a mass
-/// rename is therefore never held. Keeping files can refuse creations (a kept file is in
-/// the way) and so break a move, whose source is then a deletion too: it is kept as well.
-fn hold_mass_deletion(
+/// The key of a row's change on `side`, as held lots name it.
+fn key(side: Side, row: &Row) -> (Side, String) {
+    (side, row.path.to_owned())
+}
+
+/// True if the policy's decision for `row` displaces the file `side` holds there, as the
+/// guard would count it: on Windows any other state, in WSL nothing.
+fn wants_displacement(row: &Row, side: Side) -> bool {
+    let s = ix(side);
+    let Some(decision) = row
+        .decision
+        .filter(|_| row.scoped && is_file(row.current[s]))
+    else {
+        return false;
+    };
+    match side {
+        Side::Windows => decision != row.current[s],
+        Side::Wsl => decision.is_none(),
+    }
+}
+
+/// True if [`protect`] would remove the WSL file at `row` in two-way mode: a settings file
+/// Windows deleted after it was agreed, which WSL changed, is removed in WSL (kept in its
+/// conflicts store) rather than copied to Windows.
+fn restores_absence(inputs: &Inputs, first: bool, row: &Row) -> bool {
+    let (w, l) = (ix(Side::Windows), ix(Side::Wsl));
+    !first
+        && row.scoped
+        && inputs.protection.covers(row.path)
+        && row.current[w].is_none()
+        && is_file(row.agreed)
+        && is_file(row.current[l])
+        && row.decision.is_some_and(|d| d != row.current[w])
+}
+
+/// Keeps every change the guard counts on `side` ([`guarded`]) if there are more than
+/// `threshold`, and every change of the waiting lot (`waiting`) whatever the threshold
+/// (ADR 0021: held is sticky by path). A file that is moved (see [`pair_moves`]) is not
+/// counted; a mass rename is therefore never held. Keeping files can refuse creations (a
+/// kept file is in the way) and so break a move, whose source is then a deletion too: it
+/// is kept as well.
+///
+/// An approved change (`approved`, from a held lot) is neither counted nor kept when both
+/// sides hold exactly what they held when it was held back, nor is the path of a resolve
+/// (`only`): the user decided it. A change of the waiting lot that is not exempt is kept,
+/// whatever both sides hold now, and is not counted against the threshold: a lot that
+/// waits does not hold back small unrelated changes, and a round never applies more than
+/// the threshold of changes nobody approved. A kept overwrite keeps both sides as they
+/// are. When a kept change lies at or below a path whose type the round changes on `side`
+/// (a folder becoming a file, or the reverse), every counted change below that path is
+/// kept with it, approved or not: a replacement is never half applied. Every kept change
+/// is listed in [`Actions::held`].
+fn hold_mass_changes(
     side: Side,
     threshold: usize,
+    [approved, waiting]: [Option<&Approved>; 2],
+    only: Option<&str>,
     rows: &mut [Row],
-    skipped: &mut Vec<Skipped>,
+    out: &mut Actions,
     dir_skips: &mut Vec<Skipped>,
 ) {
     let s = ix(side);
+    let other = match side {
+        Side::Windows => Side::Wsl,
+        Side::Wsl => Side::Windows,
+    };
     let mut detail: Option<String> = None;
+    let is_approved =
+        |row: &Row| approved.is_some_and(|a| a.get(&key(side, row)) == Some(&row.current));
+    let exempt = |row: &Row| is_approved(row) || only == Some(row.path);
+    let sticky = |row: &Row| waiting.is_some_and(|w| w.contains_key(&key(side, row)));
+    // The paths whose type the round changes on this side, as decided before anything is
+    // kept: what is below one of them is applied or kept together.
+    let changes_type: Vec<bool> = (rows.iter())
+        .map(|r| {
+            matches!(
+                (r.current[s], r.target[s]),
+                (Some(Entry::Dir), Some(Entry::File(_))) | (Some(Entry::File(_)), Some(Entry::Dir))
+            )
+        })
+        .collect();
+    let replaced_above = |rows: &[Row], i: usize| -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut at = Some(i);
+        while let Some(j) = at {
+            if changes_type[j] {
+                out.push(j);
+            }
+            at = rows[j].parent;
+        }
+        out
+    };
+    // Under the threshold, only the changes of the waiting lot are kept, and the
+    // deletions keeping them turns into (a move broken by a kept file): `spared` are the
+    // others.
+    let mut spared: Option<HashSet<usize>> = None;
+    let first = guarded(rows, side);
     loop {
-        let moved: HashSet<usize> = pair_moves(rows, side).into_iter().map(|m| m.0).collect();
-        let doomed: Vec<usize> = (0..rows.len())
-            .filter(|&i| {
-                rows[i].target[s].is_none() && is_file(rows[i].current[s]) && !moved.contains(&i)
-            })
+        let counting = guarded(rows, side);
+        let mut doomed: Vec<usize> = (counting.iter().copied())
+            .filter(|&i| !exempt(&rows[i]))
             .collect();
         let text = match &detail {
             Some(text) => text.clone(),
-            None if doomed.len() <= threshold => return,
-            None => detail
-                .insert(format!(
-                    "{} deletions in one sync, more than the limit of {threshold}",
-                    doomed.len()
-                ))
-                .clone(),
+            None if doomed.iter().filter(|&&i| !sticky(&rows[i])).count() <= threshold => {
+                let (kept, others): (Vec<usize>, Vec<usize>) =
+                    doomed.iter().partition(|&&i| sticky(&rows[i]));
+                if kept.is_empty() {
+                    break;
+                }
+                spared = Some(others.into_iter().collect());
+                doomed = kept;
+                detail
+                    .insert(
+                        "held until approved, whatever the limit: it waits in the held lot"
+                            .to_owned(),
+                    )
+                    .clone()
+            }
+            None => {
+                let overwrites = (doomed.iter())
+                    .filter(|&&i| rows[i].target[s].is_some())
+                    .count();
+                let what = crate::decisions::describe(doomed.len() - overwrites, overwrites);
+                detail
+                    .insert(match side {
+                        Side::Windows => format!(
+                            "{what} of Windows files in one sync, more than the limit of \
+                             {threshold}"
+                        ),
+                        Side::Wsl => {
+                            format!("{what} in one sync, more than the limit of {threshold}")
+                        }
+                    })
+                    .clone()
+            }
         };
+        if let Some(spared) = &spared {
+            doomed.retain(|i| !spared.contains(i));
+        }
+        // Never half a replacement: what the guard counts below a replaced path that holds
+        // a kept change is kept too.
+        let roots: HashSet<usize> = (doomed.iter())
+            .flat_map(|&i| replaced_above(rows, i))
+            .collect();
+        if !roots.is_empty() {
+            let kept: HashSet<usize> = doomed.iter().copied().collect();
+            for &i in &counting {
+                if !kept.contains(&i) && replaced_above(rows, i).iter().any(|r| roots.contains(r)) {
+                    doomed.push(i);
+                }
+            }
+        }
         if doomed.is_empty() {
-            return;
+            break;
         }
+        let mut other_changed = false;
         for i in doomed {
-            rows[i].target[s] = rows[i].current[s];
-            skipped.push(Skipped::new(
-                rows[i].path,
+            let row = &mut rows[i];
+            let (kind, reason) = if row.target[s].is_none() {
+                (HeldKind::Deletion, SkipReason::MassDeletion)
+            } else {
+                (HeldKind::Overwrite, SkipReason::MassOverwrite)
+            };
+            out.held.push(HeldPath {
                 side,
-                SkipReason::MassDeletion,
-                text.clone(),
-            ));
+                path: row.path.to_owned(),
+                kind,
+                states: row.current,
+                since: 0,
+            });
+            row.target[s] = row.current[s];
+            if kind == HeldKind::Overwrite && row.target[ix(other)] != row.current[ix(other)] {
+                // Both sides stay as they are (the other one normally already does).
+                row.target[ix(other)] = row.current[ix(other)];
+                other_changed = true;
+            }
+            out.skipped
+                .push(Skipped::new(row.path, side, reason, text.clone()));
         }
-        check_destination(side, rows, skipped, dir_skips);
+        check_destination(side, rows, &mut out.skipped, dir_skips);
+        if other_changed {
+            check_destination(other, rows, &mut out.skipped, dir_skips);
+        }
     }
+    // Approved changes the round applies: all of them are changes of the waiting lot,
+    // which the round would have held without the approval.
+    let applied = (first.iter())
+        .filter(|&&i| is_approved(&rows[i]) && rows[i].target[s] != rows[i].current[s])
+        .count();
+    out.approved += applied;
+    out.mass_approved |= applied > 0;
+}
+
+/// The rows whose file the guard counts on `side` (a move never counts, ADR 0021): on
+/// Windows every file the round displaces (deleted, replaced by WSL's version or by a
+/// folder, a conflict WSL wins), in WSL its deletions only.
+fn guarded(rows: &[Row], side: Side) -> Vec<usize> {
+    let s = ix(side);
+    let moved: HashSet<usize> = pair_moves(rows, side).into_iter().map(|m| m.0).collect();
+    (0..rows.len())
+        .filter(|&i| {
+            let row = &rows[i];
+            let counted = match side {
+                Side::Windows => row.target[s] != row.current[s],
+                Side::Wsl => row.target[s].is_none(),
+            };
+            counted && is_file(row.current[s]) && !moved.contains(&i)
+        })
+        .collect()
 }
 
 /// The renames `side` can do instead of deleting and copying: `(source row, destination
@@ -905,10 +1219,11 @@ pub(crate) fn released_folders(
 /// added: the next round decides again from what it finds). A decided path that
 /// both sides now hold in the same state gets that state; every other path keeps its
 /// previous entry (or stays absent): failed, frozen, refused, held back by the
-/// mass-deletion guard or by the direction, or outside the scope.
+/// mass-change guard or by the direction, or outside the scope.
 ///
-/// Do not call it after an interrupted round: keeping the previous state is what makes
-/// a partial round reconcile correctly next time (ADR 0011, crash safety).
+/// Do not call it after an interrupted round: the previous state, plus the entries the
+/// journal recorded as they became true, is what makes a partial round reconcile
+/// correctly next time (ADR 0011, ADR 0016).
 pub(crate) fn next_agreed(inputs: &Inputs, actions: &Actions, failed: &HashSet<String>) -> Agreed {
     let mut next = inputs.agreed.cloned().unwrap_or_default();
     for (path, state) in &actions.settled {
@@ -976,10 +1291,15 @@ mod tests {
         wsl: Tree,
         direction: Direction,
         policy: Policy,
+        /// Per-path rules before the default `policy`.
+        rules: Vec<(&'static str, Policy)>,
         protection: Protection,
         scope: Option<Scope>,
+        only: Option<String>,
         mass: MassDelete,
         allow: bool,
+        approved: Option<Approved>,
+        waiting: Option<Approved>,
     }
 
     impl Case {
@@ -990,14 +1310,22 @@ mod tests {
                 wsl,
                 direction: Direction::Both,
                 policy: Policy::AlphaWins,
+                rules: Vec::new(),
                 protection: Protection::new::<&str>(&[]).unwrap(),
                 scope: None,
+                only: None,
                 mass: MassDelete::default(),
                 allow: false,
+                approved: None,
+                waiting: None,
             }
         }
 
-        fn inputs(&self) -> Inputs<'_> {
+        fn rules(&self) -> Rules {
+            Rules::new(self.policy, &self.rules).unwrap()
+        }
+
+        fn inputs<'a>(&'a self, rules: &'a Rules) -> Inputs<'a> {
             Inputs {
                 agreed: self.agreed.as_ref(),
                 windows: SideView {
@@ -1009,20 +1337,23 @@ mod tests {
                     dirs: &self.wsl.dirs,
                 },
                 direction: self.direction,
-                policy: self.policy,
+                rules,
                 protection: &self.protection,
                 scope: self.scope.as_ref(),
+                only: self.only.as_deref(),
                 mass: self.mass,
                 allow_mass_delete: self.allow,
+                approved: self.approved.as_ref(),
+                waiting: self.waiting.as_ref(),
             }
         }
 
         fn run(&self) -> Actions {
-            reconcile(&self.inputs())
+            reconcile(&self.inputs(&self.rules()))
         }
 
         fn next(&self, actions: &Actions) -> Agreed {
-            next_agreed(&self.inputs(), actions, &HashSet::new())
+            next_agreed(&self.inputs(&self.rules()), actions, &HashSet::new())
         }
     }
 
@@ -1329,7 +1660,7 @@ mod tests {
 
             // A move that failed keeps the source's entry and adds no destination.
             let failed: HashSet<String> = ["a".to_owned(), "b".to_owned()].into();
-            let next = next_agreed(&case.inputs(), &a, &failed);
+            let next = next_agreed(&case.inputs(&case.rules()), &a, &failed);
             assert_eq!(next, agreed_of(&base));
         }
     }
@@ -1597,6 +1928,618 @@ mod tests {
     }
 
     #[test]
+    fn per_path_rules_choose_the_policy_and_frozen_conflicts_are_listed() {
+        let base = tree(&[("gen/a", 1), ("x.lock", 1), ("src", 1)], &[]);
+        let windows = tree(&[("gen/a", 2), ("x.lock", 2), ("src", 2)], &[]);
+        let wsl = tree(&[("gen/a", 3), ("x.lock", 3), ("src", 3)], &[]);
+        let mut case = Case::new(Some(&base), windows, wsl);
+        case.rules = vec![("gen/", Policy::BetaWins), ("*.LOCK", Policy::Freeze)];
+        let a = case.run();
+        assert_eq!(a.conflicts, ["gen/a", "src", "x.lock"]);
+        assert_eq!(paths(&a.pull), ["gen/a"], "beta-wins by rule 0");
+        assert_eq!(paths(&a.push), ["src"], "the default (alpha-wins)");
+        assert_eq!(
+            a.decided,
+            [
+                ("gen/a".to_owned(), Policy::BetaWins, Rule::Pattern(0)),
+                ("src".to_owned(), Policy::AlphaWins, Rule::Default),
+                ("x.lock".to_owned(), Policy::Freeze, Rule::Pattern(1)),
+            ]
+        );
+        assert_eq!(
+            a.frozen,
+            [Frozen {
+                path: "x.lock".into(),
+                versions: [v(2), v(3)],
+                agreed: Some(Entry::File(v(1))),
+                rule: Rule::Pattern(1),
+            }]
+        );
+        assert_eq!(
+            case.next(&a).files["x.lock"],
+            v(1),
+            "frozen keeps its entry"
+        );
+
+        // No conflict policy applies on a first sync: nothing is decided or frozen.
+        case.agreed = None;
+        let a = case.run();
+        assert!(a.decided.is_empty() && a.frozen.is_empty());
+        assert_eq!(a.conflicts.len(), 3);
+    }
+
+    #[test]
+    fn a_resolve_decides_only_its_path() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1)], &[]);
+        let windows = tree(&[("a", 2), ("b", 2), ("c", 1), ("new", 4)], &[]);
+        let wsl = tree(&[("a", 3), ("b", 3)], &[]);
+        let mut case = Case::new(Some(&base), windows, wsl);
+        case.policy = Policy::Freeze;
+        let a = case.run();
+        assert_eq!(a.frozen.len(), 2);
+        let mut rules = case.rules().resolve("a", Policy::BetaWins);
+        case.only = Some("a".into());
+        let mut inputs = case.inputs(&rules);
+        let a = reconcile(&inputs);
+        assert_eq!(paths(&a.pull), ["a"]);
+        assert_eq!(displaced(&a.displace_windows), [("a", Store::Conflicts)]);
+        assert!(a.push.is_empty() && a.displace_wsl.is_empty(), "{a:?}");
+        assert_eq!(a.conflicts, ["a"]);
+        assert_eq!(
+            a.decided,
+            [("a".to_owned(), Policy::BetaWins, Rule::Resolve)]
+        );
+        assert!(a.frozen.is_empty());
+        let next = next_agreed(&inputs, &a, &HashSet::new());
+        assert_eq!(next.files["a"], v(3));
+        assert_eq!((next.files["b"], next.files["c"]), (v(1), v(1)));
+        assert!(!next.files.contains_key("new"));
+
+        rules = case.rules().resolve("b", Policy::AlphaWins);
+        inputs = case.inputs(&rules);
+        inputs.only = Some("b");
+        let a = reconcile(&inputs);
+        assert_eq!(paths(&a.push), ["b"]);
+        assert_eq!(displaced(&a.displace_wsl), [("b", Store::Conflicts)]);
+    }
+
+    /// Regression (mode sim seed 2017233): WSL renamed a file whose deletion on Windows
+    /// waits in the held lot. A mode that does not write Windows plans no rename there:
+    /// the change stays queued and the lot keeps it, as recorded. The next round that
+    /// writes Windows renames it (a rename is never counted), and it leaves the lot.
+    #[test]
+    fn a_held_deletion_that_became_a_rename_waits_while_its_side_is_not_written() {
+        let base = tree(&[("A/A", 1), ("x", 2)], &[]);
+        let wsl = tree(&[("b/A", 1), ("x", 2)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.waiting = Some(
+            [(
+                (Side::Windows, "A/A".to_owned()),
+                [Some(Entry::File(v(1))), None],
+            )]
+            .into_iter()
+            .collect(),
+        );
+        case.direction = Direction::ToWsl;
+        let a = case.run();
+        assert!(a.held.is_empty() && a.displace_windows.is_empty(), "{a:?}");
+        assert!(a.move_windows.is_empty(), "{a:?}");
+        assert_eq!(a.still_waiting, [(Side::Windows, "A/A".to_owned())]);
+        case.direction = Direction::Both;
+        let a = case.run();
+        assert_eq!(moves(&a.move_windows), [("A/A", "b/A")]);
+        assert!(a.held.is_empty() && a.still_waiting.is_empty(), "{a:?}");
+    }
+
+    #[test]
+    fn changes_of_the_waiting_lot_are_held_whatever_the_threshold_and_the_version() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)], &[]);
+        // WSL deleted a, b and c: under the default threshold, a normal round applies them.
+        let wsl = tree(&[("d", 1)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        assert_eq!(case.run().deleted_windows, 3);
+        // a and b wait in the held lot: only c is applied now.
+        let lot: Approved = ["a", "b"]
+            .into_iter()
+            .map(|p| {
+                (
+                    (Side::Windows, p.to_owned()),
+                    [Some(Entry::File(v(1))), None],
+                )
+            })
+            .collect();
+        case.waiting = Some(lot.clone());
+        let a = case.run();
+        assert_eq!(displaced(&a.displace_windows), [("c", Store::Trash)]);
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["a", "b"]);
+        assert!(a.still_waiting.is_empty());
+        assert!(
+            a.skipped
+                .iter()
+                .all(|s| s.reason == SkipReason::MassDeletion
+                    && s.detail.contains("waits in the held lot")),
+            "{:?}",
+            a.skipped
+        );
+        // WSL writes b back with other content (review finding: a new version released
+        // a held change): still held, now as an overwrite with its new state.
+        case.wsl.files.insert("b".into(), v(5));
+        let a = case.run();
+        assert_eq!(held_paths(&a)[1], (Side::Windows, "b", HeldKind::Overwrite));
+        assert_eq!(
+            a.held[1].states,
+            [Some(Entry::File(v(1))), Some(Entry::File(v(5)))]
+        );
+        assert!(a.pull.is_empty());
+        // Windows edited a: the edit wins (alpha-wins), nothing replaces or deletes the
+        // Windows file any more, so a leaves the lot.
+        case.windows.files.insert("a".into(), v(7));
+        let a = case.run();
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["b"]);
+        assert_eq!(paths(&a.push), ["a"]);
+        // Approved as recorded: a applies; b's approval names the deletion, not WSL's new
+        // version: still held.
+        case.windows.files.insert("a".into(), v(1));
+        case.approved = Some(lot.clone());
+        let a = case.run();
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["b"]);
+        assert_eq!((a.approved, a.mass_approved), (1, true));
+        // `--allow-mass-delete` applies them, under the threshold: recorded as an approval
+        // (and it uses up a one-round approval, ADR 0021).
+        case.approved = None;
+        case.allow = true;
+        let a = case.run();
+        assert_eq!(a.deleted_windows, 2);
+        assert_eq!(paths(&a.pull), ["b"]);
+        assert!(a.mass_approved);
+        // Push-only does not write WSL... and pull-only does not write Windows: the lot's
+        // changes there are refused by the mode, and stay in the lot as recorded.
+        case.allow = false;
+        case.direction = Direction::ToWsl;
+        let a = case.run();
+        assert!(a.held.is_empty() && a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!(
+            a.still_waiting,
+            [
+                (Side::Windows, "a".to_owned()),
+                (Side::Windows, "b".to_owned())
+            ]
+        );
+        // A resolve of b decides it: not held (the user chose).
+        case.direction = Direction::Both;
+        case.only = Some("b".into());
+        let a = case.run();
+        assert!(a.held.is_empty(), "{:?}", a.held);
+        assert_eq!(paths(&a.pull), ["b"]);
+    }
+
+    /// Review finding 1: watch rounds over one folder each recounted only that folder's
+    /// held changes, found them under the limit and applied them, draining the lot
+    /// without approval; a full round then applied the rest.
+    #[test]
+    fn scoped_rounds_never_drain_the_held_lot() {
+        use crate::decisions::{Decided, Decisions, HeldChange, held_round};
+        let names: Vec<String> = ["d1", "d2", "d3"]
+            .iter()
+            .flat_map(|d| [format!("{d}/a"), format!("{d}/b")])
+            .chain((0..10).map(|i| format!("z{i}")))
+            .collect();
+        let refs: Vec<(&str, u8)> = names.iter().map(|p| (p.as_str(), 1)).collect();
+        let base = tree(&refs, &["d1", "d2", "d3"]);
+        // WSL rewrote the six files in d1..d3: six overwrites, limit 3.
+        let mut wsl = base.clone();
+        for p in &names[..6] {
+            wsl.files.insert(p.clone(), v(2));
+        }
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.mass = MassDelete {
+            count: 3,
+            fraction: 0.0,
+        };
+        let rules = Rules::new::<&str>(Policy::AlphaWins, &[]).unwrap();
+        let mut decisions = Decisions::default();
+        let round = |case: &mut Case, decisions: &mut Decisions, id: u64| {
+            case.waiting = decisions.held.as_ref().map(|h| h.approved());
+            let actions = case.run();
+            let decided = Decided::new(case.scope.as_ref(), None, std::iter::empty());
+            let held = held_round(decisions.held.as_ref(), &actions, &decided);
+            decisions.record_round(&rules, &actions, &held, || id, 0, &decided);
+            (actions, held.change, decisions.held.clone())
+        };
+        let (a, change, lot) = round(&mut case, &mut decisions, 5);
+        assert_eq!((a.held.len(), change), (6, HeldChange::New));
+        assert_eq!(lot.as_ref().map(|l| l.id), Some(5));
+        // Rounds over d1, then d2: two held changes each, under the limit, still held.
+        for (dir, id) in [("d1", 6), ("d2", 7)] {
+            let mut scope = Scope::default();
+            scope.add_shallow(dir);
+            case.scope = Some(scope);
+            let (a, change, lot) = round(&mut case, &mut decisions, id);
+            assert!(
+                a.pull.is_empty() && a.displace_windows.is_empty(),
+                "{dir}: {a:?}"
+            );
+            assert_eq!(a.held.len(), 2, "{dir}");
+            assert_eq!(change, HeldChange::Keep, "{dir}: the lot as it was");
+            assert_eq!(lot.map(|l| (l.id, l.paths.len())), Some((5, 6)));
+        }
+        // A folder round holding more than the limit (the agent rewrote z0..z4 too, seen
+        // by a round over the root's files) adds to the lot, never replaces it.
+        for i in 0..5 {
+            case.wsl.files.insert(format!("z{i}"), v(3));
+        }
+        let mut scope = Scope::default();
+        scope.add_shallow("");
+        case.scope = Some(scope);
+        let (a, change, lot) = round(&mut case, &mut decisions, 8);
+        assert_eq!((a.held.len(), change), (5, HeldChange::New));
+        assert_eq!(lot.as_ref().map(|l| (l.id, l.paths.len())), Some((8, 11)));
+        // A full round: everything still held, nothing applied.
+        case.scope = None;
+        let (a, change, _) = round(&mut case, &mut decisions, 9);
+        assert!(a.pull.is_empty() && a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!((a.held.len(), change), (11, HeldChange::Keep));
+        // Approving lot 5 applies the six it showed; z0..z4 (held at 8) stay.
+        case.approved = decisions.waiting_lot(5).ok().map(|l| l.approved());
+        let (a, change, lot) = round(&mut case, &mut decisions, 10);
+        assert_eq!(a.pull.len(), 6);
+        assert_eq!((a.held.len(), change), (5, HeldChange::Update));
+        assert_eq!(lot.map(|l| (l.id, l.paths.len())), Some((8, 5)));
+    }
+
+    fn held_paths(a: &Actions) -> Vec<(Side, &str, HeldKind)> {
+        a.held
+            .iter()
+            .map(|h| (h.side, h.path.as_str(), h.kind))
+            .collect()
+    }
+
+    /// ADR 0021: overwrites of Windows files count with the deletions on Windows; above
+    /// the threshold neither side changes, and the agreed entries stay.
+    #[test]
+    fn mass_overwrites_of_windows_files_are_held_with_the_deletions() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1), ("d", 1), ("e", 1)], &[]);
+        // WSL rewrote a and b, replaced c by a folder, deleted d: 4 changes on Windows.
+        let wsl = tree(&[("a", 2), ("b", 2), ("c/x", 3), ("e", 1)], &["c"]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.mass = MassDelete {
+            count: 3,
+            fraction: 0.0,
+        };
+        let a = case.run();
+        assert!(a.displace_windows.is_empty() && a.pull.is_empty(), "{a:?}");
+        assert!(a.mkdir_windows.is_empty() && a.is_empty(), "{a:?}");
+        assert_eq!(
+            held_paths(&a),
+            [
+                (Side::Windows, "a", HeldKind::Overwrite),
+                (Side::Windows, "b", HeldKind::Overwrite),
+                (Side::Windows, "c", HeldKind::Overwrite),
+                (Side::Windows, "d", HeldKind::Deletion),
+            ]
+        );
+        assert_eq!(
+            a.held[2].states,
+            [Some(Entry::File(v(1))), Some(Entry::Dir)]
+        );
+        let reasons: Vec<(&str, SkipReason)> = a
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("a", SkipReason::MassOverwrite),
+                ("b", SkipReason::MassOverwrite),
+                ("c", SkipReason::MassOverwrite),
+                // Inside the folder that replaces c: c stays a file on Windows.
+                ("c/x", SkipReason::TypeConflict),
+                ("d", SkipReason::MassDeletion),
+            ]
+        );
+        assert!(
+            a.skipped[0]
+                .detail
+                .contains("1 deletion(s) and 3 overwrite(s) of Windows files"),
+            "{:?}",
+            a.skipped[0]
+        );
+        assert_eq!(case.next(&a), *case.agreed.as_ref().unwrap(), "agreed kept");
+        // At the threshold, everything applies (new files and moves never count).
+        case.mass.count = 4;
+        let a = case.run();
+        assert!(a.held.is_empty(), "{:?}", a.held);
+        assert_eq!(a.displace_windows.len(), 4);
+        // The WSL side counts deletions only: Windows rewriting everything is not held.
+        let windows = tree(&[("a", 5), ("b", 5), ("c", 5), ("d", 5), ("e", 5)], &[]);
+        let mut case = Case::new(Some(&base), windows, base.clone());
+        case.mass.count = 1;
+        let a = case.run();
+        assert!(a.held.is_empty() && a.displace_wsl.len() == 5, "{a:?}");
+    }
+
+    #[test]
+    fn a_conflict_wsl_wins_counts_as_an_overwrite_and_approval_needs_the_held_version() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1)], &[]);
+        let windows = tree(&[("a", 2), ("b", 1), ("c", 1)], &[]);
+        let wsl = tree(&[("a", 3), ("b", 3), ("c", 3)], &[]);
+        let mut case = Case::new(Some(&base), windows, wsl);
+        case.policy = Policy::BetaWins;
+        case.mass = MassDelete {
+            count: 2,
+            fraction: 0.0,
+        };
+        let a = case.run();
+        assert_eq!(a.held.len(), 3, "{:?}", a.held);
+        assert!(a.held.iter().all(|h| h.kind == HeldKind::Overwrite));
+        let approved: Approved = (a.held.iter())
+            .map(|h| ((h.side, h.path.clone()), h.states))
+            .collect();
+        // WSL edits b once more before the approval: a and c are applied, b is not
+        // approved, and stays held (it waits in the lot, ADR 0021).
+        case.wsl.files.insert("b".into(), v(4));
+        case.approved = Some(approved.clone());
+        case.waiting = Some(approved.clone());
+        let a = case.run();
+        assert_eq!(a.approved, 2);
+        assert!(a.mass_approved, "applied by the approval");
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["b"]);
+        // Two edits past the review: b and c changed are held again.
+        case.wsl.files.insert("c".into(), v(5));
+        let a = case.run();
+        assert_eq!(a.approved, 1);
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["b", "c"]);
+        assert_eq!(displaced(&a.displace_windows), [("a", Store::Conflicts)]);
+    }
+
+    /// A file/folder replacement is never half held: a held change below a path whose type
+    /// changes holds every counted change there.
+    #[test]
+    fn a_replacement_is_never_half_held() {
+        let base = tree(&[("d/a", 1), ("d/b", 1), ("d/c", 1), ("z", 1)], &[]);
+        // The lot holds the deletion of d/a; then WSL replaced the folder d by a file:
+        // d/b and d/c are deletions the threshold would let through.
+        let wsl = tree(&[("d", 9), ("z", 1)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.waiting = Some(
+            [(
+                (Side::Windows, "d/a".to_owned()),
+                [Some(Entry::File(v(1))), None],
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let a = case.run();
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["d/a", "d/b", "d/c"], "{a:?}");
+        assert!(a.displace_windows.is_empty() && a.pull.is_empty(), "{a:?}");
+        // Approving only part of it (d/b's approval no longer matches): the rest is held
+        // with what is not approved, over a threshold of 0.
+        case.waiting = None;
+        case.mass = MassDelete {
+            count: 0,
+            fraction: 0.0,
+        };
+        let stale = [Some(Entry::File(v(7))), None];
+        case.approved = Some(
+            [("d/a", [Some(Entry::File(v(1))), None]), ("d/b", stale)]
+                .into_iter()
+                .chain([("d/c", [Some(Entry::File(v(1))), None])])
+                .map(|(p, s)| ((Side::Windows, p.to_owned()), s))
+                .collect(),
+        );
+        let a = case.run();
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["d/a", "d/b", "d/c"], "{a:?}");
+        assert!(a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!(a.approved, 0);
+    }
+
+    /// Review finding: a targeted (watch) round that held other deletions replaced the lot
+    /// `jumelle repair` held, and the repair-held deletion was then applied by the next
+    /// full round under the threshold, unapproved. Every lot is sticky now.
+    #[test]
+    fn a_round_that_holds_other_deletions_keeps_the_waiting_ones() {
+        use crate::decisions::{Decided, Decisions, HeldChange, HeldRound, held_round};
+        let mut files: Vec<(String, u8)> = vec![("a".into(), 1)];
+        files.extend((0..5).map(|i| (format!("big/f{i}"), 1)));
+        files.extend((0..20).map(|i| (format!("z{i}"), 1)));
+        let refs: Vec<(&str, u8)> = files.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+        let base = tree(&refs, &[]);
+        let without = |gone: &[&str]| {
+            let mut t = base.clone();
+            t.files.retain(|p, _| !gone.contains(&p.as_str()));
+            t
+        };
+        let mut decisions = Decisions::default();
+        let rules = Rules::new::<&str>(Policy::AlphaWins, &[]).unwrap();
+        let round = |case: &mut Case, decisions: &mut Decisions, id: u64| {
+            case.waiting = decisions.held.as_ref().map(|h| h.approved());
+            let actions = case.run();
+            let decided = Decided::new(case.scope.as_ref(), None, std::iter::empty());
+            let held: HeldRound = held_round(decisions.held.as_ref(), &actions, &decided);
+            decisions.record_round(&rules, &actions, &held, || id, 0, &decided);
+            (actions, held)
+        };
+
+        // WSL deleted a; `jumelle repair` (threshold 0) holds it as lot 7.
+        let mut case = Case::new(Some(&base), base.clone(), without(&["a"]));
+        case.mass = MassDelete {
+            count: 0,
+            fraction: 0.0,
+        };
+        let (a, _) = round(&mut case, &mut decisions, 7);
+        assert_eq!(a.deleted_windows, 0);
+        let lot = decisions.held.clone().unwrap();
+        assert!(lot.id == 7 && lot.paths.len() == 1, "{lot:?}");
+
+        // A watch round over big/ only, where the agent deleted every file (more than
+        // the limit of 3): they join the lot, which keeps a (outside its scope).
+        case.mass = MassDelete {
+            count: 3,
+            fraction: 0.0,
+        };
+        case.wsl = without(&["a", "big/f0", "big/f1", "big/f2", "big/f3", "big/f4"]);
+        let mut scope = Scope::default();
+        scope.add_deep("big");
+        case.scope = Some(scope);
+        let (a, held) = round(&mut case, &mut decisions, 12);
+        assert_eq!(a.held.len(), 5);
+        assert_eq!(held.change, HeldChange::New);
+        let lot = decisions.held.clone().unwrap();
+        let listed: Vec<&str> = lot.paths.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(listed[0], "a", "{listed:?}");
+        assert!(lot.id == 12 && lot.paths.len() == 6, "{lot:?}");
+        assert_eq!((lot.issued.clone(), lot.paths[0].since), (vec![7, 12], 7));
+
+        // The agent puts big/ back: they leave the lot; a full round under the threshold
+        // still holds a, under the same id.
+        case.scope = None;
+        case.wsl = without(&["a"]);
+        let (a, held) = round(&mut case, &mut decisions, 13);
+        assert!(a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!((a.held.len(), held.change), (1, HeldChange::Update));
+        let lot = decisions.held.clone().unwrap();
+        assert!(lot.id == 12 && lot.paths.len() == 1, "{lot:?}");
+
+        // A pull-only round (writes WSL only, so it neither applies nor sees a's deletion
+        // on Windows as its own) with --allow-mass-delete keeps the lot as it is.
+        case.direction = Direction::ToWsl;
+        case.allow = true;
+        let (a, held) = round(&mut case, &mut decisions, 14);
+        assert!(a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!(held.change, HeldChange::Keep);
+        assert!(decisions.held.as_ref().is_some_and(|h| h.id == 12));
+
+        // Approved: applied, and the lot is gone.
+        case.direction = Direction::Both;
+        case.allow = false;
+        case.approved = decisions.waiting_lot(7).ok().map(|h| h.approved());
+        let (a, held) = round(&mut case, &mut decisions, 15);
+        assert_eq!(displaced(&a.displace_windows), [("a", Store::Trash)]);
+        assert_eq!(held.change, HeldChange::Clear);
+        assert!(decisions.held.is_none());
+    }
+
+    #[test]
+    fn held_deletions_are_listed_and_an_approval_exempts_only_unchanged_ones() {
+        let files: Vec<(String, u8)> = (0..6).map(|i| (format!("f{i}"), 1)).collect();
+        let refs: Vec<(&str, u8)> = files.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+        let base = tree(&refs, &[]);
+        // WSL deleted f0..f4; f5 stays.
+        let wsl = tree(&[("f5", 1)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.mass = MassDelete {
+            count: 2,
+            fraction: 0.0,
+        };
+        let a = case.run();
+        assert_eq!(a.deleted_windows, 0);
+        assert!(!a.mass_approved, "held, not approved");
+        let held: Vec<(&str, Side)> = a.held.iter().map(|h| (h.path.as_str(), h.side)).collect();
+        assert_eq!(
+            held,
+            (0..5)
+                .map(|i| (refs[i].0, Side::Windows))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(a.held[0].states, [Some(Entry::File(v(1))), None]);
+        let approved: Approved = a
+            .held
+            .iter()
+            .map(|h| ((h.side, h.path.clone()), h.states))
+            .collect();
+
+        // Meanwhile Windows edited f0 and WSL brought f1 back: only f2..f4 still match.
+        case.windows.files.insert("f0".into(), v(7));
+        case.wsl.files.insert("f1".into(), v(1));
+        case.approved = Some(approved.clone());
+        let a = case.run();
+        assert_eq!(a.approved, 3);
+        assert!(
+            a.mass_approved,
+            "3 deletions past the limit of 2, applied by the approval"
+        );
+        assert_eq!(
+            displaced(&a.displace_windows),
+            [
+                ("f2", Store::Trash),
+                ("f3", Store::Trash),
+                ("f4", Store::Trash)
+            ]
+        );
+        assert_eq!(paths(&a.push), ["f0"], "the edit wins against the deletion");
+        assert!(a.held.is_empty() && a.skipped.is_empty(), "{a:?}");
+
+        // Other deletions are counted against the threshold on their own.
+        let many: Vec<(String, u8)> = (0..10).map(|i| (format!("f{i}"), 1)).collect();
+        let refs: Vec<(&str, u8)> = many.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+        let base = tree(&refs, &[]);
+        let mut case = Case::new(Some(&base), base.clone(), tree(&[], &[]));
+        case.mass = MassDelete {
+            count: 2,
+            fraction: 0.0,
+        };
+        case.approved = Some(approved.clone());
+        let a = case.run();
+        assert_eq!((a.approved, a.deleted_windows), (5, 5));
+        assert!(a.mass_approved);
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["f5", "f6", "f7", "f8", "f9"]);
+        // Two more are within the limit: applied.
+        for i in 7..10 {
+            case.wsl.files.insert(format!("f{i}"), v(1));
+        }
+        let a = case.run();
+        assert_eq!((a.approved, a.deleted_windows), (5, 7));
+        assert!(a.held.is_empty());
+        // An approval for the other side exempts nothing here.
+        let other: Approved = approved
+            .into_iter()
+            .map(|((_, p), [w, l])| ((Side::Wsl, p), [w, l]))
+            .collect();
+        case.approved = Some(other);
+        let a = case.run();
+        assert_eq!(a.approved, 0);
+        assert!(!a.mass_approved, "nothing applied because of the approval");
+    }
+
+    #[test]
+    fn mass_approved_records_the_decision_not_the_option() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), tree(&[("c", 1), ("d", 1)], &[]));
+        case.mass = MassDelete {
+            count: 2,
+            fraction: 0.0,
+        };
+        case.allow = true;
+        // Two deletions: within the limit, approval not needed.
+        let a = case.run();
+        assert_eq!(a.deleted_windows, 2);
+        assert!(!a.mass_approved);
+        // Three: past it, applied because of the option.
+        case.wsl.files.remove("c");
+        let a = case.run();
+        assert_eq!(a.deleted_windows, 3);
+        assert!(a.mass_approved);
+        // Without the option they are held, and nothing is approved.
+        case.allow = false;
+        let a = case.run();
+        assert_eq!((a.deleted_windows, a.held.len()), (0, 3));
+        assert!(!a.mass_approved);
+        // A first sync deletes nothing.
+        let mut first = Case::new(None, base.clone(), tree(&[], &[]));
+        first.allow = true;
+        assert!(!first.run().mass_approved);
+    }
+
+    #[test]
     fn one_way_directions_queue_the_other_side() {
         let base = tree(&[("a", 1), ("b", 1)], &[]);
         // Windows edited a, WSL deleted b.
@@ -1620,6 +2563,48 @@ mod tests {
         let next = case.next(&a);
         assert_eq!(next.files["a"], v(1), "queued edit keeps its entry");
         assert!(!next.files.contains_key("b"));
+    }
+
+    #[test]
+    fn queued_changes_are_listed_and_neither_writes_nothing() {
+        let base = tree(&[("a", 1), ("b", 1)], &[]);
+        // Windows edited a and created d/c; WSL deleted b.
+        let mut case = Case::new(
+            Some(&base),
+            tree(&[("a", 2), ("b", 1), ("d/c", 3)], &["d"]),
+            tree(&[("a", 1)], &[]),
+        );
+        fn queued(a: &Actions) -> Vec<(Side, &str)> {
+            a.queued.iter().map(|(s, p)| (*s, p.as_str())).collect()
+        }
+        assert!(case.run().queued.is_empty(), "two-way queues nothing");
+        case.direction = Direction::ToWsl;
+        assert_eq!(queued(&case.run()), [(Side::Windows, "b")]);
+        case.direction = Direction::ToWindows;
+        assert_eq!(
+            queued(&case.run()),
+            [(Side::Wsl, "a"), (Side::Wsl, "d"), (Side::Wsl, "d/c")]
+        );
+        case.direction = Direction::Neither;
+        let a = case.run();
+        assert!(a.is_empty(), "paused writes nothing: {a:?}");
+        assert_eq!(
+            queued(&a),
+            [
+                (Side::Windows, "b"),
+                (Side::Wsl, "a"),
+                (Side::Wsl, "d"),
+                (Side::Wsl, "d/c")
+            ]
+        );
+        assert_eq!(case.next(&a), agreed_of(&base), "everything stays queued");
+    }
+
+    #[test]
+    fn direction_within() {
+        use Direction::*;
+        assert!(Neither.within(ToWsl) && ToWsl.within(Both) && Both.within(Both));
+        assert!(!ToWsl.within(ToWindows) && !Both.within(ToWsl) && !ToWindows.within(Neither));
     }
 
     #[test]
@@ -1705,7 +2690,7 @@ mod tests {
         let case = Case::new(Some(&base), tree(&[("a", 2), ("b", 2)], &[]), base.clone());
         let a = case.run();
         let failed: HashSet<String> = ["b".to_owned()].into();
-        let next = next_agreed(&case.inputs(), &a, &failed);
+        let next = next_agreed(&case.inputs(&case.rules()), &a, &failed);
         assert_eq!(next.files["a"], v(2));
         assert_eq!(next.files["b"], v(1));
     }

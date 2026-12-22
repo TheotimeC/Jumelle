@@ -8,8 +8,12 @@ hostile. A way around that is a vulnerability.
 
 | Version | Supported |
 |---|---|
-| 0.2.x | yes |
-| < 0.2 | no |
+| 0.4.x | yes |
+| < 0.4 | no |
+
+Only the latest release gets security fixes. 0.3.x and older get none: upgrade (the
+changelog's "Upgrading from 0.3" says what changes). Install the peer from the same
+release as `jumelle.exe` (`jumelle install-peer`; `jumelle doctor` warns when they differ).
 
 ## Reporting a vulnerability
 
@@ -28,6 +32,11 @@ reproduces the problem. You should get a first answer within 7 days.
   (`crates/jumelle-path`).
 - A peer message that makes the controller panic, hang or exhaust memory.
 - Anything from the tree being executed.
+- The daemon and its named pipe (`\\.\pipe\jumelle-<SID>`): another user, or a
+  lower-integrity process of the same user, connecting to it, sending it requests,
+  impersonating it to the CLI, or making it panic, hang or exhaust memory with a frame.
+- A session config (`jumelle.toml`, `sessions.json`) that the Linux side can write or
+  replace, and through it choose the folders or the program started in WSL.
 
 ## Design
 

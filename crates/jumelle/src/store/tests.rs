@@ -42,6 +42,7 @@ fn scan_stamps(tree: &Tree, listing: Listing) -> HashCache {
         max_entries: 100_000,
         workers: 4,
         scope: None,
+        pace: None,
     };
     tree.reset();
     let mut cache = HashCache::default();
@@ -544,9 +545,9 @@ fn prune_deletes_old_trash_batches_and_keeps_conflicts() {
 #[test]
 fn prune_deletes_oldest_batches_until_under_the_size_limit_but_never_the_newest() {
     let f = fixture();
-    let a = put_batch(&f, Bin::Trash, 3 * DAY, 100);
-    let b = put_batch(&f, Bin::Trash, 2 * DAY, 100);
-    let c = put_batch(&f, Bin::Trash, DAY, 100);
+    let a = put_batch(&f, Bin::Trash, 4 * DAY, 100);
+    let b = put_batch(&f, Bin::Trash, 3 * DAY, 100);
+    let c = put_batch(&f, Bin::Trash, 2 * DAY, 100);
     let stats = f.meta.prune_trash(SystemTime::now(), 7 * DAY, 150).unwrap();
     assert_eq!(
         (stats.batches, stats.bytes, stats.kept_bytes),
@@ -559,6 +560,41 @@ fn prune_deletes_oldest_batches_until_under_the_size_limit_but_never_the_newest(
     let stats = f.meta.prune_trash(SystemTime::now(), 7 * DAY, 10).unwrap();
     assert_eq!((stats.batches, stats.kept_bytes), (0, 100));
     assert!(exists(&f, Bin::Trash, &c));
+}
+
+#[test]
+fn prune_never_deletes_a_batch_of_the_last_24_hours_for_size() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let f = fixture();
+    let old = put_batch(&f, Bin::Trash, DAY + 3 * HOUR, 100);
+    let recent = [
+        put_batch(&f, Bin::Trash, 23 * HOUR, 100),
+        put_batch(&f, Bin::Trash, HOUR, 100),
+    ];
+    // The clock was moved back: a batch dated in the future counts as recent.
+    let future = put_batch(&f, Bin::Trash, Duration::ZERO, 100);
+    let now = SystemTime::now() - 2 * HOUR;
+    let stats = f.meta.prune_trash(now, 7 * DAY, 0).unwrap();
+    assert_eq!(
+        (stats.batches, stats.bytes),
+        (1, 100),
+        "only the older batch"
+    );
+    assert_eq!(
+        stats.kept_bytes, 300,
+        "over the limit until the batches age"
+    );
+    assert!(!exists(&f, Bin::Trash, &old));
+    for batch in recent.iter().chain([&future]) {
+        assert!(exists(&f, Bin::Trash, batch), "{batch}");
+    }
+    // The age limit still applies as configured, recent or not.
+    let stats = (f.meta)
+        .prune_trash(SystemTime::now(), 2 * HOUR, u64::MAX)
+        .unwrap();
+    assert_eq!(stats.batches, 1);
+    assert!(!exists(&f, Bin::Trash, &recent[0]));
+    assert!(exists(&f, Bin::Trash, &recent[1]));
 }
 
 #[test]
@@ -576,7 +612,7 @@ fn prune_removes_links_in_the_trash_without_following_them() {
         return;
     }
     // Links count for nothing in the size.
-    let recent = put_batch(&f, Bin::Trash, DAY, 1);
+    let recent = put_batch(&f, Bin::Trash, 2 * DAY, 1);
     let stats = f.meta.prune_trash(SystemTime::now(), 7 * DAY, 1).unwrap();
     assert_eq!((stats.batches, stats.failed, stats.bytes), (1, 0, 1));
     assert!(!batch_dir.exists());
@@ -924,4 +960,22 @@ fn a_case_only_rename_is_a_plain_rename_on_linux() {
     let r = move_file(&f.tree, "Readme", "README", &expected);
     assert!(matches!(r, Ok(Outcome::Moved)), "{r:?}");
     assert_eq!(names(&f, ""), ["README"]);
+}
+
+#[test]
+fn kept_paths_are_relative_in_the_folder_and_absolute_in_an_external_store() {
+    assert_eq!(
+        kept_path(None, Bin::Trash, "20261214T153012Z-3fa9", "a/b", "c.txt"),
+        ".jumelle/trash/20261214T153012Z-3fa9/a/b/c.txt"
+    );
+    assert_eq!(
+        kept_path(
+            Some(r"C:\Users\me\.jumelle-stores\0123"),
+            Bin::Conflicts,
+            "20261214T153012Z-3fa9",
+            "",
+            "c.txt~1"
+        ),
+        r"C:\Users\me\.jumelle-stores\0123\conflicts\20261214T153012Z-3fa9\c.txt~1"
+    );
 }

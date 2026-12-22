@@ -37,13 +37,22 @@ pub enum SkipReason {
     /// [`SyncOptions::protect`](crate::SyncOptions::protect)) that exists only in WSL.
     /// Settings are never copied to Windows: the WSL side must not choose them.
     Protected,
-    /// Deleting it would take this round over the mass-deletion threshold (a count and
-    /// a fraction of the agreed files on one side). Nothing was deleted; run again with
-    /// approval (`--allow-mass-delete`) to apply the deletions.
+    /// Deleting it would take this round over the mass-change threshold (a count and a
+    /// fraction of the agreed files on one side; on Windows, deletions and overwrites
+    /// count together). Nothing was deleted; approve the held lot (`jumelle approve
+    /// <lot-id>`, see [`SyncReport::held_lot`]) or run again with `--allow-mass-delete` to
+    /// apply the changes.
     MassDeletion,
     /// The root's tree identity does not match the agreed state. Reserved: this version
     /// stops the whole sync with an error instead (nothing is reconciled, SPEC I7).
     Identity,
+    /// Replacing this Windows file by WSL's version or by a folder (an edit made in WSL, a
+    /// file replaced by a folder there, a conflict WSL wins) would take this round over
+    /// the mass-change threshold, with the deletions on Windows (ADR 0021). Neither side
+    /// was changed; approve the held lot, as for [`MassDeletion`](Self::MassDeletion). The
+    /// lot approves exactly the WSL version it held: if WSL changes the file again, that
+    /// version is not approved.
+    MassOverwrite,
 }
 
 impl fmt::Display for SkipReason {
@@ -64,6 +73,7 @@ impl fmt::Display for SkipReason {
             Self::Protected => "settings file, never copied from WSL",
             Self::MassDeletion => "deletion held back by the mass-deletion guard",
             Self::Identity => "tree identity does not match the agreed state",
+            Self::MassOverwrite => "overwrite of a Windows file held back by the mass-change guard",
         })
     }
 }
@@ -170,7 +180,8 @@ pub struct Resolved {
     /// The side whose version both folders now hold.
     pub winner: Side,
     /// Where the losing version is kept, relative to the losing side's folder
-    /// (`.jumelle/conflicts/<batch>/<path>`). Empty in a dry run.
+    /// (`.jumelle/conflicts/<batch>/<path>`); for Windows with `store-dir` (ADR 0022), the
+    /// absolute Windows path in the external store. Empty in a dry run.
     pub kept: String,
 }
 
@@ -182,7 +193,8 @@ pub struct Deleted {
     /// The side where the sync deleted it.
     pub side: Side,
     /// Where the deleted version is kept, relative to that side's folder
-    /// (`.jumelle/trash/<batch>/<path>`). Empty in a dry run.
+    /// (`.jumelle/trash/<batch>/<path>`); for Windows with `store-dir` (ADR 0022), the
+    /// absolute Windows path in the external store. Empty in a dry run.
     pub kept: String,
 }
 
@@ -197,6 +209,16 @@ pub struct Moved {
     pub to: String,
     /// The side where the sync renamed it.
     pub side: Side,
+}
+
+/// A change the direction or the mode kept back (SPEC §4.1): it was detected and stays
+/// queued until a round that may write `to` applies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queued {
+    /// Tree-relative path, `/`-separated (a file or a folder).
+    pub path: String,
+    /// The side it would be written to.
+    pub to: Side,
 }
 
 /// Outcome of one sync.
@@ -247,6 +269,21 @@ pub struct SyncReport {
     pub dry_run: bool,
     /// Wall-clock duration of the sync.
     pub elapsed: Duration,
+    /// The journal lot of this round (ADR 0016): the sequence number of its intent, when
+    /// the agreed state is saved ([`SyncOptions::state_dir`](crate::SyncOptions::state_dir))
+    /// and the round had actions to apply. `None` otherwise.
+    pub lot: Option<u64>,
+    /// The id of the lot of changes the mass-change guard held back in this sync (listed
+    /// in [`skipped`](Self::skipped) as [`SkipReason::MassDeletion`] and
+    /// [`SkipReason::MassOverwrite`]), to approve with `jumelle approve <id>` or
+    /// [`Session::approve`](crate::Session::approve). `None` in a dry run, or when nothing
+    /// was held.
+    pub held_lot: Option<u64>,
+    /// Changes the direction ([`SyncOptions::direction`](crate::SyncOptions::direction))
+    /// kept back, sorted by side then path: detected and left queued for a round that
+    /// allows them. They do not make a round unconverged: the direction was chosen. For a
+    /// targeted round, within the scanned directories only.
+    pub queued: Vec<Queued>,
     /// Folders a dry run would create or remove (they are not listed).
     pub(crate) planned_folders: usize,
 }
@@ -301,38 +338,81 @@ impl fmt::Display for SyncReport {
         }
         write!(
             f,
-            "{} conflict(s), {} skipped, in {:.2?}",
+            "{} conflict(s), {} skipped, ",
             self.conflicts.len(),
             self.skipped.len(),
-            self.elapsed
-        )
+        )?;
+        if !self.queued.is_empty() {
+            let to_windows = self.queued.iter().filter(|q| q.to == Side::Windows).count();
+            write!(
+                f,
+                "{} change(s) queued for Windows, {} for WSL, ",
+                to_windows,
+                self.queued.len() - to_windows
+            )?;
+        }
+        write!(f, "in {:.2?}", self.elapsed)
     }
 }
 
 /// `text` made safe to print on a terminal. Control characters (C0, DEL and C1, which
-/// start escape sequences) and bidirectional formatting characters (which reorder what is
-/// shown) are replaced by `\u{..}`. Use it on anything that may come from the WSL side
-/// before printing it. Applying it twice gives the same result as once.
+/// start escape sequences), format characters (bidirectional controls, which reorder what
+/// is shown; zero-width and invisible characters, which hide text; tag characters) and
+/// the line and paragraph separators are replaced by `\u{..}`. A backslash that starts
+/// `\u{` is written `\u{5c}`, so that text which merely looks like an escape cannot pass
+/// for one: a `\u{1b}` on the screen always stands for a character that was replaced.
+///
+/// Use it on anything that may come from the WSL side, once, before printing it.
+/// Escaping text twice escapes the backslashes of the first pass (`\u{1b}` becomes
+/// `\u{5c}u{1b}`): still safe, but it no longer shows the original text.
 pub fn printable(text: &str) -> Cow<'_, str> {
-    fn hostile(c: char) -> bool {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            )
-    }
-    if !text.chars().any(hostile) {
+    if !text.chars().any(hostile) && !text.contains("\\u{") {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if hostile(c) {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if hostile(c) || (c == '\\' && rest[1..].starts_with("u{")) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
         }
+        rest = &rest[c.len_utf8()..];
     }
     Cow::Owned(out)
+}
+
+/// True for the characters [`printable`] replaces and the safe JSON of `status.json`
+/// escapes: control characters (C0, DEL and C1), the line and paragraph separators
+/// (U+2028, U+2029), and the format characters (Unicode category Cf: bidirectional
+/// controls, zero-width and word-joiner characters, the byte-order mark, invisible
+/// operators, tag characters...).
+pub(crate) fn hostile(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
 }
 
 /// Formats a byte count for humans (`1.5 MiB`).
@@ -362,8 +442,42 @@ mod tests {
         assert_eq!(printable("a\x1b]0;pwned\x07b"), r"a\u{1b}]0;pwned\u{7}b");
         assert_eq!(printable("x\u{9b}2Jy\r\n"), r"x\u{9b}2Jy\u{d}\u{a}");
         assert_eq!(printable("evil\u{202e}txt.exe"), r"evil\u{202e}txt.exe");
-        let once = printable("\x1b[31m").into_owned();
-        assert_eq!(printable(&once), once);
+        // Text that is already terminal-safe is left alone, Windows paths included.
+        assert!(matches!(
+            printable(r"C:\Users\me\src\a.rs"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn printable_escapes_invisible_and_separator_characters() {
+        for (raw, shown) in [
+            ("a\u{200b}b", r"a\u{200b}b"),
+            ("a\u{200d}b", r"a\u{200d}b"),
+            ("a\u{2060}b\u{2064}", r"a\u{2060}b\u{2064}"),
+            ("\u{feff}bom", r"\u{feff}bom"),
+            ("mongolian\u{180e}", r"mongolian\u{180e}"),
+            ("soft\u{ad}hyphen", r"soft\u{ad}hyphen"),
+            ("tag\u{e0041}\u{e007f}", r"tag\u{e0041}\u{e007f}"),
+            ("line\u{2028}para\u{2029}", r"line\u{2028}para\u{2029}"),
+            ("iso\u{2066}late\u{2069}", r"iso\u{2066}late\u{2069}"),
+        ] {
+            assert_eq!(printable(raw), shown, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn printable_cannot_be_imitated_by_literal_escapes() {
+        // A name that spells an escape is shown differently from a replaced character.
+        let literal = printable(r"a\u{1b}b").into_owned();
+        let real = printable("a\x1bb").into_owned();
+        assert_eq!(real, r"a\u{1b}b");
+        assert_eq!(literal, r"a\u{5c}u{1b}b");
+        assert_ne!(literal, real);
+        // Escaping twice stays safe; it shows the first escape's text.
+        assert_eq!(printable(&real), r"a\u{5c}u{1b}b");
+        // A backslash that does not start `\u{` is kept.
+        assert_eq!(printable("a\\b\x07"), r"a\b\u{7}");
     }
 
     #[test]

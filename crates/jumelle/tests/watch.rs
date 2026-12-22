@@ -201,3 +201,234 @@ fn watch_propagates_edits_deletions_and_folder_deletions() -> io::Result<()> {
     }
     result
 }
+
+/// A lot held by the mass-change guard is not drained by the targeted rounds of a watch
+/// (ADR 0021): six WSL edits in three folders, limit 3, are held by the first round; an
+/// edit in WSL of a held file, or a new file next to held ones, triggers a round over that
+/// folder only, which holds them still (two per folder, under the limit) and applies the
+/// rest.
+#[test]
+fn targeted_rounds_of_a_watch_never_drain_a_held_lot() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (local, remote) = (tmp.path().join("windows"), tmp.path().join("wsl"));
+    let state = tmp.path().join("state");
+    fs::create_dir(&local)?;
+    fs::create_dir(&remote)?;
+    let name = |i: usize| format!("d{}/f{i}", i % 3);
+    for i in 0..6 {
+        fs::create_dir_all(local.join(format!("d{}", i % 3)))?;
+        fs::write(local.join(name(i)), b"windows")?;
+    }
+    let sync_options = SyncOptions::default()
+        .state_dir(Some(state))
+        .mass_delete(3, 0.0);
+    let connect =
+        |options: SyncOptions| -> io::Result<(Session, std::thread::JoinHandle<io::Result<()>>)> {
+            let (from_peer, to_controller) = io::pipe()?;
+            let (from_controller, to_peer) = io::pipe()?;
+            let root = remote.clone();
+            let peer = std::thread::spawn(move || serve(&root, from_controller, to_controller));
+            Ok((
+                Session::from_streams(&local, from_peer, to_peer, options)?,
+                peer,
+            ))
+        };
+    let (mut session, peer) = connect(sync_options.clone())?;
+    session.sync()?;
+    drop(session);
+    peer.join().unwrap()?;
+    for i in 0..6 {
+        fs::write(remote.join(name(i)), b"wsl 1")?;
+    }
+    let stop = StopToken::new();
+    let (tx, rounds) = mpsc::channel();
+    let mut options = WatchOptions::default();
+    options.debounce = Duration::from_millis(30);
+    options.rescan = None;
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        let handle = {
+            let stop = stop.clone();
+            let sync_options = sync_options.clone();
+            scope.spawn(move || {
+                watch(
+                    || {
+                        let (session, peer) = connect(sync_options.clone())?;
+                        peer_tx.send(peer).unwrap();
+                        Ok(session)
+                    },
+                    &options,
+                    &stop,
+                    |event| {
+                        if let WatchEvent::Round(round) = event {
+                            let _ = tx.send(round.report.clone());
+                        }
+                    },
+                )
+            })
+        };
+        let _stop_on_exit = StopOnDrop(stop.clone());
+        let check = || -> io::Result<()> {
+            let next = |what: &str| {
+                rounds
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap_or_else(|_| panic!("no round: {what}"))
+            };
+            let held = |r: &jumelle::SyncReport| {
+                let mut held: Vec<String> = (r.skipped.iter())
+                    .filter(|s| s.reason == jumelle::SkipReason::MassOverwrite)
+                    .map(|s| s.path.clone())
+                    .collect();
+                held.sort();
+                held
+            };
+            // The first round is full: all six held.
+            let first = next("the first round");
+            assert!(!first.targeted && held(&first).len() == 6, "{first:?}");
+            let lot = first.held_lot.expect("a held lot");
+            // WSL saves a held file again: a round over d0 holds d0's two, with the new
+            // version under a new id.
+            fs::write(remote.join(name(0)), b"wsl 2")?;
+            let mut r = next("the round over d0");
+            while held(&r).is_empty() {
+                r = next("the round over d0");
+            }
+            assert!(r.targeted, "{r:?}");
+            assert_eq!(held(&r), [name(0), name(3)], "{r:?}");
+            assert!(r.held_lot.is_some_and(|id| id > lot), "{r:?}");
+            // A new file next to held ones: copied, the held ones kept.
+            fs::write(remote.join("d1/new"), b"new")?;
+            eventually("the new file on Windows", || local.join("d1/new").exists());
+            for i in 0..6 {
+                assert_eq!(fs::read(local.join(name(i)))?, b"windows", "{}", name(i));
+            }
+            Ok(())
+        };
+        let checked = check();
+        stop.stop();
+        let watched = handle.join().unwrap();
+        checked.and(watched)
+    });
+    for peer in peer_rx.try_iter() {
+        peer.join().unwrap()?;
+    }
+    result?;
+    // A full round after the watch, under the limit for each folder: all still held.
+    let (mut session, peer) = connect(sync_options)?;
+    let r = session.sync()?;
+    assert_eq!(
+        r.skipped
+            .iter()
+            .filter(|s| s.reason == jumelle::SkipReason::MassOverwrite)
+            .count(),
+        6,
+        "{r:?}"
+    );
+    drop(session);
+    peer.join().unwrap()?;
+    for i in 0..6 {
+        assert_eq!(fs::read(local.join(name(i)))?, b"windows");
+    }
+    Ok(())
+}
+
+/// `jumelle watch` keeps status.json fresh while nothing happens (SPEC §12.3: at least
+/// every heartbeat), with a short heartbeat injected so the test is fast.
+#[test]
+fn an_idle_watch_keeps_its_status_heartbeat_fresh() -> io::Result<()> {
+    use jumelle::status::{self, Reporter, ReporterOptions, SessionInfo, State};
+    let tmp = tempfile::tempdir()?;
+    let (local, remote) = (tmp.path().join("windows"), tmp.path().join("wsl"));
+    fs::create_dir(&local)?;
+    fs::create_dir(&remote)?;
+    fs::write(local.join("a.txt"), b"a")?;
+    let state = tmp.path().join("state");
+    let stop = StopToken::new();
+    let mut options = WatchOptions::default();
+    options.rescan = None;
+    let heartbeat = Duration::from_millis(100);
+    let reporter = Reporter::new(
+        SessionInfo::new("watch", "w", "l", ""),
+        ReporterOptions::default().heartbeat(heartbeat),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let (round_tx, rounds) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            watch(
+                || {
+                    let (from_peer, to_controller) = io::pipe()?;
+                    let (from_controller, to_peer) = io::pipe()?;
+                    let root = remote.clone();
+                    peer_tx
+                        .send(std::thread::spawn(move || {
+                            serve(&root, from_controller, to_controller)
+                        }))
+                        .unwrap();
+                    let options = SyncOptions::default()
+                        .state_dir(Some(state.clone()))
+                        .on_progress(reporter.progress_hook());
+                    let session = Session::from_streams(&local, from_peer, to_peer, options)?;
+                    reporter.attach(session.status_file().unwrap());
+                    reporter.connected();
+                    Ok(session)
+                },
+                &options,
+                &stop,
+                |event| {
+                    reporter.watch_event(&event);
+                    if let WatchEvent::Round(_) = event {
+                        let _ = round_tx.send(());
+                    }
+                },
+            )
+        });
+        let _guard = StopOnDrop(stop.clone());
+        rounds
+            .recv_timeout(Duration::from_secs(15))
+            .expect("no first round");
+        // The first round's own copy is seen by the watchers: wait for the echo rounds
+        // to settle.
+        let mut seen = 1;
+        while rounds.recv_timeout(Duration::from_millis(700)).is_ok() {
+            seen += 1;
+        }
+        let file = reporter.status_file().unwrap();
+        let read = || status::read_status(&file).ok();
+        eventually("the last round is in status.json", || {
+            read().is_some_and(|s| s.last_cycle.as_ref().is_some_and(|c| c.number == seen))
+        });
+        let first = read().unwrap();
+        assert_eq!((first.state, first.running), (State::Synced, true));
+        assert_eq!(first.command, "watch");
+        assert_eq!(first.heartbeat.interval_ms, 100);
+        assert!(first.last_cycle.as_ref().unwrap().cause.is_some());
+        // Three more heartbeats, with no round in between.
+        let mut at = first.heartbeat.at;
+        for _ in 0..3 {
+            eventually("a newer heartbeat", || {
+                read().is_some_and(|s| s.heartbeat.at > at)
+            });
+            let s = read().unwrap();
+            assert_eq!(s.last_cycle, first.last_cycle, "no round ran");
+            // Well within the 5 s of SPEC §12.3 (a loaded machine may stretch 100 ms).
+            assert!(s.heartbeat.at.millis() - at.millis() < 5000);
+            at = s.heartbeat.at;
+        }
+        assert!(rounds.try_recv().is_err(), "idle: no round");
+        stop.stop();
+        let result = handle.join().unwrap();
+        reporter.finish();
+        let last = read().unwrap();
+        assert!(!last.running);
+        assert_eq!(
+            status::observe(&last, status::Timestamp::now(), None).offline,
+            Some(status::OfflineReason::Stopped)
+        );
+        result
+    });
+    for peer in peer_rx.try_iter() {
+        peer.join().unwrap()?;
+    }
+    result
+}

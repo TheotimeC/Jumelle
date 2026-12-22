@@ -1,0 +1,57 @@
+name: Simulation
+# Runs the long reconcile simulations (`reconcile_sim_long`, `reconcile_sim_modes_long` in
+# crates/jumelle/src/reconcile_sim.rs) each night, and on demand. Not a PR check: the PR
+# CI runs their fixed seeds (`cargo test`). A failure prints the smallest failing seed;
+# reproduce it with `JUMELLE_RECONCILE_SEED=<seed> cargo test -p jumelle --lib
+# reconcile_sim_fixed_seeds -- --nocapture` (or `JUMELLE_MODES_SEED` and
+# `reconcile_sim_modes_fixed_seeds` for the modes).
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds of the general scenario
+        default: "40000"
+      mode_seeds:
+        description: Seeds of the mode scenario
+        default: "30000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Optimised test build that keeps debug assertions and overflow checks (the dev
+  # profile's), so the simulation checks arithmetic as the fixed seeds do. The seed
+  # counts are sized for about 30 to 45 minutes on a hosted runner; measured locally at
+  # about 35 general and 37 mode seeds per second on 12 threads without optimisation.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+
+jobs:
+  simulation:
+    name: simulation (${{ matrix.scenario }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [general, modes]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Long run
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          JUMELLE_RECONCILE_SEEDS: ${{ inputs.seeds || '40000' }}
+          JUMELLE_MODES_SEEDS: ${{ inputs.mode_seeds || '30000' }}
+        run: |
+          case "$SCENARIO" in
+            general) test=reconcile_sim_long ;;
+            modes) test=reconcile_sim_modes_long ;;
+          esac
+          cargo test --locked -p jumelle --lib -- --ignored --exact \
+            "reconcile_sim::$test" --nocapture

@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "state": "syncing",
+  "running": true,
+  "command": "sync",
+  "mode": "two-way",
+  "version": "0.3.0",
+  "pid": 4242,
+  "roots": {
+    "windows": "C:\\work\\app",
+    "wsl": "~/app",
+    "distribution": "Ubuntu"
+  },
+  "started": "2026-12-18T09:30:00.250Z",
+  "heartbeat": {
+    "at": "2026-12-18T09:31:05.250Z",
+    "interval_ms": 5000
+  },
+  "peer": {
+    "connected": true,
+    "connections": 1,
+    "since": "2026-12-18T09:30:00.250Z"
+  },
+  "counts": {
+    "windows_files": 9,
+    "wsl_files": 12,
+    "conflicts": 1,
+    "blocked": 4,
+    "held_deletions": 1,
+    "held_overwrites": 1,
+    "queued_to_windows": 0,
+    "queued_to_wsl": 2
+  },
+  "current_cycle": {
+    "number": 4,
+    "started": "2026-12-18T09:31:10.250Z",
+    "files_planned": 4,
+    "bytes_planned": 8192,
+    "files_copied": 1,
+    "bytes_copied": 2048
+  },
+  "last_cycle": {
+    "number": 3,
+    "started": "2026-12-18T09:31:00.250Z",
+    "ended": "2026-12-18T09:31:00.398Z",
+    "duration_ms": 148,
+    "cause": null,
+    "targeted": true,
+    "outcome": "ok",
+    "lot": 17,
+    "changes": {
+      "copied_to_windows": 0,
+      "copied_to_wsl": 2,
+      "bytes_to_windows": 0,
+      "bytes_to_wsl": 5120,
+      "deleted_windows": 0,
+      "deleted_wsl": 0,
+      "moved_windows": 0,
+      "moved_wsl": 0,
+      "resolved": 0
+    }
+  },
+  "error": null,
+  "conflicts": [
+    {
+      "id": "f6d2b82b2e962232",
+      "path": "docs/notes.md",
+      "since": "2026-12-18T09:30:10.250Z"
+    }
+  ],
+  "blocked": [
+    {
+      "path": "a:b",
+      "side": "wsl",
+      "reason": "InvalidName",
+      "detail": "name not allowed on Windows"
+    },
+    {
+      "path": "evil\u001b]0;pwned\u0007\u202etxt.exe\u0085",
+      "side": "wsl",
+      "reason": "InvalidName",
+      "detail": "detail\r\nwith \"quotes\""
+    },
+    {
+      "path": "old/gone.txt",
+      "side": "windows",
+      "reason": "MassDeletion",
+      "detail": "1 deletion(s) and 1 overwrite(s) of Windows files in one sync, more than the limit of 0"
+    },
+    {
+      "path": "src/main.rs",
+      "side": "windows",
+      "reason": "MassOverwrite",
+      "detail": "1 deletion(s) and 1 overwrite(s) of Windows files in one sync, more than the limit of 0"
+    }
+  ],
+  "held_lots": [
+    {
+      "id": null,
+      "side": "windows",
+      "count": 2,
+      "deletions": 1,
+      "overwrites": 1,
+      "created": "2026-12-18T09:30:30.250Z"
+    }
+  ]
+}

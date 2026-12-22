@@ -5,7 +5,7 @@
 # Jumelle
 
 [![CI](https://img.shields.io/github/actions/workflow/status/TheotimeC/Jumelle/ci.yml?branch=main&label=CI)](https://github.com/TheotimeC/Jumelle/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%E2%87%84%20WSL%202-0078D4)](#-quick-start)
@@ -56,6 +56,22 @@ is moved to a trash first.
 C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 ```
 
+> [!IMPORTANT]
+> **Security note: turn WSL interop and the Windows drive mounts off where an untrusted
+> agent runs.** By default, any process in a WSL distribution can start Windows programs
+> (`cmd.exe`, `powershell.exe`, `jumelle.exe`) as you, and can read and rewrite your
+> Windows files through `/mnt/c` (including Jumelle's own state in `%LOCALAPPDATA%` and
+> your Startup folder), which goes around everything Jumelle checks. In that distribution
+> set `[interop]` `enabled=false` and `[automount]` `enabled=false` in `/etc/wsl.conf`,
+> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`. Run the
+> agent as a user that is not root, in none of the `sudo`, `wheel`, `admin`, `docker`,
+> `lxd`, `incus`, `libvirt` and `disk` groups, with no sudo rule, and without access to
+> `/var/run/docker.sock` (or in a container with no Windows mounts): root mounts a drive
+> whatever `wsl.conf` says, and Docker can reach them too.
+> `jumelle doctor` warns while interop is on, a Windows drive is mounted, or the default
+> WSL user has one of these rights
+> ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
+
 <div align="center">
 
 | | Jumelle |
@@ -84,7 +100,9 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 - 🔁 **Keeps going.** A locked file, a hostile name or a file being edited mid-sync is
   reported and skipped; the rest of the tree still syncs.
 - ⚙️ **Configurable.** A `jumelle.toml`, gitignore-style exclusions, one-way modes,
-  durability, size and entry limits, worker count, JSON output, and a Rust library API.
+  durability, size and entry limits, worker count, and JSON output for scripts.
+- 📡 **Observable.** Each pair has a `status.json` (state, conflicts, blocked paths, a
+  heartbeat) and an optional `events.jsonl` for UIs and scripts; `jumelle status` reads it.
 
 ## 📖 Contents
 
@@ -93,7 +111,8 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 - [Configuration](#%EF%B8%8F-configuration)
 - [What a sync does](#-what-a-sync-does)
 - [Restore a file](#%EF%B8%8F-restore-a-file)
-- [Use it as a library](#-use-it-as-a-library)
+- [Status for UIs and scripts](#-status-for-uis-and-scripts)
+- [Run in the background](#-run-in-the-background)
 - [Performance](#-performance)
 - [Troubleshooting](#-troubleshooting)
 - [Development](#%EF%B8%8F-development)
@@ -124,7 +143,14 @@ Use `jumelle sync --wsl '~/app'` for one pass, or
 pass the same `--distro Ubuntu` to `install-peer` and `watch`.
 
 A config file is optional. Run `jumelle init` if you want to save the folder pair or
-customize sync settings. For Git checkouts, add `.jumelle/` to `.gitignore`.
+customize sync settings. For Git checkouts, add `.jumelle/` to `.gitignore`, or set
+`store-dir` to keep the Windows side's `.jumelle` out of the folder
+([many repositories in one folder](#many-repositories-in-one-folder)).
+
+**Upgrading from 0.3:** stop anything running Jumelle, replace `jumelle.exe`; the peer can
+stay (same protocol). `sync --json` now writes sides as `"windows"`/`"wsl"`: update
+scripts that matched `"Windows"`/`"Wsl"`. Details in the
+[changelog](CHANGELOG.md#upgrading-from-03).
 
 **Upgrading from 0.2:** run `jumelle install-peer` again (the protocol changed). The first
 sync after the upgrade behaves like 0.2 once (copies only, deletes nothing); from the
@@ -143,27 +169,43 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 
 | Command | What it does |
 |---|---|
-| `jumelle sync [WINDOWS] [LINUX]` | One pass. Exit code `0` in sync, `1` conflicts, skipped paths or deletions held by the mass-deletion guard, `2` error (including a [tree identity](#agreed-state-trash-and-conflicts) mismatch). |
-| `jumelle watch` | Follows changes on both sides with native notifications (inotify, `ReadDirectoryChangesExW`), scanning only the folders that changed. A full scan runs at start, after lost events and every 5 minutes. Reconnects with backoff if WSL restarts. Falls back to a full pass every `--interval 2s` if notifications are unavailable (or with `--poll`). Tune with `--debounce 100ms`, `--max-delay 1s`, `--rescan 5m` or a `[watch]` table. |
+| `jumelle sync [WINDOWS] [LINUX]` | One pass. Exit code `0` in sync, `1` conflicts, skipped paths or changes held by the mass-change guard, `2` error (including a [tree identity](#agreed-state-trash-and-conflicts) mismatch). |
+| `jumelle run [SESSION]` | Keeps the pair in sync in the foreground (the same engine as `watch` and the daemon) until Ctrl+C, then runs a **final flush**: exit code `0` converged, `1` paths remain unpublished, `2` error. `--stop-on-eof` also stops it when its standard input ends (for a launcher that owns it). Refuses a pair the daemon runs unless `--take-over` ([details](#-run-in-the-background)). |
+| `jumelle watch` | `jumelle run` under its 0.3 name, with the folders as arguments. Follows changes on both sides with native notifications (inotify, `ReadDirectoryChangesExW`), scanning only the folders that changed. A full scan runs at start, after lost events and every 5 minutes. Reconnects with backoff if WSL restarts. Falls back to a full pass every `--interval 2s` if notifications are unavailable (or with `--poll`). Tune with `--debounce 100ms`, `--max-delay 1s`, `--rescan 5m` or a `[watch]` table. |
 | `jumelle init [WINDOWS] [LINUX]` | Writes a commented `jumelle.toml`. |
 | `jumelle install-peer` | Copies `jumelle-peer` into WSL (`~/.local/bin` by default) and checks its version. |
 | `jumelle doctor` | Checks WSL, the peer version (an older protocol fails with the `install-peer` hint), both folders and runs a dry-run sync. |
 | `jumelle restore --list [PATH-PREFIX]` | Lists the versions kept in `.jumelle/trash` and `.jumelle/conflicts` on both sides, newest first, with an ID for each. |
 | `jumelle restore <ID\|PATH> [--to NEW-PATH]` | Puts a kept version back on its side, without replacing anything ([details](#%EF%B8%8F-restore-a-file)). |
+| `jumelle status [--json]` | What the running (or last) `sync`/`watch` of the pair reports: state, last round, conflicts, blocked paths, held changes. Reads a file only. Exit code `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status ([details](#-status-for-uis-and-scripts)). |
+| `jumelle conflicts` | Lists what waits for a decision, from the last sync: conflicts frozen by their policy (both sizes and hashes, the rule) and changes held by the mass-change guard (lot id, deletions and overwrites). Needs no WSL; works while `watch` runs. Exit code `1` if a conflict is frozen. |
+| `jumelle resolve <PATH> --keep alpha\|beta` | Resolves a frozen conflict: keeps the Windows (`alpha`) or WSL (`beta`) version on both sides; the other one goes to `.jumelle/conflicts/` first. Refused (exit code `2`) if either side changed the file since it was reported. |
+| `jumelle approve <LOT-ID>` | Applies the changes the mass-change guard held, by a lot id a sync or `jumelle conflicts` printed: those that id listed whose files both sides still hold as they were (for an overwrite, WSL's version included). The others stay held under the lot's current id, which it prints (exit code `1`). Refused (exit code `2`) for an id the lot was never given or under which nothing still waits as it was, and while the session's mode does not write a side those changes are on (always while `paused`). |
+| `jumelle flush [SESSION]` | A full round now in the session's [mode](#modes), and wait (`--timeout`, default 10 min). Exit codes of `sync`; `1` also when no answer came in time. |
+| `jumelle checkpoint [SESSION]` | A full round in both directions now, whatever the mode, and wait. |
+| `jumelle pull-now [SESSION]` | Brings Windows' changes to WSL now and waits at most `--timeout` (default 15 s; without a daemon, starting WSL and the peer is not counted): call it before an agent's turn. |
+| `jumelle mode [MODE] [SESSION]` | Shows the mode, or changes it in a session the daemon runs: `two-way`, `push-only`, `pull-only`, `paused`. |
+| `jumelle session add\|remove\|list` | Names a `jumelle.toml` as a session for the daemon (`add NAME [--config FILE]`). |
+| `jumelle daemon start\|stop\|status` | The per-user background controller ([details](#-run-in-the-background)). |
+| `jumelle repair` | Hashes every file again on both sides and reconciles them in the pair's mode (refused while `paused`), deleting nothing: deletions it finds, and replacements of Windows files by WSL's version, are held as a lot for `jumelle approve`, and no later sync applies them unasked, whatever the mass-change limit. Refuses `--allow-mass-delete`. |
 
-Common flags for `sync`, `watch` and `doctor` (`restore` takes the folder, `--config`,
-`--distro`, `--peer`, `--transport` and `--json` ones):
+Common flags for `sync`, `run`, `watch`, `repair` and `doctor`. The other commands on a
+pair take only the folder flags, `--config`, `--distro` and `--json`, plus: `--session`,
+`--peer` and `--transport` (`conflicts`, `resolve`, `approve`, `flush`, `checkpoint`,
+`pull-now`, `mode`); `--peer` and `--transport` (`restore`); `--session` (`status`).
 
 | Flag | Meaning |
 |---|---|
 | `-n, --dry-run` | Plan only: show what would be copied, deleted or resolved; changes nothing and saves no state. |
-| `--direction to-wsl\|to-windows\|both` | One-way sync. |
-| `--conflicts alpha-wins\|beta-wins\|freeze` | Who wins when both sides changed a file: Windows (default), WSL, or nobody (both kept, reported). The loser is kept in `.jumelle/conflicts/`. |
-| `--allow-mass-delete` | Apply deletions held back by the mass-deletion guard. |
+| `--mode two-way\|push-only\|pull-only\|paused` | Which directions apply ([modes](#modes)); `--direction to-wsl\|to-windows\|both` is the older form. |
+| `--session NAME` | The folders of a registered session (`jumelle session add`). |
+| `--conflicts alpha-wins\|beta-wins\|freeze` | Who wins when both sides changed a file: Windows (default), WSL, or nobody (both kept, reported until `jumelle resolve`). The loser is kept in `.jumelle/conflicts/`. Replaces the default policy only: per-path rules still apply. |
+| `--allow-mass-delete` | Apply the deletions and replacements of Windows files the mass-change guard would hold, the held lot's included: for every round of `sync`, but for the **first full round only** of `run` and `watch`, if it starts within 10 minutes of the command (later rounds hold them for `jumelle approve`, which applies one reviewed lot). Refused by `repair`. |
 | `--reset-state` | Forget the saved agreed state (after a tree identity error, or to start over); the next pass behaves like a first sync. |
 | `-i, --ignore PATTERN` | Extra exclusion, gitignore syntax (repeatable). |
 | `--fast` | Skip power-loss flushes (see [durability](#durability)). |
 | `--json` | Machine-readable report on stdout. |
+| `--events` | Also append events to the pair's `events.jsonl` ([details](#-status-for-uis-and-scripts)). |
 | `-v, --verbose` / `-q, --quiet` | Every path / nothing when in sync. |
 | `-d, --distro NAME` | WSL distribution (default: the WSL default). |
 | `--max-file-size 2GiB`, `--max-entries N`, `--workers N` | Limits and parallelism. |
@@ -181,18 +223,28 @@ linux = "~/app"                       # absolute or ~/...
 distro = "Ubuntu"                     # default: the WSL default distribution
 peer = "~/.local/bin/jumelle-peer"
 transport = "stdio"                   # or "tcp"
-direction = "both"                    # or "to-wsl", "to-windows"
+mode = "two-way"                      # or "push-only", "pull-only", "paused" (replaces `direction`)
 durability = "durable"                # or "fast"
 max-file-size = "2GiB"
 max-entries = 1000000
 workers = 8                           # threads per side (default: CPU count, 2 to 8)
-idle-timeout = "120s"                 # stop a peer that makes no progress; "none" to disable
+idle-timeout = "120s"                 # stop a peer that makes no progress (keepalives alone: 15x this); "none" to disable
 ignore-file = ".jumelleignore"        # "" to disable
 hash-cache = true                     # keep Windows file hashes between runs (see below)
-conflicts = "alpha-wins"              # or "beta-wins", "freeze"
-mass-delete = { count = 1000, fraction = 0.2 }   # deletions per side held without approval
+conflicts = "alpha-wins"              # or "beta-wins", "freeze"; or the table below
+mass-delete = { count = 1000, fraction = 0.2 }   # deletions (and, on Windows, replaced files) per side held without approval
+# store-dir = "~/.jumelle-stores"     # keep the Windows side's .jumelle here, not in the folder (see below)
 
 ignore = ["node_modules/", "target/", ".venv/", "*.tmp"]
+
+# Instead of `conflicts = "..."` (one or the other): a default and per-path rules
+# (gitignore patterns, first match wins).
+# [conflicts]
+# default = "alpha-wins"
+# rules = [
+#     { pattern = "*.lock", policy = "freeze" },         # decide by hand: jumelle resolve
+#     { pattern = "generated/", policy = "beta-wins" },  # files the Linux side owns
+# ]
 
 [watch]
 events = true                         # false: poll every `interval` instead
@@ -200,10 +252,24 @@ debounce = "100ms"                    # quiet time after the last change
 max-delay = "1s"                      # longest wait after the first change of a burst
 rescan = "5m"                         # full scan this often; "never" to disable
 interval = "2s"                       # poll interval without events
+
+[status]
+events = false                        # true: write events.jsonl (or --events)
+events-max-size = "8MiB"              # rotate events.jsonl above this size
+events-keep = 3                       # rotated files kept
+heartbeat = "5s"                      # status.json rewritten at least this often (max 5s)
+
+# No limits unless this table is present (see "Limit what Jumelle uses").
+# [limits]
+# cpu = "25%"                         # share of all logical processors (1% to 100%); in WSL, scan and hashing only
+# max-rate = "50MiB/s"                # content hashed plus copied, per side (at least 1MiB/s)
+# priority = "low"                    # or "normal" (default)
 ```
 
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
-defaults, except `windows`, `linux`, `distro` and `ignore`.
+defaults, except `windows`, `linux`, `distro`, `ignore` and the commented `[limits]`
+example: by default nothing is limited. `store-dir` has no default:
+without it, the Windows side's `.jumelle` stays in the folder.
 
 ### Exclusions
 
@@ -239,6 +305,135 @@ cache file is ignored. The receiving side checks every copy against the expected
 a stale entry cannot produce a wrong file: the copy is refused and redone on the next
 pass. Turn the cache off with `--no-hash-cache` or `hash-cache = false`; deleting the
 folder is always safe.
+
+### Windows store outside the folder (`store-dir`)
+
+By default the Windows folder holds a hidden `.jumelle\` (tree identity, trash,
+conflicts). With `store-dir = "~/.jumelle-stores"` in `jumelle.toml` (config only, no
+flag), it lives in `<store-dir>\<pair>\` instead, `<pair>` being 32 hex digits, the same
+name as the pair's files in `%LOCALAPPDATA%\jumelle\state\`. A leading `~` is your
+profile; a relative path is relative to the config file. The WSL side keeps its own
+`.jumelle/`.
+
+- The store must be on the **same drive** as the Windows folder, on a **local NTFS or
+  ReFS** drive (not FAT32/exFAT, not a network share): a replaced file is moved there by
+  a rename, never copied. It must not be the folder, inside it or contain it (also
+  through a drive letter mapped with `subst`), nor be inside (or around) another
+  registered session's folder or store. Links, junctions and mount points on its path
+  are refused. All of this is checked before anything changes; `jumelle doctor` shows
+  the store and whether it is bound to the folder. Pairs that are not registered
+  (`jumelle session add`) are not compared with each other: register them all. Without
+  `store-dir`, a pair still refuses a folder that holds a registered session's store,
+  but a registry it cannot read changes nothing.
+- **Switching it on** for a folder that has a `.jumelle\` moves it there (one rename, at
+  the next sync that changes something; a dry run moves nothing). If both exist, the sync
+  stops and says which one to keep.
+- **Switching it off or changing it** is refused while the old store exists (and holds
+  something), and so are `restore` and `restore --list` for Windows: the message says
+  what to move where (switched off: rename the store folder itself to `.jumelle` in the
+  Windows folder). Other spellings of the same folder (letter case, a trailing `\`,
+  `\\?\`, an 8.3 name) are no change. `--reset-state` starts over instead (a first sync,
+  which deletes nothing; the old store stays where it is, but `restore` no longer lists
+  it).
+- The store remembers the folder's NTFS identity. A folder deleted and re-created,
+  restored from a backup or copied from another drive is refused like a changed tree
+  identity (`--reset-state` binds the store to it again, keeping the trash and conflicts).
+  A folder **renamed or moved** on the same drive is a new pair: the first sync names
+  the old store folder to rename so its identity and kept versions follow. A **second
+  pair** of the same Windows folder (another WSL folder) with the same `store-dir` is
+  told to run its first sync with `--reset-state` to get a store of its own (or, if it
+  replaces the first pair, to rename that pair's store).
+- An **emptied folder** is refused: if a full sync finds no file at all in the Windows
+  folder while files were in sync and WSL still holds some of them, nothing is deleted in
+  WSL (empty folders left behind do not count). Delete those files in WSL instead (the
+  next sync then records that both sides are empty), or run `--reset-state` to copy the
+  WSL files back; for a session the daemon runs, `jumelle run <session> --take-over
+  --reset-state` (in two-way mode: `pull-only` copies nothing to Windows). The same holds
+  when `run` or the daemon notices the files going folder by folder: once none of them is
+  left on Windows, the round is refused. Subfolders deleted slowly, one after another, are
+  ordinary deletions until then (kept in WSL's trash). This also refuses deleting the very
+  last file of the folder on Windows: delete it in WSL.
+- Reports then give kept Windows versions as absolute paths in the store
+  (`C:\Users\me\.jumelle-stores\5924...\trash\20261222T103354Z-e88c\src\main.rs`);
+  WSL ones, and every value without `store-dir`, stay `.jumelle/trash/...`.
+
+### Many repositories in one folder
+
+To sync a folder such as `C:\Docs` that holds many git repositories, without a Jumelle
+folder in any of them:
+
+```toml
+windows = 'C:\Docs'
+linux = "~/docs"
+store-dir = "~/.jumelle-stores"
+ignore = ["node_modules/", "target/", ".venv/"]
+```
+
+- **`.git` is never synced**, in any repository, at any depth: the WSL copy is the working
+  trees only, so `git` does not work there and commits happen on Windows. `git status` on
+  Windows shows what the WSL side changed.
+- **The repositories' `.gitignore` files are not used.** Exclusions come only from
+  `ignore`, `--ignore` and `.jumelleignore` at the top of the synced folder (gitignore
+  syntax): list build outputs and dependencies there, or they are synced.
+- With `store-dir`, nothing of Jumelle is written in `C:\Docs` (a file being received
+  appears for a moment under a `.jumelle-tmp-` name next to its final place), so the
+  repositories need no `.gitignore` entry.
+
+### Limit what Jumelle uses
+
+By default Jumelle uses what it can: a first sync of a big tree, or an agent rewriting
+thousands of files, keeps every worker busy. On a laptop, beside your editor and builds:
+
+```toml
+workers = 4             # threads per side: bounds the peak (and memory in flight)
+
+[limits]
+priority = "low"        # yield the CPU and disk to everything else
+cpu = "25%"             # at most a quarter of the machine, averaged over a second
+max-rate = "100MiB/s"   # content hashed plus copied, per side
+```
+
+- **`priority = "low"`** lets everything else go first. Windows: background mode for
+  Jumelle's worker threads (low CPU, I/O and memory priority). WSL: nice 10 and the idle
+  I/O class (which WSL 2's virtual disk does not honour today). Alone on the machine it
+  does not slow copies to WSL, but on Windows its I/O also waits behind Defender scanning
+  the files Jumelle just wrote: a copy of 10 000 files to Windows took 3.5 times as long.
+  Fine for a daemon nobody waits on; leave it out for a big first sync you watch.
+- Any `[limits]`, `priority = "low"` alone included, also changes the **order of copies**
+  within a round: copies that replace a file first, then the others, smallest first, so
+  small edits land early during a large copy. What is copied stays the same.
+- **`cpu`** is Jumelle's own CPU time, as a share of all logical processors (`25%` of 12
+  processors is 3 processors' worth). On Windows it covers everything Jumelle does. In WSL
+  it covers only the peer's **scanning and hashing**: the CPU the peer spends sending and
+  receiving copies is not counted: copying many small files, the peer can use most of a
+  processor while Windows stays at its share. Use `max-rate` to slow copies in WSL too. On
+  processors with efficiency cores a capped round can need up to about 1.5 times the CPU
+  time it needs uncapped.
+- **`max-rate`** counts the bytes each side reads to hash plus the bytes it copies; with
+  `max-rate = "50MiB/s"` a first sync of 1 GiB takes about 40 s (read once to hash, once to
+  copy).
+- Limits make rounds longer, never different. Steps that move a file aside and replace it
+  never wait: the round pays for them beforehand (at most 30 s of each limit) and
+  afterwards (at most 30 s more), so replacing very large files, or much work of that
+  kind, goes over the average. A stop (`Ctrl+C`, `jumelle daemon stop`) lifts the limits for the final
+  flush. Each daemon session has its own limits.
+- A sleeping round keeps no Windows folder locked that it is not using: after about a
+  second of sleep it closes the folder handles it had open, so you can rename or delete a
+  folder it is not copying into or from. Still locked until they are done: the folder of a
+  file being copied and those of the few files read ahead (with their parent folders), and
+  the folders a scan is going through until it ends.
+- On the WSL side, `cpu` and `max-rate` slow the peer's scanning and hashing by at most
+  30 s per round; copies both ways are paced from Windows, by `max-rate` only. A peer
+  older than 0.4 ignores its limits and Jumelle warns once: run `jumelle install-peer`. A
+  modified or hostile peer can ignore them too; the Windows-side limits hold whatever the
+  peer does, except for replacing existing files: a round waits at most about a minute
+  for them (30 s before, 30 s after), so rewriting many large files goes past the limit.
+- Not counted: the antivirus scanning the files Jumelle writes (Defender's own process,
+  5 to 7 times Jumelle's CPU for a copy of small files to Windows; a limit only spreads it
+  over a longer time), and the WSL VM's own work.
+- There is no memory limit: memory grows with the number of files (about 1.1 KiB each on
+  Windows, 0.6 KiB in WSL), which `max-entries` bounds, not with file sizes. Figures:
+  [docs/measurements](docs/measurements/2026-12-22-resource-limits.md).
 
 ## 🔄 What a sync does
 
@@ -281,11 +476,18 @@ previous state (never a Windows time with a Linux time). Then, for each path:
 
 ### Agreed state, trash and conflicts
 
-The agreed state is saved on Windows in `%LOCALAPPDATA%\jumelle\state\` (one checksummed
-file per folder pair), only after a sync completes; a dry run never saves it. Deleting it
-is safe: the next sync behaves like a first sync.
+The agreed state is saved on Windows in `%LOCALAPPDATA%\jumelle\state\`: per folder pair,
+a checksummed snapshot (`.state`) and a journal of what each sync changed (`.journal`). A
+sync writes its intent there before changing anything and records the changes as they
+land, so a sync that is killed or loses power part-way is picked up by the next one,
+which checks both folders again; a dry run writes nothing. Deleting both files is safe:
+the next sync behaves like a first sync. A state written by a newer Jumelle is refused
+(exit code `2`) rather than misread.
 
-Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gitignore`):
+Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gitignore`).
+With [`store-dir`](#windows-store-outside-the-folder-store-dir), the Windows side's is
+`<store-dir>\<pair>\` instead, with the same content plus `root` (the folder's NTFS
+identity); a `.jumelle` in the Windows folder is then still never synced.
 
 - `.jumelle/id`: a random **tree identity**. If a root's identity does not match the
   saved state (the folder was replaced, restored from a backup, or the WSL distribution
@@ -294,13 +496,37 @@ Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gi
 - `.jumelle/trash/<batch>/`: files replaced by an edit or deleted by a sync, at their
   original relative path ([restore one](#%EF%B8%8F-restore-a-file)). The trash is pruned
   after each full sync: entries older than 7 days go, then the oldest until it is under
-  2 GiB.
+  2 GiB, except entries of the last 24 hours, which the size limit never removes: for up
+  to a day the trash has no size cap, so a large round, or an agent in WSL rewriting a
+  large file again and again (each replaced version is kept), can fill the disk.
 - `.jumelle/conflicts/<batch>/`: versions that lost a conflict. Never pruned.
 
-**Mass-deletion guard.** If one sync would delete more files on one side than
+**Mass-change guard.** If one sync would delete more files on one side than
 `max(count, fraction × synced files)` (by default `max(1000, 20%)`), none of those
-deletions are applied: they are reported as skipped (exit code `1`) and stay pending.
-Run once with `--allow-mass-delete` to apply them. Copies and edits still go through.
+deletions are applied: they are reported as skipped (exit code `1`) and stay pending, as a
+lot with an id (`jumelle conflicts` shows it). On Windows, files WSL would replace (an
+edit, a folder in place of the file, a conflict WSL wins under `beta-wins`) count with the
+deletions: past the limit they are held in the same lot, and Windows keeps its version
+until you approve. New files and renames are never counted, and a first sync has no
+guard. A held change then **stays held**, path by path, in every later sync, full or
+limited to a folder (`watch`), whatever the limit and whatever WSL does to the file
+meanwhile, until you approve it, `jumelle resolve` decides it, `--allow-mass-delete`
+applies it, or there is nothing left to apply (both sides agree again, Windows changed
+the file so that it would no longer be replaced or deleted, or WSL gave a held deletion's
+content another name: that is a rename, and Windows keeps the content under it). Held changes do not count
+toward the limit of other changes, which go through as usual. Changes held later join the
+same lot. The lot takes a new id whenever its content changes (a change joins, or WSL
+saves a held file again); check the changes, then run `jumelle approve <LOT-ID>` with the
+id you were shown: it applies the changes that id listed whose files both sides still
+hold as they were (WSL's version included), and keeps the others held under the lot's
+current id, which it prints. An id the lot was never given, or under which nothing still
+waits as it was, is refused (exit code `2`) with the current id. `--allow-mass-delete`
+approves them instead: for a whole `jumelle sync`, but only the first full round of `run`
+or `watch`, and only within 10 minutes of its start. Copies of new files still go through.
+
+A branch switched in WSL that changes more files than the limit leaves Windows partly
+switched until you approve: new files and renames land at once, edits of existing files
+and deletions wait in the lot.
 
 **One sync at a time.** A `sync`, `watch` or `restore` holds a lock on its pair of
 folders (`%LOCALAPPDATA%\jumelle\state\<pair>.lock`) for its whole run; a second one on
@@ -335,7 +561,8 @@ treats everything the peer says as hostile:
 ## ♻️ Restore a file
 
 Every file a sync replaced or deleted, and every conflict loser, is kept on the side that
-lost it. List them:
+lost it (in its `.jumelle/`, or on Windows in the
+[`store-dir`](#windows-store-outside-the-folder-store-dir) store). List them:
 
 ```text
 > jumelle restore --list src/
@@ -361,39 +588,86 @@ jumelle restore src/lib.rs --to src/lib.old.rs
   sides also needs `--side` (times from the two sides are never compared).
 - `--json` prints the list or the result as JSON. Exit code `0` done, `2` error.
 
-## 📦 Use it as a library
+## 📡 Status for UIs and scripts
 
-```rust
-use jumelle::{Direction, FolderPair, SyncOptions, Transport};
+While `jumelle sync`, `run`, `watch` or a daemon session runs, it keeps a `status.json` for its pair next to
+the pair's state (`%LOCALAPPDATA%\jumelle\state\<pair>.status.json`): the state
+(`synced`, `syncing`, `pending`, `conflict`, `error`, `offline`), the last and current
+round, conflicts with ids, blocked paths with their reasons, changes held by the
+mass-change guard, and a heartbeat rewritten at least every 5 s. With `--events` (or
+`[status] events = true`) it also appends one JSON line per round, conflict, blocked path,
+held lot, peer connection or loss and error to `<pair>.events.jsonl`, rotated by size.
 
-fn main() -> std::io::Result<()> {
-    let pair = FolderPair {
-        windows_root: r"C:\work\app".into(),
-        distribution: String::new(), // WSL default
-        linux_root: "~/app".into(),
-        peer: "~/.local/bin/jumelle-peer".into(),
-    };
-    let options = SyncOptions::default()
-        .ignore(["node_modules/", "target/"])
-        .direction(Direction::Both)
-        .on_progress(|event| eprintln!("{event:?}"));
-
-    // A session keeps one peer and warm caches across passes.
-    let mut session = pair.connect(Transport::WslStdio, options)?;
-    let report = session.sync()?;
-    println!("{report}");
-    for skipped in &report.skipped {
-        eprintln!("skipped {skipped}");
-    }
-    Ok(())
-}
+```text
+> jumelle status
+pending: watch (pid 18244), updated 2 s ago
+pair: C:\work\app <-> Ubuntu:~/app
+last round: 2026-12-18T09:31:00.398Z (148 ms, changes, targeted), ok: copied 0 to Windows, 2 to WSL; deleted 0/0; moved 0/0; 0 conflict(s) resolved
+files: 1250 on Windows, 1250 in WSL
+blocked (1):
+  node_modules/.bin/tsc (WSL): Symlink (symbolic link or reparse point)
+status file: C:\Users\me\AppData\Local\jumelle\state\0f3a….status.json
 ```
 
-`SyncReport` lists copied files, deleted files (`Deleted`), conflicts resolved by the
-policy (`Resolved`), conflicts left in place and skipped paths with typed reasons
-(`SkipReason`). To keep the agreed state between processes, set
-`SyncOptions::state_dir`; without it the state lives only as long as the session. `jumelle::serve` runs a peer over any pair of streams, which is how the
-test suite runs both sides in one process.
+- `jumelle status --json` prints the same document; `state` is what you should show, and
+  `recorded_state` what the session wrote.
+- A session that stopped, crashed or whose heartbeat is older than three intervals is
+  `offline`; after a one-shot `jumelle sync`, its result stays in `recorded_state`.
+- Paths from WSL are capped and control characters escaped in both files, so printing
+  them is safe.
+- The schema is versioned and only grows; see
+  [docs/status-and-events.md](docs/status-and-events.md) before writing a reader.
+
+## 🌙 Run in the background
+
+`jumelle run` keeps a pair in sync for as long as it runs. The **daemon** does the same
+for every registered session, in the background, until you stop it or log off:
+
+```powershell
+cd C:\work\app; jumelle session add app       # a name for .\jumelle.toml (both folders set)
+jumelle daemon start                            # detached; log in %LOCALAPPDATA%\jumelle\daemon
+jumelle daemon status                           # sessions, their mode and state
+jumelle flush app                               # commands go through the daemon when it runs
+jumelle daemon stop                             # final flush of each session; exit 1 if paths stay unpublished, 2 if a flush failed
+```
+
+- One daemon per Windows user, no admin. It talks to the CLI over a named pipe only your
+  user (at your integrity level) can open.
+- `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve` and `session`
+  go through the daemon when it runs the pair, with the output and exit codes they have
+  without it. Without the daemon, `flush`, `checkpoint`, `pull-now`, `resolve` and
+  `approve` run their own round and need the pair free: while a foreground `jumelle run`
+  or `watch` owns it (after `--take-over` too), they are refused (exit code `2`), and
+  `jumelle mode MODE` cannot change its mode. A foreground run cannot be steered; only
+  `status` and `conflicts` work beside it.
+- `jumelle run` on a pair the daemon runs is refused; `jumelle run --take-over` asks the
+  daemon to hand it over (after its final flush) and the daemon takes it back after the
+  run ends.
+- A lost WSL connection is retried with backoff; a session that crashes is restarted;
+  both show in `jumelle status` and the log.
+- Jumelle installs no autostart. To start the daemon at logon, put a shortcut to
+  `jumelle.exe daemon start` in `shell:startup` (or use a per-user Run key or scheduled
+  task); starting it twice does nothing.
+
+### Modes
+
+| Mode | Applies | Waits (queued) |
+|---|---|---|
+| `two-way` | both ways | nothing |
+| `push-only` | WSL → Windows | Windows' changes |
+| `pull-only` | Windows → WSL | WSL's changes |
+| `paused` | nothing | everything |
+
+Changes are still detected; a queued change applies as soon as the mode allows it.
+`jumelle status` shows the mode and how many changes wait. For an agent working in WSL:
+register the pair as a session in `push-only` mode and let the daemon run it, then call
+`jumelle pull-now` before each turn and `jumelle flush` after it, so files never change
+under the agent mid-turn. This needs the daemon to own the session (or nothing at all
+running the pair, each trigger then being one round of its own); it does not work beside
+a foreground `jumelle run`, which holds the pair.
+
+Details, JSON outputs and the daemon's replies:
+[docs/daemon-ipc.md](docs/daemon-ipc.md).
 
 ## 📊 Performance
 
@@ -451,6 +725,7 @@ figures, caveats and public sources:
 ## 🩺 Troubleshooting
 
 - **`jumelle doctor` first.** It names the failing piece and the fix.
+- **"WSL interop is enabled"** (`jumelle doctor`): see the security note below.
 - **"docker-desktop is Docker Desktop's internal distribution"**: Docker Desktop can
   become the WSL default. Pass `--distro Ubuntu` (or set `distro`) to every command,
   including `install-peer`.
@@ -460,14 +735,32 @@ figures, caveats and public sources:
 - **"the ... folder's tree identity (.jumelle/id) is missing / differs"**: one root is not the folder the
   last sync saw (replaced, restored, or the distribution was reinstalled). Check both
   folders, then run `jumelle sync --reset-state` once.
-- **"another jumelle (sync or watch) is already running for this pair of folders"**: only
-  one `sync` or `watch` may own a pair of folders at a time (exit code `2`). The message
-  names the lock file and the process holding it: stop that `watch` (or wait for that
-  `sync`) and run again. The lock is released automatically when the holder exits or is
+- **"the Windows folder ... is not the folder its Jumelle store ... was made for"**,
+  **"... its Jumelle store ... does not exist"** (`store-dir`): the folder was re-created,
+  restored or copied, or the store was deleted or moved. Check the folder, then run
+  `jumelle sync --reset-state` once (it deletes nothing).
+- **"the Windows folder ... holds no synced file"** (`store-dir`): the folder was emptied.
+  Nothing was deleted in WSL. To delete everything, delete those files in WSL too; to get
+  them back, run `jumelle sync --reset-state` (a session the daemon runs:
+  `jumelle run <session> --take-over --reset-state`).
+- **"store-dir changed from ... to ..."**, **"... but store-dir is not set now"**, **"both
+  ... and ... exist"**, **"... holds the tree identity and kept versions of the Windows
+  folder ... under another pair"**, **"... is the store of another pair that syncs this
+  same Windows folder"**: the message names the folder to move or rename, or says to use
+  `--reset-state`. Nothing was changed.
+- **"another jumelle (...) is already running for this pair of folders"**: only one
+  process (the daemon, a `run` or `watch`, or a command such as `sync`) may own a pair of
+  folders at a time (exit code `2`). The message names the lock file and the process
+  holding it: stop that `run` (or wait for that `sync`) and run again; if it is the
+  daemon, use `jumelle flush` or `jumelle run --take-over`. The lock is released automatically when the holder exits or is
   killed, so there is never a stale lock to delete. `jumelle doctor` reports the same
   error in its dry run while a `watch` runs.
-- **"deletion held back by the mass-deletion guard"**: check that the deletions are
-  intended, then run `jumelle sync --allow-mass-delete` once.
+- **"deletion held back by the mass-deletion guard"** or **"overwrite of a Windows file
+  held back by the mass-change guard"**: check that the changes are intended (`jumelle
+  conflicts` lists the lot), then run the `jumelle approve <LOT-ID>` the message names.
+- **"changed since it was reported as a frozen conflict"** (`jumelle resolve`): a side
+  edited the file after the sync that froze it. Run `jumelle sync` (or look at `jumelle
+  conflicts`), then resolve again.
 - **Linux folder on `/mnt/c/...`**: that is the Windows disk seen through 9P; pick a
   folder under `~` instead.
 - **TCP transport refused or slow to start**: it depends on WSL localhost forwarding,
@@ -475,7 +768,13 @@ figures, caveats and public sources:
   default `stdio` transport, which is also faster.
 - **Something is slow or stuck**: set `JUMELLE_TRACE=1` (and `WSLENV=JUMELLE_TRACE/u` to
   trace the peer too) to print each phase with timings. A session that makes no progress
-  for `idle-timeout` (120 s) is stopped with an explanation.
+  for `idle-timeout` (120 s) is stopped with an explanation; a peer that only sends
+  keepalives without answering, after 15 times that (30 min). A first scan of a very
+  large WSL folder (millions of files, or hashing hundreds of GiB) can exceed that and
+  then never completes, since each new peer starts hashing again: raise `idle-timeout`,
+  or set it to `"none"`, for such a tree. Stopping (Ctrl+C, `daemon
+  stop`) cuts a peer that keeps the round in progress waiting for 30 s, or the final
+  flush for 5 minutes; a second Ctrl+C stops at once.
 - **Many skipped "changed during the copy"**: a build or editor was writing at that
   moment; the next pass copies them.
 - **"kept: it still holds entries that are not synced"**: a folder was deleted on one side
@@ -498,10 +797,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo peer                                   # cross-compiled Linux peer
 ```
 
+Jumelle is a command-line tool: its stable interfaces are the `jumelle` command (exit
+codes, `--json`), `jumelle.toml`, `status.json` and `events.jsonl`. The Rust crates are
+internal (`publish = false`) and have no API kept stable between releases.
+
 Design: [SPEC.md](SPEC.md). Project layout:
 
 ```text
-crates/jumelle/        library: scan, plan, transfer, protocol, peer, transports
+crates/jumelle/        the engine (internal): scan, plan, transfer, protocol, peer, transports
 crates/jumelle-path/   the one place where names and paths are parsed
 crates/jumelle-cli/    the `jumelle` command
 crates/jumelle-bench/  benchmark harness (Windows + WSL)

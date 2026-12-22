@@ -3,6 +3,7 @@
 use crate::trace::trace;
 use crate::{
     Durability, SkipReason,
+    limits::{Pacer, Worker},
     publish::{Incoming, Published, Publisher, open_file_budget},
     scan::MAX_PATH,
     tree::{Tree, Version, lock},
@@ -30,6 +31,23 @@ pub(crate) type Outcome = Option<(SkipReason, String)>;
 
 pub(crate) fn parse(path: &str) -> io::Result<TreePath> {
     TreePath::parse(path.as_bytes(), MAX_PATH).map_err(|e| invalid(format!("{path:?}: {e}")))
+}
+
+/// How a transfer is paced (ADR 0023). Items before `calm_from` are urgent: they replace
+/// a file moved aside this round, so they never sleep (they were paid before the round's
+/// intent) and keep the normal priority; the others are calm. `release` drops the
+/// round's cached folder handles before a long sleep (see [`crate::limits`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pacing<'p> {
+    pub pacer: Option<&'p Pacer>,
+    pub calm_from: usize,
+    pub release: Option<&'p (dyn Fn() + Sync)>,
+}
+
+impl<'p> Pacing<'p> {
+    fn worker(&self) -> Worker<'p> {
+        Worker::new(self.pacer, false).releasing(self.release)
+    }
 }
 
 /// Most reader threads [`send_files`] starts, whatever the worker count.
@@ -70,6 +88,7 @@ fn stream(
     version: &Version,
     buffer: &mut [u8],
     out: &SharedWriter,
+    worker: &mut Worker<'_>,
 ) -> io::Result<FileEnd> {
     let limit = version.len.saturating_add(1);
     let mut sent = 0u64;
@@ -81,7 +100,10 @@ fn stream(
         match file.read(&mut buffer[..want]) {
             Ok(0) => return Ok(FileEnd::Complete),
             Ok(n) => {
+                // Paced before the writer's lock is taken: no lock is held while asleep.
+                worker.transfer(n as u64);
                 out.lock().data(&buffer[..n])?;
+                worker.tick();
                 sent += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -140,6 +162,7 @@ pub(crate) fn send_files(
     items: &[(TreePath, Version)],
     out: &SharedWriter,
     readers: usize,
+    pacing: Pacing<'_>,
 ) -> io::Result<()> {
     let readers = readers.clamp(1, MAX_READERS).min(items.len().max(1));
     let gate = Gate {
@@ -154,15 +177,18 @@ pub(crate) fn send_files(
         for _ in 0..readers {
             let (ready, gate, next) = (ready.clone(), &gate, &next);
             scope.spawn(move || {
+                let mut worker = pacing.worker();
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     if index >= items.len() || !gate.admit(index) {
                         break;
                     }
+                    worker.set_calm(index >= pacing.calm_from);
                     let (path, version) = &items[index];
                     let file =
                         panic::catch_unwind(AssertUnwindSafe(|| prepare(tree, path, version)))
                             .unwrap_or_else(|_| Ready::Failed("file reader panicked".into()));
+                    worker.tick();
                     if ready.send((index, file)).is_err() {
                         break;
                     }
@@ -173,7 +199,9 @@ pub(crate) fn send_files(
 
         let mut early: HashMap<usize, Ready> = HashMap::new();
         let mut buffer = vec![0u8; CHUNK];
+        let mut worker = pacing.worker();
         for (n, (_, version)) in items.iter().enumerate() {
+            worker.set_calm(n >= pacing.calm_from);
             if n % 256 == 0 {
                 trace!("send", "file {n}/{}", items.len());
             }
@@ -189,11 +217,13 @@ pub(crate) fn send_files(
             let end = match file {
                 Ready::Whole(data) => {
                     if !data.is_empty() {
+                        worker.transfer(data.len() as u64);
                         out.lock().data(&data)?;
+                        worker.tick();
                     }
                     FileEnd::Complete
                 }
-                Ready::Open(file) => stream(file, version, &mut buffer, out)?,
+                Ready::Open(file) => stream(file, version, &mut buffer, out, &mut worker)?,
                 Ready::Failed(reason) => FileEnd::Failed(reason),
             };
             out.lock().end(&end)?;
@@ -223,6 +253,7 @@ pub(crate) fn receive_files(
     input: &mut FrameReader,
     durability: Durability,
     workers: usize,
+    pacing: Pacing<'_>,
     on_published: &(dyn Fn(usize) + Sync),
 ) -> io::Result<Vec<Outcome>> {
     let outcomes: Mutex<Vec<Outcome>> = Mutex::new(vec![None; items.len()]);
@@ -259,11 +290,14 @@ pub(crate) fn receive_files(
         for _ in 0..workers.max(1) {
             scope.spawn(|| {
                 let mut publisher = Publisher::with_max_pending(durability, max_pending);
+                let mut worker = pacing.worker();
                 loop {
                     let job = lock(&queue).recv();
                     match job {
                         Ok(Job::Small { index, data }) => {
-                            publish_small(&mut publisher, index, &data)
+                            worker.set_calm(index >= pacing.calm_from);
+                            publish_small(&mut publisher, index, &data);
+                            worker.tick();
                         }
                         Err(_) => break,
                     }
@@ -273,8 +307,10 @@ pub(crate) fn receive_files(
         }
 
         let mut large = Publisher::with_max_pending(durability, max_pending);
+        let mut worker = pacing.worker();
         let result = (|| -> io::Result<()> {
             for (index, (path, version)) in items.iter().enumerate() {
+                worker.set_calm(index >= pacing.calm_from);
                 if index % 256 == 0 {
                     trace!("recv", "file {index}/{}", items.len());
                 }
@@ -311,6 +347,11 @@ pub(crate) fn receive_files(
                             {
                                 file = Some(Err(e));
                             }
+                            // Before the next frame is read: the sender waits for us. A
+                            // large file's staging file stays open meanwhile (its own,
+                            // unnamed until published; see ADR 0023).
+                            worker.transfer(chunk.len() as u64);
+                            worker.tick();
                         }
                         Some(Frame::End(end)) => break end,
                         Some(Frame::Message) => {
@@ -351,6 +392,7 @@ pub(crate) fn receive_files(
             Ok(())
         })();
         drop(jobs);
+        drop(worker);
         record(large.flush());
         result
     })?;
@@ -415,7 +457,7 @@ mod tests {
 
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let out = SharedWriter::new(Box::new(Sink(buffer.clone())));
-        send_files(&Tree::open(src.path())?, &items, &out, 8)?;
+        send_files(&Tree::open(src.path())?, &items, &out, 8, Pacing::default())?;
         let bytes = std::mem::take(&mut *lock(&buffer));
         let mut input = FrameReader::new(Box::new(io::Cursor::new(bytes)));
         let outcomes = receive_files(
@@ -424,6 +466,7 @@ mod tests {
             &mut input,
             Durability::Fast,
             4,
+            Pacing::default(),
             &|_| {},
         )?;
 

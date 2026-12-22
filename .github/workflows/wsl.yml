@@ -1,0 +1,54 @@
+name: WSL
+# The real Windows <-> WSL suite (crates/jumelle/tests/wsl.rs, `--ignored`) on a hosted
+# Windows runner with a WSL 2 distribution. Nightly and on demand, not a PR check. The two
+# heavy cases are skipped: `file_size_boundary` moves 2 GiB each way and
+# `excessive_entry_count` creates 100 001 files; run them locally (CONTRIBUTING.md).
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DISTRO: Ubuntu-24.04
+
+jobs:
+  wsl:
+    # WSL 2 needs nested virtualization, available on windows-2022 and later images.
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The suite drives the Linux side with python3 and checks that the home folder is
+      # on ext4 (findmnt).
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          additional-packages: python3 util-linux
+      - name: Build and install the Linux peer
+        shell: pwsh
+        run: |
+          cargo peer --locked
+          cargo run --locked --release -p jumelle-cli -- install-peer -d $env:DISTRO `
+            --from target/x86_64-unknown-linux-musl/release/jumelle-peer `
+            --to '~/.local/bin/jumelle-peer'
+          $linuxHome = wsl.exe -d $env:DISTRO --exec sh -c 'printf %s "$HOME"'
+          if ($LASTEXITCODE -ne 0 -or -not $linuxHome) { throw "cannot read the WSL home" }
+          "JUMELLE_TEST_PEER=$linuxHome/.local/bin/jumelle-peer" >> $env:GITHUB_ENV
+      - name: Windows <-> WSL suite (light cases)
+        shell: pwsh
+        env:
+          JUMELLE_TEST_DISTRO: ${{ env.DISTRO }}
+        run: |
+          cargo test --locked --release -p jumelle --test wsl -- --ignored --test-threads=2 `
+            --skip file_size_boundary --skip excessive_entry_count

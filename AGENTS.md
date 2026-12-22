@@ -38,7 +38,7 @@ in `docs/adr/`.
 ```
 crates/jumelle/             library: scan, plan, transfer, publish, protocol, peer, transports
 crates/jumelle-path/        the one place where names and paths are parsed and checked
-crates/jumelle-cli/         the `jumelle` binary (sync, watch, init, install-peer, doctor)
+crates/jumelle-cli/         the `jumelle` binary (sync, run/watch, daemon, session, status, decisions...)
 crates/jumelle-bench/       benchmark harness (Windows + WSL, records a canary)
 crates/jumelle-core/       prototype: pure reconcile/planner logic for the agreed state
 crates/jumelle-proto/      prototype: framing, codec, flow control
@@ -100,9 +100,11 @@ change touches reconcile, planner, apply or state, it must come with simulation 
 - No `panic!`, `unwrap()` or `expect()` on data that comes from the peer, the disk or the
   network. Return typed errors.
 - `unsafe` only in platform modules (`jumelle::publish`, `jumelle::events::windows`,
-  `jumelle::scan::ntfs`, `jumelle::store`, the `jumelle-sparse-lab` experiment's `fsx`;
-  `jumelle-fs` and `jumelle-transport` in the prototypes), each block with a
-  `// SAFETY:` comment explaining the invariant.
+  `jumelle::scan::ntfs`, `jumelle::store`, `jumelle::status::alive`,
+  `jumelle::ipc::windows`, `jumelle::limits::os` (thread CPU time and thread priority for
+  `[limits]`, ADR 0023), the `jumelle-sparse-lab` experiment's `fsx`; `jumelle-fs` and
+  `jumelle-transport` in the prototypes), each block with a `// SAFETY:` comment
+  explaining the invariant.
 
 ### Performance
 

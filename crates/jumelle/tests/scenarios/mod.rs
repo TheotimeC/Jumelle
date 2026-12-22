@@ -487,6 +487,55 @@ assert len(glob.glob(str(p/'.jumelle/trash/**'), recursive=True))==int(sys.argv[
     Ok(())
 }
 
+/// Per-path rules, `resolve` and `approve` through real WSL (ADR 0017).
+fn decisions(t: Transport) -> io::Result<()> {
+    use jumelle::ConflictPolicy;
+    let f = Fixture::new()?;
+    let options = SyncOptions::default()
+        .state_dir(Some(f.temp.path().join("state")))
+        .conflict_rule("*.lock", ConflictPolicy::Freeze)
+        .mass_delete(2, 0.0);
+    let mut s = f.pair.connect(t, options.clone())?;
+    fs::write(f.local("app.lock"), b"agreed")?;
+    for i in 0..4 {
+        fs::write(f.local(&format!("d{i}")), b"x")?;
+    }
+    assert!(s.sync()?.is_converged());
+    fs::write(f.local("app.lock"), b"windows")?;
+    f.peer("(p/'app.lock').write_bytes(b'wsl edit')", &[])?;
+    let r = s.sync()?;
+    assert_eq!(r.conflicts, ["app.lock"], "{r:?}");
+    // Listed from the saved state, without a peer.
+    let pending = f.pair.pending_decisions(&options)?;
+    assert_eq!(pending.frozen.len(), 1);
+    assert_eq!(
+        (pending.frozen[0].windows_size, pending.frozen[0].wsl_size),
+        (7, 8)
+    );
+    let r = s.resolve("app.lock", Side::Wsl)?;
+    assert_eq!(r.resolved.len(), 1, "{r:?}");
+    assert_eq!(fs::read(f.local("app.lock"))?, b"wsl edit");
+    let mut kept = Vec::new();
+    for batch in fs::read_dir(f.local(".jumelle/conflicts"))? {
+        kept.push(fs::read(batch?.path().join("app.lock"))?);
+    }
+    assert_eq!(kept, [b"windows".to_vec()]);
+    assert!(f.pair.pending_decisions(&options)?.frozen.is_empty());
+
+    // Deletions past the limit are held, then approved by their lot id.
+    f.peer("for i in range(3): (p/f'd{i}').unlink()", &[])?;
+    let r = s.sync()?;
+    let lot = r.held_lot.expect("held");
+    let held = f.pair.pending_decisions(&options)?.held;
+    assert_eq!((held[0].id, held[0].count), (lot, 3));
+    assert!(s.approve(lot + 1).is_err());
+    let r = s.approve(lot)?;
+    assert_eq!(r.deleted_windows, 3, "{r:?}");
+    assert!(r.is_converged());
+    assert!(!f.local("d0").exists() && f.local("d3").exists());
+    Ok(())
+}
+
 macro_rules! matrix {
     ($module:ident,$transport:expr) => {
         mod $module {
@@ -530,6 +579,11 @@ macro_rules! matrix {
             #[ignore = "requires Windows and an ext4 WSL replica"]
             fn agreed_state() -> io::Result<()> {
                 edits_deletions_and_folders($transport)
+            }
+            #[test]
+            #[ignore = "requires Windows and an ext4 WSL replica"]
+            fn conflict_decisions() -> io::Result<()> {
+                decisions($transport)
             }
         }
     };
