@@ -574,8 +574,15 @@ fn prune_never_deletes_a_batch_of_the_last_24_hours_for_size() {
     let future = put_batch(&f, Bin::Trash, Duration::ZERO, 100);
     let now = SystemTime::now() - 2 * HOUR;
     let stats = f.meta.prune_trash(now, 7 * DAY, 0).unwrap();
-    assert_eq!((stats.batches, stats.bytes), (1, 100), "only the older batch");
-    assert_eq!(stats.kept_bytes, 300, "over the limit until the batches age");
+    assert_eq!(
+        (stats.batches, stats.bytes),
+        (1, 100),
+        "only the older batch"
+    );
+    assert_eq!(
+        stats.kept_bytes, 300,
+        "over the limit until the batches age"
+    );
     assert!(!exists(&f, Bin::Trash, &old));
     for batch in recent.iter().chain([&future]) {
         assert!(exists(&f, Bin::Trash, batch), "{batch}");

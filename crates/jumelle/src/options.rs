@@ -1,7 +1,14 @@
 //! User-facing configuration.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 /// One side of a folder pair. In every JSON output (`--json`, status.json,
 /// events.jsonl, conflicts.jsonl, the daemon's replies) it is `"windows"` or `"wsl"`;
@@ -260,13 +267,27 @@ pub struct SyncOptions {
     pub(crate) reset_state: bool,
     pub(crate) conflicts: ConflictPolicy,
     pub(crate) conflict_rules: Vec<(String, ConflictPolicy)>,
-    pub(crate) allow_mass_delete: bool,
+    pub(crate) allow_mass_delete: MassApproval,
     pub(crate) mass_delete_count: usize,
     pub(crate) mass_delete_fraction: f64,
     pub(crate) trash_max_age: Duration,
     pub(crate) trash_max_bytes: u64,
     pub(crate) progress: Option<ProgressFn>,
     pub(crate) lock_slot: Option<crate::lock::LockSlot>,
+}
+
+/// Which rounds may go past the mass-change guard ([`SyncOptions::allow_mass_delete`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) enum MassApproval {
+    /// None: mass changes are held for approval.
+    #[default]
+    No,
+    /// Every round run with these options (`jumelle sync`, the library's default).
+    Always,
+    /// The first full round that completes with these options or a clone of them, then
+    /// none (`jumelle run` and `watch`, ADR 0021). Shared by every clone, so a session
+    /// opened again after a lost connection sees that it was used.
+    Once(Arc<AtomicBool>),
 }
 
 /// Name of the optional exclusion file read at the root of the Windows folder.
@@ -294,7 +315,7 @@ impl Default for SyncOptions {
             reset_state: false,
             conflicts: ConflictPolicy::AlphaWins,
             conflict_rules: Vec::new(),
-            allow_mass_delete: false,
+            allow_mass_delete: MassApproval::No,
             mass_delete_count: 1000,
             mass_delete_fraction: 0.2,
             trash_max_age: Duration::from_secs(7 * 24 * 3600),
@@ -485,12 +506,51 @@ impl SyncOptions {
         self
     }
 
-    /// Approves deletions above the mass-deletion threshold for the rounds run with
-    /// these options. Default false: such deletions are held back and reported as
-    /// [`SkipReason::MassDeletion`](crate::SkipReason::MassDeletion).
+    /// Approves the changes above the mass-change threshold (deletions, and replacements
+    /// of Windows files by WSL content) for the rounds run with these options. Default
+    /// false: such changes are held back and reported as
+    /// [`SkipReason::MassDeletion`](crate::SkipReason::MassDeletion) or
+    /// [`SkipReason::MassOverwrite`](crate::SkipReason::MassOverwrite). See
+    /// [`allow_mass_delete_once`](Self::allow_mass_delete_once) for a continuous session.
     pub fn allow_mass_delete(mut self, allow: bool) -> Self {
-        self.allow_mass_delete = allow;
+        self.allow_mass_delete = if allow {
+            MassApproval::Always
+        } else {
+            MassApproval::No
+        };
         self
+    }
+
+    /// Limits an approval given with [`allow_mass_delete`](Self::allow_mass_delete) to
+    /// the first *full* round that completes with these options or any clone of them,
+    /// the sessions of later connections included: targeted rounds and every round after
+    /// it hold mass changes for [`Session::approve`](crate::Session::approve). A round or a
+    /// connection that fails before completing does not use it. What `jumelle run` and
+    /// `jumelle watch` do with `--allow-mass-delete` (ADR 0021). Without an approval,
+    /// nothing changes.
+    pub fn allow_mass_delete_once(mut self) -> Self {
+        if matches!(self.allow_mass_delete, MassApproval::Always) {
+            self.allow_mass_delete = MassApproval::Once(Arc::new(AtomicBool::new(true)));
+        }
+        self
+    }
+
+    /// Whether a round may go past the mass-change guard: a `full` round (the whole
+    /// tree, not a resolve) for an approval limited to one round.
+    pub(crate) fn mass_allowed(&self, full: bool) -> bool {
+        match &self.allow_mass_delete {
+            MassApproval::No => false,
+            MassApproval::Always => true,
+            MassApproval::Once(left) => full && left.load(Ordering::Acquire),
+        }
+    }
+
+    /// A full round completed: an approval limited to one round is used up, for every
+    /// clone of these options.
+    pub(crate) fn mass_round_done(&self) {
+        if let MassApproval::Once(left) = &self.allow_mass_delete {
+            left.store(false, Ordering::Release);
+        }
     }
 
     /// Mass-deletion threshold: a round may delete at most
@@ -558,5 +618,30 @@ impl fmt::Debug for SyncOptions {
             .field("progress", &self.progress.is_some())
             .field("keep_pair_lock", &self.lock_slot.is_some())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_for_one_round_is_shared_by_clones_and_spent_by_a_full_round() {
+        assert!(!SyncOptions::default().mass_allowed(true));
+        let always = SyncOptions::default().allow_mass_delete(true);
+        always.mass_round_done();
+        assert!(always.mass_allowed(true) && always.mass_allowed(false));
+        assert!(
+            !SyncOptions::default()
+                .allow_mass_delete_once()
+                .mass_allowed(true)
+        );
+        let once = always.allow_mass_delete_once();
+        let clone = once.clone().on_progress(|_| {});
+        assert!(once.mass_allowed(true));
+        assert!(!once.mass_allowed(false), "never for a targeted round");
+        clone.mass_round_done();
+        assert!(!once.mass_allowed(true), "spent for every clone");
+        assert!(format!("{once:?}").contains("allow_mass_delete: Once(false)"));
     }
 }

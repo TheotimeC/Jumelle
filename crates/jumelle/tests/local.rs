@@ -948,6 +948,62 @@ fn the_mass_deletion_guard_holds_deletions_until_approved() -> io::Result<()> {
     Ok(())
 }
 
+/// `--allow-mass-delete` on `jumelle run` and `watch` (ADR 0021): the approval covers the
+/// first full round that completes, in whichever session (every connection's options are
+/// clones); a round that fails first does not use it; later rounds, in the same session or
+/// after a reconnection, hold mass changes for `jumelle approve`.
+#[test]
+fn an_approval_for_one_round_covers_the_first_full_round_that_completes() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let base = SyncOptions::default()
+        .state_dir(Some(state))
+        .mass_delete(2, 0.0);
+    for i in 0..12 {
+        p.write(Side::Windows, &format!("f{i:02}"), b"x");
+    }
+    p.sync(base.clone())?;
+    let once = base.allow_mass_delete(true).allow_mass_delete_once();
+    let rm = |range: std::ops::Range<usize>| {
+        for i in range {
+            fs::remove_file(p.path(Side::Wsl, &format!("f{i:02}"))).unwrap();
+        }
+    };
+    let held = |r: &SyncReport| {
+        r.skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::MassDeletion)
+            .count()
+    };
+    rm(0..3);
+    // A round that fails before completing (the WSL tree identity is not the agreed one,
+    // I7) does not use the approval.
+    let id = p.path(Side::Wsl, ".jumelle/id");
+    let wsl_id = fs::read(&id)?;
+    fs::copy(p.path(Side::Windows, ".jumelle/id"), &id)?;
+    p.sync(once.clone()).expect_err("another tree identity");
+    fs::write(&id, wsl_id)?;
+    // The next connection's first full round applies the deletions.
+    let mut c = p.connect(once.clone())?;
+    let r = c.sync()?;
+    assert_eq!((r.deleted_windows, held(&r)), (3, 0), "{r:?}");
+    // Later rounds of the same session hold them...
+    rm(3..6);
+    let r = c.sync()?;
+    assert_eq!((r.deleted_windows, held(&r)), (0, 3), "{r:?}");
+    let lot = r.held_lot.expect("a held lot");
+    drop(c);
+    // ... and so does the first round of a later connection.
+    let r = p.sync(once.clone())?;
+    assert_eq!((r.deleted_windows, held(&r)), (0, 3), "{r:?}");
+    assert_eq!(r.held_lot, Some(lot));
+    // A plain approval for every round (one-shot `jumelle sync`) is unchanged.
+    let r = p.sync(once.allow_mass_delete(true))?;
+    assert_eq!((r.deleted_windows, held(&r)), (3, 0), "{r:?}");
+    assert_eq!(listing(&p.local).len(), 6);
+    Ok(())
+}
+
 #[test]
 fn per_path_rules_freeze_and_resolve_across_sessions() -> io::Result<()> {
     let p = Pair::new();

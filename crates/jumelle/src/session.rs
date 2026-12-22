@@ -427,7 +427,12 @@ impl Session {
             ));
         }
         self.refused = None;
+        let full = scope.is_none() && special.resolve.is_none();
         let result = self.round(scope, special);
+        if full && result.is_ok() {
+            // `--allow-mass-delete` on `jumelle run` covers one full round (ADR 0021).
+            self.options.mass_round_done();
+        }
         // Cached folder handles would keep the user from renaming or deleting those
         // folders on Windows until the next round.
         self.tree.reset();
@@ -931,7 +936,7 @@ impl Session {
                 count: options.mass_delete_count,
                 fraction: options.mass_delete_fraction,
             },
-            allow_mass_delete: options.allow_mass_delete,
+            allow_mass_delete: options.mass_allowed(scope.is_none() && only.is_none()),
             approved: approved.as_ref(),
             pinned: pinned.as_ref(),
         };
