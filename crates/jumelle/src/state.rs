@@ -417,13 +417,22 @@ fn temp_file(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// How far above the numbers the journal and snapshot show the next lot id starts when
+/// the decisions file is damaged (ADR 0021). The decisions file is what keeps held-lot
+/// ids from being issued again when the journal loses records; if both lose them (the
+/// journal's tail cut and the decisions file damaged, with no round recorded between),
+/// only this gap does: a journal compacted past max(1 MiB, snapshot size) never holds
+/// anywhere near 2^32 records since its snapshot.
+pub(crate) const DAMAGED_DECISIONS_GAP: u64 = 1 << 32;
+
 /// Reads the decisions file of a pair. A missing or damaged file reads as nothing
-/// waiting; a newer format is an error.
-pub(crate) fn read_decisions(disk: &mut impl Disk) -> io::Result<Decisions> {
+/// waiting, the second also as `true` (damaged); a newer format is an error.
+pub(crate) fn read_decisions(disk: &mut impl Disk) -> io::Result<(Decisions, bool)> {
     match disk.read_decisions()? {
-        None => Ok(Decisions::default()),
+        None => Ok((Decisions::default(), false)),
         Some(bytes) => match Decisions::decode(&bytes) {
-            Ok(found) => Ok(found.unwrap_or_default()),
+            Ok(Some(found)) => Ok((found, false)),
+            Ok(None) => Ok((Decisions::default(), true)),
             Err(n) => Err(newer(disk, "decisions file", n)),
         },
     }
@@ -692,23 +701,29 @@ impl<D: Disk> StateStore<D> {
     /// names below the next sequence number, even if the journal lost the records that
     /// numbered them. With `has_state` false (no agreed state: a first sync, a reset or
     /// a damaged snapshot), nothing it held or froze applies any more: only its lot
-    /// numbering is kept. Also returns whether the file must be rewritten.
+    /// numbering is kept. A damaged file (it names no lot id any more) makes the next
+    /// number start [`DAMAGED_DECISIONS_GAP`] above what the journal shows, kept in the
+    /// rewritten file. Also returns whether the file must be rewritten.
     pub(crate) fn load_decisions(&mut self, has_state: bool) -> io::Result<(Decisions, bool)> {
-        let found = match read_decisions(&mut self.disk) {
+        let (mut found, damaged) = match read_decisions(&mut self.disk) {
             Ok(found) => found,
             // Starting over (like `open_fresh`): a newer file is replaced, not misread.
             Err(_) if !has_state => return Ok((Decisions::default(), true)),
             Err(e) => return Err(e),
         };
+        if damaged {
+            self.raise_next_seq(self.next_seq.saturating_add(DAMAGED_DECISIONS_GAP));
+            found.last_lot = self.next_seq - 1;
+        }
         self.raise_next_seq(found.last_lot.saturating_add(1));
         if has_state {
-            return Ok((found, false));
+            return Ok((found, damaged));
         }
         let kept = Decisions {
             last_lot: found.last_lot,
             ..Decisions::default()
         };
-        let dirty = kept != found;
+        let dirty = damaged || kept != found;
         Ok((kept, dirty))
     }
 
@@ -1927,5 +1942,52 @@ mod tests {
         // Without agreed state, only the numbering is kept.
         let (kept, _) = third.load_decisions(false).unwrap();
         assert_eq!(kept.last_lot, 40);
+    }
+
+    /// Regression (reconcile sim seed 1026484): the journal loses the record of held lot
+    /// 40 (an outside truncation), and before any round writes again the decisions file
+    /// is damaged too. Neither file names 40 any more: the next numbers start far above
+    /// what the journal shows, and the rewritten decisions file keeps that floor.
+    #[test]
+    fn lot_ids_start_far_above_the_journal_when_the_decisions_file_is_damaged() {
+        let (mut store, lots) = journaled();
+        let decisions = Decisions {
+            last_lot: 40,
+            ..Decisions::default()
+        };
+        store.save_decisions(&decisions).unwrap();
+        let mut disk = store.into_disk();
+        disk.journal = Some(journal::header(&snapshot_id(disk.snapshot.as_deref())).to_vec());
+        let bytes = disk.decisions.as_mut().unwrap();
+        bytes[20] ^= 1;
+        for has_state in [true, false] {
+            let (mut again, loaded) = reopen(&disk);
+            assert_eq!(loaded.saved, Some(sample()));
+            let shown = again.next_seq();
+            assert!(shown <= *lots.last().unwrap() + 1);
+            let (found, dirty) = again.load_decisions(has_state).unwrap();
+            assert!(dirty, "the floor must be written down");
+            assert!(found.held.is_none() && found.frozen.is_empty());
+            assert_eq!(again.next_seq(), shown + DAMAGED_DECISIONS_GAP);
+            assert_eq!(found.last_lot, again.next_seq() - 1);
+            // Written back, the floor holds even if the journal is then lost again.
+            again.save_decisions(&found).unwrap();
+            let mut lost = again.into_disk();
+            lost.journal = Some(journal::header(&snapshot_id(lost.snapshot.as_deref())).to_vec());
+            let (mut third, _) = reopen(&lost);
+            let (kept, dirty) = third.load_decisions(true).unwrap();
+            assert!(!dirty);
+            assert_eq!(third.next_seq(), kept.last_lot + 1);
+            assert!(third.next_seq() > 40 + DAMAGED_DECISIONS_GAP / 2);
+        }
+        // A missing file is not damage: no gap.
+        disk.decisions = None;
+        let (mut again, _) = reopen(&disk);
+        let shown = again.next_seq();
+        assert_eq!(
+            again.load_decisions(true).unwrap(),
+            (Decisions::default(), false)
+        );
+        assert_eq!(again.next_seq(), shown);
     }
 }
