@@ -104,6 +104,14 @@ impl EventLog {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // A rotation that stopped halfway (a reader held a rotated file) left the lines of
+        // the previous current file in `.0`: put them in their place now.
+        if self.options.keep > 0
+            && rotated(&self.path, 0).exists()
+            && let Err(e) = self.shift()
+        {
+            trace!("status", "{} not rotated: {e}", self.path.display());
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -135,14 +143,25 @@ impl EventLog {
         if !aside.exists() {
             rename_retrying(&self.path, &aside)?;
         }
-        remove_if_present(&rotated(&self.path, keep))?;
-        for n in (1..keep).rev() {
-            let from = rotated(&self.path, n);
-            if from.exists() {
-                rename_retrying(&from, &rotated(&self.path, n + 1))?;
+        self.shift()
+    }
+
+    /// Moves `.0` to `.1`, shifting older files up to the first missing one (a rotation
+    /// that stopped halfway leaves a gap: nothing need be deleted to fill it); the oldest,
+    /// `.keep`, is deleted only when there is no gap.
+    fn shift(&self) -> io::Result<()> {
+        let keep = self.options.keep;
+        let top = match (1..=keep).find(|&n| !rotated(&self.path, n).exists()) {
+            Some(gap) => gap,
+            None => {
+                remove_if_present(&rotated(&self.path, keep))?;
+                keep
             }
+        };
+        for n in (1..top).rev() {
+            rename_retrying(&rotated(&self.path, n), &rotated(&self.path, n + 1))?;
         }
-        rename_retrying(&aside, &rotated(&self.path, 1))
+        rename_retrying(&rotated(&self.path, 0), &rotated(&self.path, 1))
     }
 }
 
@@ -334,6 +353,41 @@ mod tests {
         assert_eq!(all.last(), Some(&(n as u64)));
         assert!(all.windows(2).all(|w| w[1] == w[0] + 1), "{all:?}");
         assert!(!rotated(&path, 0).exists());
+    }
+
+    fn lines(path: &Path, numbers: std::ops::Range<usize>) {
+        let bytes: Vec<u8> = numbers.flat_map(|n| line(n, 10)).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_rotation_that_stopped_halfway_is_finished_on_open_without_losing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.events.jsonl");
+        // Stopped after `.2` moved to `.3`, before `.1` moved to `.2`: a gap at `.2`.
+        lines(&rotated(&path, 3), 0..10);
+        lines(&rotated(&path, 1), 20..30);
+        lines(&rotated(&path, 0), 30..40);
+        lines(&path, 40..50);
+        let mut log = EventLog::new(path.clone(), EventLogOptions::new(1 << 20, 3));
+        log.append(&[line(50, 10)]).unwrap();
+        drop(log);
+        assert!(!rotated(&path, 0).exists());
+        assert_eq!(numbers(&rotated(&path, 3)), (0..10).collect::<Vec<u64>>());
+        assert_eq!(numbers(&rotated(&path, 2)), (20..30).collect::<Vec<u64>>());
+        assert_eq!(numbers(&rotated(&path, 1)), (30..40).collect::<Vec<u64>>());
+        assert_eq!(numbers(&path), (40..51).collect::<Vec<u64>>());
+
+        // Without a gap the oldest goes, as in any rotation.
+        lines(&rotated(&path, 2), 20..30);
+        lines(&rotated(&path, 0), 51..52);
+        let mut log = EventLog::new(path.clone(), EventLogOptions::new(1 << 20, 3));
+        log.append(&[line(52, 10)]).unwrap();
+        drop(log);
+        assert!(!rotated(&path, 0).exists());
+        assert_eq!(numbers(&rotated(&path, 3)), (20..30).collect::<Vec<u64>>());
+        assert_eq!(numbers(&rotated(&path, 2)), (30..40).collect::<Vec<u64>>());
+        assert_eq!(numbers(&rotated(&path, 1)), [51]);
     }
 
     #[test]
