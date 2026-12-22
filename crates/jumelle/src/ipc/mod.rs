@@ -82,7 +82,7 @@ mod windows;
 use windows as sys;
 
 pub use protocol::{
-    DEFAULT_TIMEOUT_MS, ExitClass, IPC_PROTOCOL, Keep, MAX_CONFIG_PATH, MAX_FRAME,
+    DEFAULT_TIMEOUT_MS, ExitClass, IPC_PROTOCOL, Keep, KeptKey, MAX_CONFIG_PATH, MAX_FRAME,
     MAX_REQUEST_PATH, MAX_SESSION_NAME, MAX_TIMEOUT_MS, Mode, Pong, Reply, ReplyKind, Request,
 };
 

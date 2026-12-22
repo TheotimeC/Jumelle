@@ -20,7 +20,8 @@
 //! per five seconds).
 
 use crate::{
-    Direction, Mode, Session, Side, SkipReason, Skipped, SyncReport,
+    Direction, Mode, Preserved, PreservedId, RestoreOutcome, Session, Side, SkipReason, Skipped,
+    SyncReport,
     events::EventSource,
     protocol::WatchStatus,
     scan::matcher,
@@ -505,6 +506,10 @@ impl From<CommandError> for io::Error {
 
 type Reply = Sender<Result<SyncReport, CommandError>>;
 
+/// Something to do with the session between two rounds. It answers its caller itself; an
+/// error is one that broke the session.
+type Task = Box<dyn FnOnce(&mut Session) -> io::Result<()> + Send>;
+
 /// Drives a session run by [`run`]: its mode, explicit commands, and stopping with or
 /// without a final round. Cheap to clone and usable from any thread; the same handle
 /// serves `jumelle run` (Ctrl+C) and the daemon (IPC requests).
@@ -555,13 +560,23 @@ impl Control {
     /// Runs `command` on the session's thread and waits for its report, at most
     /// `timeout`.
     pub fn request(&self, command: Command, timeout: Duration) -> Result<SyncReport, CommandError> {
+        let (tx, rx) = mpsc::channel();
+        self.ask(|deadline| Msg::Command(command, tx, deadline), &rx, timeout)
+    }
+
+    /// Sends a message that is answered on `rx`, and waits for the answer.
+    fn ask<T>(
+        &self,
+        message: impl FnOnce(Option<Instant>) -> Msg,
+        rx: &mpsc::Receiver<Result<T, CommandError>>,
+        timeout: Duration,
+    ) -> Result<T, CommandError> {
         if self.stop.is_stopped() {
             return Err(CommandError::Stopped);
         }
-        let (tx, rx) = mpsc::channel();
         // Past it the caller has given up: a command still queued then is not run.
         let deadline = Instant::now().checked_add(timeout);
-        if self.stop.send(Msg::Command(command, tx, deadline)).is_err() {
+        if self.stop.send(message(deadline)).is_err() {
             return Err(CommandError::Offline);
         }
         match rx.recv_timeout(timeout) {
@@ -573,6 +588,49 @@ impl Control {
             }
             Err(RecvTimeoutError::Disconnected) => Err(CommandError::Offline),
         }
+    }
+
+    /// [`Session::preserved`] on the session's thread, between two rounds.
+    pub fn preserved(
+        &self,
+        side: Option<Side>,
+        prefix: Option<String>,
+        timeout: Duration,
+    ) -> Result<Vec<Preserved>, CommandError> {
+        self.between_rounds(timeout, move |s| s.preserved(side, prefix.as_deref()))
+    }
+
+    /// [`Session::restore`] on the session's thread, between two rounds. The change it
+    /// makes is then synced like any other.
+    pub fn restore(
+        &self,
+        side: Side,
+        id: PreservedId,
+        to: Option<String>,
+        timeout: Duration,
+    ) -> Result<RestoreOutcome, CommandError> {
+        self.between_rounds(timeout, move |s| s.restore(side, &id, to.as_deref()))
+    }
+
+    /// Runs `body` on the session's thread, between two rounds, with the same waits and
+    /// refusals as [`request`](Self::request).
+    fn between_rounds<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        body: impl FnOnce(&mut Session) -> io::Result<T> + Send + 'static,
+    ) -> Result<T, CommandError> {
+        let (tx, rx) = mpsc::channel();
+        let task: Task = Box::new(move |session| {
+            let result = body(session);
+            // Only an error that broke the session ends the connection.
+            let broken = match &result {
+                Err(e) if session.is_broken() => Err(io::Error::new(e.kind(), e.to_string())),
+                _ => Ok(()),
+            };
+            let _ = tx.send(result.map_err(CommandError::Failed));
+            broken
+        });
+        self.ask(|deadline| Msg::Task(task, deadline), &rx, timeout)
     }
 
     /// Stops without a last round; [`run`] returns `Ok(None)`.
@@ -607,6 +665,9 @@ enum Msg {
     Failed(io::Error),
     /// A [`Control`] command, and when its caller stops waiting.
     Command(Command, Reply, Option<Instant>),
+    /// The same for a [`Task`]. Dropped unanswered, it tells its caller the session is
+    /// offline.
+    Task(Task, Option<Instant>),
     /// The mode changed; this was the previous one.
     Mode(Mode),
     Stop,
@@ -617,6 +678,7 @@ enum Action {
     Targeted(RoundCause),
     Degrade(String),
     Command(Command, Reply, Option<Instant>),
+    Task(Task, Option<Instant>),
     Stop,
     Fail(io::Error),
     Wait(Option<Instant>),
@@ -945,6 +1007,7 @@ impl Run<'_> {
             Msg::Command(command, reply, deadline) => {
                 return Some(Action::Command(command, reply, deadline));
             }
+            Msg::Task(task, deadline) => return Some(Action::Task(task, deadline)),
             Msg::Mode(previous) => {
                 let now = self.stop.mode().unwrap_or(previous);
                 // Queued changes may now apply: look everywhere, not only at hints.
@@ -1369,6 +1432,12 @@ fn serve(
                 // Its caller gave up waiting (a long round ran first): running it now
                 // would surprise whoever retries, and timed-out commands would pile up.
                 let _ = reply.send(Err(CommandError::TimedOut));
+                continue;
+            }
+            Action::Task(_, Some(deadline)) if Instant::now() >= deadline => continue,
+            Action::Task(task, _) => {
+                task(session)?;
+                run.absorb(&session.take_hints());
                 continue;
             }
             Action::Command(command, reply, _) => {

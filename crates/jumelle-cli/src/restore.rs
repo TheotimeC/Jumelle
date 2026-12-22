@@ -1,10 +1,20 @@
 //! `jumelle restore`: list the versions kept in `.jumelle/trash` and `.jumelle/conflicts`
-//! on both sides, and put one back (ADR 0013).
+//! on both sides, and put one back (ADR 0013). Through the daemon when it runs the pair,
+//! which goes on syncing (ADR 0026); here otherwise.
 
-use crate::config::{self, SyncArgs, TransportArg};
+use crate::{
+    config,
+    daemon::{self, KeptBody, RestoredBody},
+    decide::PairArgs,
+    route::{self, Route},
+};
 use clap::{Args, ValueEnum};
-use jumelle::{Preserved, PreservedId, RestoreOutcome, Session, Side, human_bytes, printable};
-use std::{io, path::PathBuf};
+use jumelle::{
+    Direction, Mode, Preserved, PreservedId, RestoreOutcome, Session, Side, human_bytes,
+    ipc::{self, KeptKey, Request},
+    printable,
+};
+use std::io;
 
 #[derive(Args)]
 pub struct RestoreArgs {
@@ -22,27 +32,8 @@ pub struct RestoreArgs {
     /// Restore to this path (inside the same folder) instead of the original one.
     #[arg(long, value_name = "NEW-PATH")]
     to: Option<String>,
-    /// Windows folder (overrides `windows` in the config).
-    #[arg(long, value_name = "PATH")]
-    windows: Option<PathBuf>,
-    /// Linux folder: absolute or ~/... (overrides `linux`).
-    #[arg(long, visible_alias = "wsl", value_name = "PATH")]
-    linux: Option<String>,
-    /// Config file (default: ./jumelle.toml if it exists).
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    /// WSL distribution (default: the WSL default distribution).
-    #[arg(short, long)]
-    distro: Option<String>,
-    /// Linux path of jumelle-peer [default: ~/.local/bin/jumelle-peer].
-    #[arg(long)]
-    peer: Option<String>,
-    /// Transport between Windows and WSL.
-    #[arg(long, value_enum)]
-    transport: Option<TransportArg>,
-    /// Print the list or the result as JSON.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    pair: PairArgs,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -60,26 +51,133 @@ impl From<SideArg> for Side {
     }
 }
 
+/// Where the kept versions are reached.
+pub(crate) enum Kept {
+    /// A session of our own, which holds the pair lock like a sync: the list matches what a
+    /// sync would see.
+    Here(Box<Session>),
+    /// The daemon's session of this name, between two of its rounds.
+    Daemon(ipc::Client, String),
+}
+
+impl Kept {
+    fn open(pair: &PairArgs) -> io::Result<Self> {
+        let route = route::route(
+            pair.session.as_deref(),
+            || pair.resolve(),
+            daemon::FINAL_FLUSH_WAIT,
+        )?;
+        Ok(match route {
+            Route::Daemon(client, name) => Self::Daemon(client, name),
+            Route::Local(r) => {
+                let session = (r.pair.connect(r.transport, r.options.clone()))
+                    .map_err(|e| route::busy_here("restore", e))?;
+                Self::Here(Box::new(session))
+            }
+        })
+    }
+
+    pub(crate) fn list(
+        &mut self,
+        side: Option<Side>,
+        path: Option<&str>,
+    ) -> io::Result<Vec<Preserved>> {
+        let (client, name) = match self {
+            Self::Here(session) => return session.preserved(side, path),
+            Self::Daemon(client, name) => (client, name),
+        };
+        // `src/` and an empty path are fine on a command line.
+        let path = path
+            .map(|p| p.trim_matches(['/', '\\']))
+            .filter(|p| !p.is_empty());
+        let mut all: Vec<Preserved> = Vec::new();
+        loop {
+            let after = all.last().map(|p| KeptKey {
+                side: p.side,
+                id: p.id.to_string(),
+            });
+            let request = Request::Kept {
+                session: Some(name.clone()),
+                side,
+                path: path.map(str::to_owned),
+                after,
+            };
+            let reply = daemon::request(client, &request)?;
+            route::failure(&reply)?;
+            let body: KeptBody = reply.body_as().map_err(unreadable)?;
+            let more = body.more && !body.versions.is_empty();
+            for v in body.versions {
+                let id = PreservedId::parse(&v.id)
+                    .ok_or_else(|| unreadable(format!("not a kept version: {}", v.id)))?;
+                all.push(Preserved {
+                    side: v.side,
+                    id,
+                    size: v.size,
+                });
+            }
+            if !more {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// Also the mode of the running session, which decides whether the file is copied to
+    /// the other side now.
+    pub(crate) fn restore(
+        &mut self,
+        side: Side,
+        id: &PreservedId,
+        to: &str,
+    ) -> io::Result<(RestoreOutcome, Option<Mode>)> {
+        let (client, name) = match self {
+            Self::Here(session) => {
+                let outcome = session.restore(side, id, Some(to)).map_err(advise)?;
+                return Ok((outcome, None));
+            }
+            Self::Daemon(client, name) => (client, name),
+        };
+        let request = Request::Restore {
+            session: Some(name.clone()),
+            side,
+            id: id.to_string(),
+            to: Some(to.to_owned()),
+        };
+        let reply = daemon::request(client, &request)?;
+        route::failure(&reply)?;
+        let body: RestoredBody = reply.body_as().map_err(unreadable)?;
+        let outcome = if body.restored {
+            RestoreOutcome::Restored { bytes: body.bytes }
+        } else {
+            RestoreOutcome::AlreadyThere
+        };
+        Ok((outcome, Some(body.mode)))
+    }
+}
+
+fn unreadable(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("daemon: {}", printable(&e.to_string())))
+}
+
+/// A refused restore, with what to do about it.
+pub(crate) fn advise(e: io::Error) -> io::Error {
+    if e.kind() != io::ErrorKind::AlreadyExists {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!("{e}. Restore it elsewhere with --to NEW-PATH, or move the existing file first"),
+    )
+}
+
 pub fn run(args: &RestoreArgs) -> io::Result<u8> {
-    let sync = SyncArgs {
-        windows: args.windows.clone(),
-        wsl: args.linux.clone(),
-        config: args.config.clone(),
-        distro: args.distro.clone(),
-        peer: args.peer.clone(),
-        transport: args.transport,
-        ..SyncArgs::default()
-    };
-    let r = config::resolve(&sync)?;
+    let json = args.pair.json;
     let side = args.side.map(Side::from);
     if args.list {
         if args.to.is_some() {
             return Err(input("--to only applies when restoring, not with --list"));
         }
-        // Holds the pair lock like a sync: the list matches what a sync would see.
-        let mut session = r.pair.connect(r.transport, r.options.clone())?;
-        let list = session.preserved(side, args.target.as_deref())?;
-        print_list(&list, args.json);
+        let list = Kept::open(&args.pair)?.list(side, args.target.as_deref())?;
+        print_list(&list, json);
         return Ok(0);
     }
     let Some(target) = args.target.as_deref() else {
@@ -87,27 +185,37 @@ pub fn run(args: &RestoreArgs) -> io::Result<u8> {
             "what to restore? Give an ID or a path (see `jumelle restore --list`)",
         ));
     };
-    let mut session = r.pair.connect(r.transport, r.options.clone())?;
-    let (side, id) = choose(&mut session, side, target)?;
+    let mut kept = Kept::open(&args.pair)?;
+    let (side, id) = choose(&mut kept, side, target).map_err(|e| below_root(&args.pair, e))?;
     let to = args.to.clone().unwrap_or_else(|| id.path.clone());
-    match session.restore(side, &id, Some(&to)) {
-        Ok(outcome) => {
-            print_restored(side, &id, &to, outcome, args.json);
-            Ok(0)
+    let (outcome, mode) = kept.restore(side, &id, &to)?;
+    print_restored(side, &id, &to, outcome, mode, json);
+    Ok(0)
+}
+
+/// Says where paths start to a user who looks for one from a folder inside the synced one.
+fn below_root(pair: &PairArgs, e: io::Error) -> io::Error {
+    let root = match (e.kind(), pair.resolve(), std::env::current_dir()) {
+        (io::ErrorKind::NotFound, Ok(r), Ok(here))
+            if config::same_or_inside(&here, &r.pair.windows_root)
+                && !config::same_or_inside(&r.pair.windows_root, &here) =>
+        {
+            r.pair.windows_root
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
-            e.kind(),
-            format!(
-                "{e}. Restore it elsewhere with --to NEW-PATH, or move the existing file first"
-            ),
-        )),
-        Err(e) => Err(e),
-    }
+        _ => return e,
+    };
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{e}. Paths start from the synced folder, {}",
+            printable(&root.display().to_string())
+        ),
+    )
 }
 
 /// The side and version `target` names: an ID, or a path (its newest kept version).
-fn choose(
-    session: &mut Session,
+pub(crate) fn choose(
+    kept: &mut Kept,
     side: Option<Side>,
     target: &str,
 ) -> io::Result<(Side, PreservedId)> {
@@ -116,8 +224,8 @@ fn choose(
         None => (target.trim_matches('/').replace('\\', "/"), None),
     };
     // Versions of exactly that path, newest first.
-    let found: Vec<Preserved> = session
-        .preserved(side, Some(&path))?
+    let found: Vec<Preserved> = kept
+        .list(side, Some(&path))?
         .into_iter()
         .filter(|p| p.id.path == path && id.as_ref().is_none_or(|id| *id == p.id))
         .collect();
@@ -222,7 +330,33 @@ fn print_list(list: &[Preserved], json: bool) {
     );
 }
 
-fn print_restored(side: Side, id: &PreservedId, to: &str, outcome: RestoreOutcome, json: bool) {
+/// How a file restored on `side` reaches the other one; `mode`: of the session that runs.
+fn next(side: Side, mode: Option<Mode>) -> String {
+    let other = other(side);
+    let Some(mode) = mode else {
+        return format!("the next sync copies it to {other}");
+    };
+    let applies = match mode.direction() {
+        Direction::Both => true,
+        Direction::ToWsl => other == Side::Wsl,
+        Direction::ToWindows => other == Side::Windows,
+        Direction::Neither => false,
+    };
+    if applies {
+        format!("the running session copies it to {other} now")
+    } else {
+        format!("it reaches {other} once the session's mode ({mode}) allows it")
+    }
+}
+
+fn print_restored(
+    side: Side,
+    id: &PreservedId,
+    to: &str,
+    outcome: RestoreOutcome,
+    mode: Option<Mode>,
+    json: bool,
+) {
     if json {
         let (restored, bytes) = match outcome {
             RestoreOutcome::Restored { bytes } => (true, bytes),
@@ -243,11 +377,11 @@ fn print_restored(side: Side, id: &PreservedId, to: &str, outcome: RestoreOutcom
     }
     match outcome {
         RestoreOutcome::Restored { bytes } => println!(
-            "restored {} in the {side} folder from {} ({}); the next sync copies it to {}",
+            "restored {} in the {side} folder from {} ({}); {}",
             printable(to),
             printable(&id.to_string()),
             human_bytes(bytes),
-            other(side)
+            next(side, mode)
         ),
         RestoreOutcome::AlreadyThere => println!(
             "{} in the {side} folder already holds that version: nothing to do",

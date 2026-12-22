@@ -1071,3 +1071,123 @@ fn an_emptied_folder_in_the_daemon_comes_back_with_a_take_over_and_reset_state()
     });
     host.stop_all();
 }
+
+/// `jumelle restore` on a session the daemon runs: the same choice and refusals as here.
+#[test]
+fn a_kept_version_is_listed_and_restored_through_the_daemon() {
+    use crate::restore::{Kept, choose};
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let host = world.host(connector(&world.state));
+    host.load().unwrap();
+    running(&host, "a");
+    let served = Served::start(&host);
+    let mut client = served.client();
+    let (windows, wsl) = (world.windows("a"), world.wsl("a"));
+    let sync = |client: &mut ipc::Client| {
+        let reply = client.request(&flush("a")).unwrap();
+        assert_eq!(reply.exit, ExitClass::Converged, "{reply}");
+    };
+
+    fs::create_dir(wsl.join("src")).unwrap();
+    for text in ["one", "two", "three"] {
+        fs::write(wsl.join("src/x"), text).unwrap();
+        sync(&mut client);
+    }
+    fs::write(wsl.join("y"), "y").unwrap();
+    sync(&mut client);
+    fs::remove_file(wsl.join("y")).unwrap();
+    sync(&mut client);
+
+    let mut kept = Kept::Daemon(client, "a".into());
+    assert_eq!(kept.list(None, None).unwrap().len(), 3);
+    assert_eq!(kept.list(Some(Side::Wsl), None).unwrap().len(), 0);
+    // As typed at a prompt.
+    assert_eq!(kept.list(None, Some("src\\")).unwrap().len(), 2);
+
+    let none = choose(&mut kept, None, "nope").unwrap_err();
+    assert_eq!(none.kind(), io::ErrorKind::NotFound, "{none}");
+    let (side, id) = choose(&mut kept, None, "src/x").unwrap();
+    assert_eq!(side, Side::Windows);
+    let taken = kept.restore(side, &id, "src/x").unwrap_err();
+    assert!(taken.to_string().contains("--to NEW-PATH"), "{taken}");
+    assert_eq!(fs::read(windows.join("src/x")).unwrap(), b"three");
+
+    let (side, id) = choose(&mut kept, None, "y").unwrap();
+    let done = kept.restore(side, &id, "y").unwrap();
+    assert_eq!(
+        done,
+        (RestoreOutcome::Restored { bytes: 1 }, Some(Mode::TwoWay))
+    );
+    until("the restored file in WSL", || {
+        fs::read(wsl.join("y")).is_ok_and(|d| d == b"y")
+    });
+    let again = kept.restore(side, &id, "y").unwrap();
+    assert_eq!(again.0, RestoreOutcome::AlreadyThere);
+
+    // What is not an id is refused before it reaches the session.
+    let Kept::Daemon(mut client, _) = kept else {
+        unreachable!()
+    };
+    for id in ["src/x", "trash/../../x", "trash/20261214T101500Z-3f2a/../x"] {
+        let reply = client
+            .request(&Request::Restore {
+                session: Some("a".into()),
+                side: Side::Windows,
+                id: id.into(),
+                to: None,
+            })
+            .unwrap();
+        assert_eq!(reply.kind, ReplyKind::InvalidRequest, "{id}: {reply}");
+    }
+    client.request(&Request::Stop).unwrap();
+    served.join();
+    assert!(world.log().contains("restored on Windows"));
+}
+
+/// More kept versions than a reply holds come in pages, each one once and in order.
+#[test]
+fn kept_versions_come_in_pages() {
+    let version = |i: usize| Preserved {
+        side: if i.is_multiple_of(3) {
+            Side::Wsl
+        } else {
+            Side::Windows
+        },
+        id: PreservedId::parse(&format!(
+            "{}/20261214T10{:02}00Z-3f2a/dir/file {}",
+            if i.is_multiple_of(2) {
+                "trash"
+            } else {
+                "conflicts"
+            },
+            i % 7,
+            i / 4
+        ))
+        .unwrap(),
+        size: i as u64,
+    };
+    let mut all: Vec<Preserved> = (0..200).map(version).collect();
+    all.sort_by(Preserved::listing_order);
+    all.dedup_by(|a, b| a.listing_order(b).is_eq());
+    // Down to a budget that no version fits in.
+    for budget in [1, 500, 1 << 20] {
+        let (mut got, mut pages) = (Vec::<Preserved>::new(), 0);
+        loop {
+            let (page, more) = kept_page(all.clone(), got.last(), budget);
+            pages += 1;
+            assert!(!page.is_empty());
+            got.extend(page.into_iter().map(|v| Preserved {
+                side: v.side,
+                id: PreservedId::parse(&v.id).unwrap(),
+                size: v.size,
+            }));
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(got, all);
+        assert_eq!(pages == 1, budget == 1 << 20, "{budget}: {pages}");
+    }
+}

@@ -279,6 +279,41 @@ fn up_edits_down_against_real_wsl() {
             && !app.join("from-wsl.txt").exists()
     });
 
+    // Both kept versions come back while the session runs, from the project's folder and
+    // with nothing to name; what is restored reaches the other side by itself.
+    let list = env.run(&["restore", "--list", "--json"]).expect(0).json();
+    assert_eq!(list.as_array().map(Vec::len), Some(2), "{list}");
+    let v = env.run(&["restore", "from-wsl.txt", "--json"]).expect(0);
+    assert_eq!(v.json()["restored"].as_bool(), Some(true));
+    let out = env.run(&["restore", "src/main.rs"]).expect(2);
+    assert!(out.stderr.contains("--to NEW-PATH"), "{}", out.stderr);
+    let args = ["restore", "src/main.rs", "--to", "src/old.rs"];
+    let out = env.run_in(&app.join("src"), &args).expect(0);
+    assert!(out.stdout.contains("running session"), "{}", out.stdout);
+    let out = env
+        .run_in(&app.join("src"), &["restore", "main.rs"])
+        .expect(2);
+    assert!(out.stderr.contains("Paths start from"), "{}", out.stderr);
+    until("the restored files in WSL", || {
+        let files = wsl(&format!(
+            "cd '{linux}' && cat from-wsl.txt src/old.rs 2>&1; true"
+        ));
+        files == "wslfn main() {}"
+    });
+    assert_eq!(wsl(&format!("cat '{linux}/src/main.rs'")), "agent");
+    // The other commands find the project's session the same way.
+    env.run(&["status"]).expect(0);
+    env.run(&["conflicts"]).expect(0);
+    env.run(&["flush"]).expect(0);
+    env.run(&["restore", "--list", "--session", "app"])
+        .expect(0);
+    std::fs::remove_file(app.join("from-wsl.txt")).unwrap();
+    std::fs::remove_file(app.join("src").join("old.rs")).unwrap();
+    until("the restored files gone again in WSL", || {
+        let script = format!("cd '{linux}' && ls from-wsl.txt src/old.rs 2>/dev/null; true");
+        wsl(&script).is_empty()
+    });
+
     // A folder inside it is synced already; another command of the same folder says so.
     let out = env.run_in(&app.join("src"), &["up"]).expect(2);
     assert!(

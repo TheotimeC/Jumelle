@@ -3,6 +3,25 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
+## [Unreleased]
+
+### Changed
+
+- **`jumelle restore` works while the project syncs** (ADR 0026). It goes through the
+  daemon when it runs the pair, and the running session copies the restored file to the
+  other side at once. No more `jumelle down` and `--config` first. It also takes
+  `--session NAME`.
+- **In a synced project's folder, commands need no `--session`** (ADR 0026): `restore`,
+  `status`, `conflicts`, `resolve`, `approve`, `flush`, `checkpoint`, `pull-now` and `mode`
+  find the registered session that syncs the current folder, or a folder around it. The
+  session of the current folder itself also comes before a `jumelle.toml` there, which
+  `jumelle up` runs a copy of.
+
+### Fixed
+
+- A refused `restore` (nothing kept under that name, a different file in the way) no
+  longer ends the connection it ran on.
+
 ## [0.4.0] - 2026-12-22
 
 ### Upgrading from 0.3

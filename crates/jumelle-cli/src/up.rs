@@ -1008,9 +1008,7 @@ fn find<'a>(
         return Ok(entry);
     }
     let folder = std::path::absolute(text.unwrap_or("."))?;
-    known
-        .iter()
-        .find(|k| matches!(place(&folder, &k.windows), Place::Same | Place::Inside))
+    session_of(&folder, false, known)
         .and_then(|k| registry.get(&k.name))
         .ok_or_else(|| {
             io::Error::new(
@@ -1021,6 +1019,29 @@ fn find<'a>(
                 ),
             )
         })
+}
+
+/// The registered session a command without folders is about: the one that syncs the
+/// current folder, or a folder around it. A `./jumelle.toml` comes before the latter only:
+/// `up` runs a copy of a project's own file, which any `git pull` can change since.
+pub(crate) fn session_here() -> io::Result<Option<String>> {
+    let own = Path::new(config::CONFIG_FILE).is_file();
+    let registry = match Registry::load_default() {
+        Ok(registry) => registry,
+        Err(_) if own => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let folder = std::env::current_dir()?;
+    Ok(session_of(&folder, own, &known(&registry)).map(|k| k.name.clone()))
+}
+
+/// The session that syncs `folder` itself, or without `exact` a folder around it.
+fn session_of<'a>(folder: &Path, exact: bool, known: &'a [Known]) -> Option<&'a Known> {
+    known.iter().find(|k| match place(folder, &k.windows) {
+        Place::Same => true,
+        Place::Inside => !exact,
+        Place::Around | Place::Apart => false,
+    })
 }
 
 pub fn down(args: &DownArgs) -> io::Result<u8> {
@@ -1071,6 +1092,22 @@ mod tests {
             linux: linux.into(),
             distro: "Ubuntu".into(),
         }
+    }
+
+    #[test]
+    fn a_folder_names_the_session_that_syncs_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, other) = (tmp.path().join("app"), tmp.path().join("other"));
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let known = [known_at("app", &app, "~/app")];
+        let name = |p: &Path, exact| session_of(p, exact, &known).map(|k| k.name.as_str());
+        assert_eq!(name(&app, false), Some("app"));
+        assert_eq!(name(&app, true), Some("app"));
+        assert_eq!(name(&app.join("src"), false), Some("app"));
+        assert_eq!(name(&app.join("src"), true), None);
+        assert_eq!(name(&other, false), None);
+        assert_eq!(name(tmp.path(), false), None);
     }
 
     #[test]

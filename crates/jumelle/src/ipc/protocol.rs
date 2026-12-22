@@ -15,7 +15,7 @@
 //! additions (a field, a reply kind) compatible in both directions. Unknown request names
 //! are recognised and answered with [`ReplyKind::Unsupported`].
 
-use crate::printable;
+use crate::{Side, printable};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -46,6 +46,8 @@ pub const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 /// Longest version string a hello may carry.
 const MAX_VERSION: usize = 64;
+/// Longest id of a kept version: its path, after the names of its store and batch.
+const MAX_KEPT_ID: usize = MAX_REQUEST_PATH + 64;
 
 /// The first frame a client sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +99,13 @@ pub enum Keep {
     Alpha,
     /// The WSL version.
     Beta,
+}
+
+/// A kept version: the same id can exist on both sides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptKey {
+    pub side: Side,
+    pub id: String,
 }
 
 /// A request from a CLI process to the daemon. New variants and fields may be added
@@ -171,6 +180,31 @@ pub enum Request {
         session: Option<String>,
         lot: u64,
     },
+    /// The versions kept in the trash and conflicts stores (ADR 0026), in listing order.
+    /// One reply holds as many as fit; `after` is the last one of the previous reply.
+    Kept {
+        #[serde(default)]
+        session: Option<String>,
+        /// Only this side's.
+        #[serde(default)]
+        side: Option<Side>,
+        /// Only those of this path, or below it.
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        after: Option<KeptKey>,
+    },
+    /// Copy a kept version back into its side's folder, replacing nothing (ADR 0026).
+    Restore {
+        #[serde(default)]
+        session: Option<String>,
+        side: Side,
+        /// `<store>/<batch>/<path>`, as [`Request::Kept`] gives it.
+        id: String,
+        /// Where to, inside the same folder; its original path without it.
+        #[serde(default)]
+        to: Option<String>,
+    },
     /// Stop the daemon: the handler flushes and releases its sessions; a reply other than
     /// a failure makes the server stop accepting and return once its connections end.
     /// The server waits for the client to close after that reply (at most its write
@@ -198,6 +232,8 @@ impl Request {
             Request::TakeOver { .. } => "take-over",
             Request::Resolve { .. } => "resolve",
             Request::Approve { .. } => "approve",
+            Request::Kept { .. } => "kept",
+            Request::Restore { .. } => "restore",
             Request::Stop => "stop",
         }
     }
@@ -277,6 +313,31 @@ impl Request {
             } => {
                 session(s)?;
                 text("the path", path, MAX_REQUEST_PATH)
+            }
+            Request::Kept {
+                session: s,
+                path,
+                after,
+                ..
+            } => {
+                session(s)?;
+                if let Some(path) = path {
+                    text("the path", path, MAX_REQUEST_PATH)?;
+                }
+                match after {
+                    Some(key) => text("the kept version", &key.id, MAX_KEPT_ID),
+                    None => Ok(()),
+                }
+            }
+            Request::Restore {
+                session: s, id, to, ..
+            } => {
+                session(s)?;
+                text("the kept version", id, MAX_KEPT_ID)?;
+                match to {
+                    Some(to) => text("the new path", to, MAX_REQUEST_PATH),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -479,6 +540,8 @@ const KNOWN: &[&str] = &[
     "take-over",
     "resolve",
     "approve",
+    "kept",
+    "restore",
     "stop",
 ];
 
@@ -528,8 +591,23 @@ mod tests {
                 keep: Keep::Beta,
             },
             Request::Approve {
-                session: s,
+                session: s.clone(),
                 lot: u64::MAX,
+            },
+            Request::Kept {
+                session: s.clone(),
+                side: Some(Side::Wsl),
+                path: Some("src".into()),
+                after: Some(KeptKey {
+                    side: Side::Windows,
+                    id: "trash/20261214T153012Z-3fa9/src/main.rs".into(),
+                }),
+            },
+            Request::Restore {
+                session: s,
+                side: Side::Windows,
+                id: "conflicts/20261214T153012Z-3fa9/a".into(),
+                to: None,
             },
             Request::Stop,
         ]
@@ -644,6 +722,24 @@ mod tests {
                 session: None,
                 path: "p".repeat(MAX_REQUEST_PATH + 1),
                 keep: Keep::Alpha,
+            },
+            Request::Kept {
+                session: None,
+                side: None,
+                path: Some(String::new()),
+                after: None,
+            },
+            Request::Restore {
+                session: None,
+                side: Side::Wsl,
+                id: "i".repeat(MAX_KEPT_ID + 1),
+                to: None,
+            },
+            Request::Restore {
+                session: None,
+                side: Side::Wsl,
+                id: "trash/x/y".into(),
+                to: Some("a\0b".into()),
             },
             Request::SessionAdd {
                 name: "w".into(),

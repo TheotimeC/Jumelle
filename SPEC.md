@@ -588,7 +588,9 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 > scanned or synced on either side, and `jumelle-path` refuses it as a synced name.
 > Pruning runs after full, non-dry rounds only, on each side for its own trash.
 > `jumelle restore` (ADR 0013) lists kept versions with IDs `<store>/<batch>/<path>` and
-> copies one back on its own side, create-if-absent; the next sync propagates it.
+> copies one back on its own side, create-if-absent; the next sync propagates it. When the
+> daemon runs the pair, its session lists and restores between two rounds and then
+> propagates it itself (ADR 0026).
 >
 > As built (ADR 0022): on the Windows side only, `store-dir` in `jumelle.toml` moves the
 > whole metadata folder (identity, trash, conflicts) to `<store-dir>\<pair>\`, `<pair>`
@@ -951,6 +953,12 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > 2 refused) and `jumelle approve <lot-id>` (exit codes of `sync`; 2 for a lot that is
 > not the one waiting) take the folder-pair options of `jumelle restore`. The report's
 > JSON has `held_lot`.
+>
+> As built (ADR 0026): `restore` goes through the daemon like `resolve`. Without a folder,
+> `--config` or `--session`, the commands that take these options and `status` work on the
+> registered session that syncs the current folder; else on `./jumelle.toml`; else on the
+> session that syncs a folder around it. `sync`, `run`, `watch`, `repair` and `doctor`
+> only look at `./jumelle.toml`.
 
 ### 12.2 Config (`jumelle.toml`)
 
