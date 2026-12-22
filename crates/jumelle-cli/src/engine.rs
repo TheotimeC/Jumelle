@@ -311,11 +311,13 @@ linux = '/x'
     }
 
     /// `store-dir = 'stores'` (relative to the config, outside `w`).
+    #[cfg(windows)]
     const STORE: &str = "store-dir = 'stores'";
 
     /// With `store-dir`, the engine of `run` and of the daemon refuses the rounds of an
     /// emptied Windows folder until WSL is emptied too, as the refusal tells; then it
     /// records that both sides are empty and goes on.
+    #[cfg(windows)]
     #[test]
     fn an_emptied_folder_waits_until_its_files_are_deleted_in_wsl_as_told() {
         let pair = Forgotten::with(STORE, false);
@@ -351,6 +353,7 @@ linux = '/x'
 
     /// The other remedy, under the same engine (`jumelle run --reset-state`, also what a
     /// take-over from the daemon runs).
+    #[cfg(windows)]
     #[test]
     fn an_emptied_folder_comes_back_with_reset_state_as_told() {
         let pair = Forgotten::with(STORE, true);

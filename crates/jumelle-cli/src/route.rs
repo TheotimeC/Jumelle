@@ -1025,8 +1025,10 @@ mod tests {
     }
 
     /// A daemon that takes this long to answer is hung, for the lookup.
+    #[cfg(windows)]
     struct Hung;
 
+    #[cfg(windows)]
     impl ipc::Handler for Hung {
         fn handle(&self, _: Request, _: ipc::ClientInfo) -> Reply {
             std::thread::sleep(Duration::from_secs(20));
@@ -1034,6 +1036,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_daemon_that_does_not_answer_the_lookup_is_left_to_the_pair_lock() {
         let suffix = format!("test-route-hung-{}", std::process::id());

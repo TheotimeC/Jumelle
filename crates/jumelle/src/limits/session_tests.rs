@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::{
-    Control, Mode, RoundCause, Session, SyncOptions, SyncReport, WatchEvent, WatchOptions,
+    Control, Durability, Mode, RoundCause, Session, SyncOptions, SyncReport, WatchEvent,
+    WatchOptions,
     peer::{Duplex, serve_with},
     run,
 };
@@ -107,6 +108,17 @@ fn rate(bytes: usize) -> SyncOptions {
         max_rate: Some(bytes as u64),
         ..Limits::default()
     })
+}
+
+/// `options` with each file published as soon as it is complete, as on Windows. Elsewhere a
+/// durable round publishes in batches of up to 64 MiB (`publish.rs`), so the small rounds of
+/// these tests would show their files only at the end.
+fn published_one_by_one(options: SyncOptions) -> SyncOptions {
+    if cfg!(windows) {
+        options
+    } else {
+        options.durability(Durability::Fast)
+    }
 }
 
 fn sync(pair: &Pair, options: SyncOptions) -> io::Result<SyncReport> {
@@ -238,7 +250,7 @@ fn a_stop_during_a_throttled_copy_lifts_the_pacing_and_loses_nothing() {
     Pair::fill(&pair.wsl, "big", 8, 5 * MIB);
     let control = Control::new(Mode::TwoWay);
     let (tx, copies) = mpsc::channel();
-    let options = rate(MIN_RATE as usize).on_progress(move |p| {
+    let options = published_one_by_one(rate(MIN_RATE as usize)).on_progress(move |p| {
         if let crate::Progress::Copied { .. } = p {
             let _ = tx.send(());
         }
@@ -386,7 +398,7 @@ fn a_folder_not_being_written_can_be_renamed_during_a_paced_round() {
     fs::create_dir(pair.windows.join("idle")).unwrap();
     fs::write(pair.windows.join("idle/a.bin"), b"first").unwrap();
     let state = tempfile::tempdir().unwrap();
-    let with_state = || rate(MIB).state_dir(Some(state.path().to_path_buf()));
+    let with_state = || published_one_by_one(rate(MIB)).state_dir(Some(state.path().to_path_buf()));
     assert!(sync(&pair, with_state()).unwrap().is_converged());
     // Pulled smallest first: idle/b.bin (its Windows folder then resolved and cached),
     // then a big file into another folder, about 7 s at 1 MiB/s.

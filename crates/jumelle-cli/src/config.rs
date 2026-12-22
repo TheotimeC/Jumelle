@@ -1197,6 +1197,7 @@ pub(crate) mod tests {
             got("~/.jumelle-stores").unwrap(),
             home.join(".jumelle-stores")
         );
+        #[cfg(windows)]
         assert_eq!(got(r"~\stores\x").unwrap(), home.join("stores").join("x"));
         // `~name` is not a profile: a relative path like any other.
         assert_eq!(got("~other").unwrap(), conf.join("~other"));

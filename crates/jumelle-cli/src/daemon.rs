@@ -661,14 +661,14 @@ impl Host {
     }
 
     /// With another take-over hold-off (tests).
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn with_hold_off(mut self, d: Duration) -> Self {
         self.hold_off = d;
         self
     }
 
     /// With another way to see a foreground run (tests).
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn with_owner(mut self, owner: OwnerProbe) -> Self {
         self.owner = owner;
         self
