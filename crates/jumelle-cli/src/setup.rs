@@ -84,20 +84,44 @@ pub fn install_peer(args: &InstallArgs) -> io::Result<()> {
 }
 
 /// Makes sure the peer of this release is at `peer` in `distro`, installing the one next
-/// to `jumelle.exe` when it is missing or comes from another release. Returns a line to
-/// show when something was done, or left as it is.
+/// to `jumelle.exe` when it is missing or comes from another release. Another file there is
+/// never replaced. Returns a line to show when something was done, or left as it is.
 pub(crate) fn ensure_peer(distro: &str, peer: &str) -> io::Result<Option<String>> {
-    let script = format!(r#"{EXPAND}; exec "$p" --version"#);
+    if !(peer.starts_with('/') || peer.starts_with("~/")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the peer's path must be absolute or ~/..., not {:?}",
+                printable(peer)
+            ),
+        ));
+    }
+    let script = format!(
+        r#"{EXPAND}; if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo missing; exit; fi; exec "$p" --version"#
+    );
     let out = wsl(distro)
         .args(["/bin/sh", "-c", &script, "sh", peer])
         .output()?;
-    let found = if out.status.success() {
-        peer_check(&text(&out.stdout))
-    } else {
-        PeerCheck::OtherProtocol
-    };
+    let said = text(&out.stdout);
+    let found = peer_check(&said);
     if found == PeerCheck::Same {
         return Ok(None);
+    }
+    if said != "missing" && !(out.status.success() && said.starts_with("jumelle-peer ")) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} exists in WSL and does not answer as a jumelle-peer: it was not replaced. If \
+                 it is a damaged peer, run `jumelle install-peer{} --to '{}'`",
+                printable(peer),
+                if distro.is_empty() {
+                    String::new()
+                } else {
+                    format!(" --distro {}", printable(distro))
+                },
+                printable(peer)
+            ),
+        ));
     }
     let args = InstallArgs {
         distro: Some(distro.to_owned()),

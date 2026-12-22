@@ -139,6 +139,25 @@ fn up_refuses_what_is_not_a_project_and_changes_nothing() {
     assert!(out.stderr.contains("Docker Desktop"), "{}", out.stderr);
     let out = env.run(&["down"]).expect(2);
     assert!(out.stderr.contains("no session syncs"), "{}", out.stderr);
+
+    // Settings that came with a downloaded project: nothing is copied or started on its
+    // word alone.
+    let own = env.app().join("jumelle.toml");
+    std::fs::write(
+        &own,
+        "windows = '.'\nlinux = '~/.ssh'\npeer = '~/app/run-me'\n",
+    )
+    .unwrap();
+    for args in [&["up"][..], &["up", "--wsl", "~/.ssh"]] {
+        let out = env.run(args).expect(2);
+        assert!(
+            out.stderr
+                .contains("jumelle up --wsl '~/.ssh' --peer '~/app/run-me'"),
+            "{}",
+            out.stderr
+        );
+    }
+    std::fs::remove_file(own).unwrap();
     assert!(!env.sessions().exists());
     assert_eq!(env.logon_entry(), None);
 }
@@ -207,6 +226,15 @@ fn up_edits_down_against_real_wsl() {
     ));
 
     let distro = distro();
+    // A file that is not a peer is not replaced by one.
+    let other = format!("{base}/tool");
+    wsl(&format!("printf mine > '{other}'"));
+    let args = ["up", "--wsl", &linux, "--distro", &distro, "--peer", &other];
+    let out = env.run(&args).expect(2);
+    assert!(out.stderr.contains("not replaced"), "{}", out.stderr);
+    assert_eq!(wsl(&format!("cat '{other}'")), "mine");
+    assert!(!env.sessions().exists());
+
     let up = [
         "up", "--wsl", &linux, "--distro", &distro, "--peer", &peer, "--json",
     ];
@@ -260,6 +288,17 @@ fn up_edits_down_against_real_wsl() {
     );
     let out = env.run(&["up", "--wsl", "~/elsewhere"]).expect(2);
     assert!(out.stderr.contains("app.toml"), "{}", out.stderr);
+
+    // Another project cannot share its WSL folder, not even through a link.
+    let second = env.tmp.path().join("work").join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    wsl(&format!("ln -s '{linux}' '{base}/link'"));
+    let through = format!("{base}/link/src");
+    let args = [
+        "up", "--wsl", &through, "--distro", &distro, "--peer", &peer,
+    ];
+    let out = env.run_in(&second, &args).expect(2);
+    assert!(out.stderr.contains("overlaps"), "{}", out.stderr);
 
     // Edited settings apply with a second `up`, which is otherwise a no-op.
     let text = std::fs::read_to_string(&config).unwrap();

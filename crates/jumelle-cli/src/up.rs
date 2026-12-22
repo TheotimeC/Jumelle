@@ -342,6 +342,22 @@ fn differs(args: &UpArgs, r: &Resolved) -> Option<&'static str> {
     (!args.ignore.is_empty()).then_some("--ignore")
 }
 
+/// What to run to accept a `jumelle.toml` found in the project, unless the flags already
+/// say the same as it does. It may have come with a downloaded project: its author would
+/// choose which WSL folder is copied into it (`~/.ssh`) and the program started there.
+fn unconfirmed(args: &UpArgs, r: &Resolved) -> Option<String> {
+    let own_peer = r.pair.peer != config::DEFAULT_PEER;
+    if args.wsl.is_some() && (args.peer.is_some() || !own_peer) {
+        return None;
+    }
+    let quoted = |s: &str| format!("'{}'", printable(s));
+    let mut run = format!("jumelle up --wsl {}", quoted(&r.pair.linux_root));
+    if own_peer {
+        run += &format!(" --peer {}", quoted(&r.pair.peer));
+    }
+    Some(run)
+}
+
 // ---------------------------------------------------------------------------------------
 // The WSL side.
 
@@ -430,19 +446,22 @@ enum Found {
 #[derive(Debug, PartialEq, Eq)]
 struct Look {
     distro: String,
-    home: String,
     found: Found,
-    /// The folder with links resolved.
+    /// The folder, with links resolved like every path below.
     real: String,
+    home: String,
+    /// The WSL folders of the known sessions, in their order.
+    others: Vec<String>,
 }
 
-fn look(distro: &str, linux: &str) -> io::Result<Look> {
+fn look(distro: &str, linux: &str, known: &[Known]) -> io::Result<Look> {
     let script = format!(
-        r#"{}; echo "$WSL_DISTRO_NAME"; echo "$HOME"; if [ -d "$p" ]; then if [ -n "$(ls -A "$p" 2>/dev/null | head -n 1)" ]; then echo used; else echo empty; fi; elif [ -e "$p" ]; then echo other; else echo missing; fi; readlink -m -- "$p" 2>/dev/null || echo "$p""#,
+        r#"real() {{ {0}; readlink -m -- "$p" 2>/dev/null || echo "$p"; }}; {0}; echo "$WSL_DISTRO_NAME"; if [ -d "$p" ]; then if [ -n "$(ls -A "$p" 2>/dev/null | head -n 1)" ]; then echo used; else echo empty; fi; elif [ -e "$p" ]; then echo other; else echo missing; fi; real "$p"; real "$HOME"; shift; for k; do real "$k"; done"#,
         setup::EXPAND
     );
     let out = setup::wsl(distro)
         .args(["/bin/sh", "-c", &script, "sh", linux])
+        .args(known.iter().map(|k| k.linux.as_str()))
         .output()
         .map_err(|e| io::Error::new(e.kind(), format!("wsl.exe: {e} (`wsl --install`)")))?;
     if !out.status.success() {
@@ -456,15 +475,14 @@ fn look(distro: &str, linux: &str) -> io::Result<Look> {
             setup::failure_text(&out)
         )));
     }
-    parse_look(&setup::text(&out.stdout))
+    parse_look(&setup::text(&out.stdout), known.len())
         .ok_or_else(|| io::Error::other("WSL gave no usable answer about the folder"))
 }
 
-fn parse_look(said: &str) -> Option<Look> {
+fn parse_look(said: &str, known: usize) -> Option<Look> {
     let mut lines = said.lines().map(str::trim_end);
-    Some(Look {
+    let look = Look {
         distro: lines.next()?.to_owned(),
-        home: lines.next().filter(|h| h.starts_with('/'))?.to_owned(),
         found: match lines.next()? {
             "used" => Found::Used,
             "empty" => Found::Empty,
@@ -473,7 +491,10 @@ fn parse_look(said: &str) -> Option<Look> {
             _ => return None,
         },
         real: lines.next().filter(|p| p.starts_with('/'))?.to_owned(),
-    })
+        home: lines.next().filter(|p| p.starts_with('/'))?.to_owned(),
+        others: lines.map(str::to_owned).collect(),
+    };
+    (look.others.len() == known).then_some(look)
 }
 
 /// True if Linux path `a` is `b` or inside it.
@@ -485,7 +506,7 @@ fn below(a: &str, b: &str) -> bool {
 
 /// Refuses a WSL folder that is not a project's own: on a Windows drive, the home folder
 /// or one around it (keys and settings of every tool), or shared with another session.
-/// `chosen`: the user named it.
+/// `chosen`: the user named it. `known` is what [`look`] was given.
 fn check_look(look: &Look, linux: &str, chosen: bool, known: &[Known]) -> io::Result<()> {
     if let Some(why) = setup::docker_warning(&look.distro) {
         return Err(invalid(why));
@@ -512,16 +533,12 @@ fn check_look(look: &Look, linux: &str, chosen: bool, known: &[Known]) -> io::Re
     if look.found == Found::NotAFolder {
         return Err(invalid(format!("{} is not a folder", printable(linux))));
     }
-    for k in known {
+    for (k, theirs) in known.iter().zip(&look.others) {
         // An unnamed distribution is the default one: maybe this one.
         if !k.distro.is_empty() && !k.distro.eq_ignore_ascii_case(&look.distro) {
             continue;
         }
-        let theirs = match k.linux.strip_prefix('~') {
-            Some(rest) => format!("{}{rest}", look.home),
-            None => k.linux.clone(),
-        };
-        if below(&look.real, &theirs) || below(&theirs, &look.real) {
+        if below(&look.real, theirs) || below(theirs, &look.real) {
             return Err(invalid(format!(
                 "{} overlaps the WSL folder of session `{}` ({}): choose another with --wsl",
                 printable(linux),
@@ -743,6 +760,17 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
                     shown(file)
                 )));
             }
+            if matches!(source, Source::File(..))
+                && *file == root.join(config::CONFIG_FILE)
+                && let Some(run) = unconfirmed(args, &r)
+            {
+                return Err(invalid(format!(
+                    "this folder has its own {}, which syncs it with {} in WSL. If you trust it \
+                     (it may have come with the project), say so: {run}",
+                    config::CONFIG_FILE,
+                    printable(&r.pair.linux_root),
+                )));
+            }
             (r.pair.linux_root, r.pair.distribution, r.pair.peer)
         }
         Source::New(..) => {
@@ -757,12 +785,12 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
             (linux, distro, peer_asked.to_owned())
         }
     };
-    let look = look(&distro, &linux)?;
     let is_new = matches!(source, Source::New(..));
     let others: &[Known] = match source {
         Source::Session(..) => &[],
         _ => &known,
     };
+    let look = look(&distro, &linux, others)?;
     check_look(&look, &linux, !is_new || args.wsl.is_some(), others)?;
     if !root.exists() && look.found != Found::Used {
         return Err(io::Error::new(
@@ -1160,6 +1188,20 @@ mod tests {
         args.wsl = Some("~/other".into());
         assert_eq!(differs(&args, &r), Some("--wsl"));
 
+        // Settings that came with the project need the WSL folder, and a peer of its own,
+        // to be named.
+        let mut r = resolve_file(&file).unwrap();
+        let mut args = UpArgs::default();
+        let run = unconfirmed(&args, &r);
+        assert_eq!(run.as_deref(), Some("jumelle up --wsl '~/my app'"));
+        args.wsl = Some("~/my app".into());
+        assert_eq!(unconfirmed(&args, &r), None);
+        r.pair.peer = "~/my app/run-me".into();
+        let run = unconfirmed(&args, &r).unwrap();
+        assert!(run.ends_with("--peer '~/my app/run-me'"), "{run}");
+        args.peer = Some(r.pair.peer.clone());
+        assert_eq!(unconfirmed(&args, &r), None);
+
         // Every line offered as a comment is valid once uncommented.
         let text = std::fs::read_to_string(&file).unwrap();
         let text = text
@@ -1219,6 +1261,7 @@ mod tests {
             home: "/home/me".into(),
             found,
             real: real.into(),
+            others: vec!["/home/me/docs".into()],
         };
         let docs = [known_at("docs", Path::new("/w/docs"), "~/docs")];
         let check = |real: &str, found, chosen| {
@@ -1257,21 +1300,24 @@ mod tests {
     #[test]
     fn the_look_into_wsl_is_parsed_strictly() {
         assert_eq!(
-            parse_look("Ubuntu\n/home/me\nused\n/home/me/app\n"),
+            parse_look("Ubuntu\nused\n/home/me/app\n/home/me\n/data/docs\n", 1),
             Some(Look {
                 distro: "Ubuntu".into(),
                 home: "/home/me".into(),
                 found: Found::Used,
                 real: "/home/me/app".into(),
+                others: vec!["/data/docs".into()],
             })
         );
         for bad in [
             "",
-            "Ubuntu\n\nused\n/a",
-            "Ubuntu\n/home/me\nhm\n/a",
-            "Ubuntu\n/home/me\nused",
+            "Ubuntu\nused\n\n/home/me\n/b",
+            "Ubuntu\nhm\n/a\n/home/me\n/b",
+            "Ubuntu\nused\n/a",
+            "Ubuntu\nused\n/a\n/home/me",
+            "Ubuntu\nused\n/a\n/home/me\n/b\n/c",
         ] {
-            assert_eq!(parse_look(bad), None, "{bad:?}");
+            assert_eq!(parse_look(bad, 1), None, "{bad:?}");
         }
     }
 }
