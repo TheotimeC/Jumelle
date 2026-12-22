@@ -74,7 +74,7 @@ pub struct Session {
     external: Option<External>,
     /// The `store-dir` this pair's state last recorded (`<pair>.store`), read when the
     /// session opens: a run without it, or with another one, must not start over unseen.
-    recorded_store: Option<PathBuf>,
+    recorded_store: Option<StoreRecord>,
     /// The snapshot and journal at `state_file`.
     store: Option<StateStore<FileDisk>>,
     /// Rounds a crash interrupted, recovered by the next full round.
@@ -1253,18 +1253,39 @@ impl Session {
                 first,
                 dry_run,
                 may_migrate: self.lock.is_some(),
+                reset: self.options.reset_state,
             };
             let record = self.state_file.as_deref().map(store_record_file);
+            let wanted = StoreRecord {
+                base: ext.base.clone(),
+                root: Some(self.root.clone()),
+            };
             let recorded = &mut self.recorded_store;
             let mut note_store = || match &record {
-                Some(file) if recorded.as_deref() != Some(ext.base.as_path()) => {
-                    write_store_record(file, Some(&ext.base))?;
-                    *recorded = Some(ext.base.clone());
+                Some(file) if recorded.as_ref() != Some(&wanted) => {
+                    write_store_record(file, Some(&wanted))?;
+                    *recorded = Some(wanted.clone());
                     Ok(())
                 }
                 _ => Ok(()),
             };
-            let opened = external::open(&self.tree, &self.root, &ext, ask, &mut note_store)?;
+            // Another pair's store in the same store-dir whose record names this folder.
+            let (state_file, root) = (&self.state_file, &self.root);
+            let same_folder = |name: &str| {
+                state_file.as_deref().is_some_and(|file| {
+                    let other = file.with_file_name(format!("{name}.state"));
+                    (read_store_record(&other).and_then(|r| r.root))
+                        .is_some_and(|other| same_path(&other, root))
+                })
+            };
+            let opened = external::open(
+                &self.tree,
+                &self.root,
+                &ext,
+                ask,
+                &mut note_store,
+                &same_folder,
+            )?;
             if !dry_run {
                 note_store()?;
             }
@@ -1309,7 +1330,7 @@ impl Session {
     /// it is never guessed (ADR 0022). `--reset-state` goes ahead (the old store and its
     /// kept versions are left where they are).
     fn check_store_record(&self) -> io::Result<()> {
-        let Some(recorded) = &self.recorded_store else {
+        let Some(recorded) = self.recorded_store.as_ref().map(|r| &r.base) else {
             return Ok(());
         };
         if self.options.reset_state {
@@ -2018,23 +2039,35 @@ fn store_record_file(state: &Path) -> PathBuf {
 /// First line of `<pair>.store`.
 const STORE_RECORD: &str = "jumelle-store 1";
 
-/// The `store-dir` recorded next to the state file `state`, if any (a file that does not
-/// read as a record counts as none).
-fn read_store_record(state: &Path) -> Option<PathBuf> {
+/// What `<pair>.store` records: the pair's `store-dir`, then the Windows folder it was
+/// used for (absent from records written before the folder was recorded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreRecord {
+    base: PathBuf,
+    root: Option<PathBuf>,
+}
+
+/// The record next to the state file `state`, if any (a file that does not read as a
+/// record counts as none; a third line that is not an absolute path, as no folder).
+fn read_store_record(state: &Path) -> Option<StoreRecord> {
     let bytes = std::fs::read(store_record_file(state)).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
     (lines.next()? == STORE_RECORD).then_some(())?;
-    let path = PathBuf::from(lines.next()?);
-    path.is_absolute().then_some(path)
+    let base = PathBuf::from(lines.next()?);
+    let root = lines.next().map(PathBuf::from).filter(|p| p.is_absolute());
+    base.is_absolute().then_some(StoreRecord { base, root })
 }
 
-/// Records `base` as the pair's `store-dir` (written and flushed, then renamed over the
-/// old record), or removes the record (`None`).
-fn write_store_record(file: &Path, base: Option<&Path>) -> io::Result<()> {
-    match base {
-        Some(base) => {
-            let text = format!("{STORE_RECORD}\n{}\n", base.display());
+/// Writes the pair's record (written and flushed, then renamed over the old one), or
+/// removes it (`None`).
+fn write_store_record(file: &Path, record: Option<&StoreRecord>) -> io::Result<()> {
+    match record {
+        Some(record) => {
+            let mut text = format!("{STORE_RECORD}\n{}\n", record.base.display());
+            if let Some(root) = &record.root {
+                text.push_str(&format!("{}\n", root.display()));
+            }
             crate::state::replace_file(file, text.as_bytes())
         }
         None => match std::fs::remove_file(file) {
@@ -2115,6 +2148,62 @@ fn cache_file(dir: &Path, root: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Two pairs syncing one Windows folder to two WSL folders, with one `store-dir`. The
+    /// second pair's first sync cannot tell a second pair from a pair whose Linux folder
+    /// changed: refused, with advice right for both (never "rename the first pair's
+    /// store", which would take it from that pair). As told, `--reset-state` gives it a
+    /// store of its own (ADR 0022).
+    #[cfg(windows)]
+    #[test]
+    fn two_pairs_of_one_windows_folder_each_keep_their_own_store() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (local, stores, state) = (
+            tmp.path().join("w"),
+            tmp.path().join("stores"),
+            tmp.path().join("state"),
+        );
+        fs::create_dir_all(&local)?;
+        let connect_with = |linux: &str, reset: bool| -> io::Result<Session> {
+            let remote = tmp.path().join(linux);
+            fs::create_dir_all(&remote)?;
+            let (from_peer, to_controller) = io::pipe()?;
+            let (from_controller, to_peer) = io::pipe()?;
+            std::thread::spawn(move || crate::serve(&remote, from_controller, to_controller));
+            let options = SyncOptions::default()
+                .state_dir(Some(state.clone()))
+                .hash_cache_dir(None)
+                .windows_store(Some(stores.clone()))
+                .reset_state(reset);
+            let (input, output) = (Box::new(from_peer), Box::new(to_peer));
+            Session::open(&local, input, output, options, None, Some((linux, "test")))
+        };
+        let connect = |linux: &str| connect_with(linux, false);
+        fs::write(local.join("a"), "a")?;
+        connect("one")?.sync()?;
+        let first = fs::read_dir(&stores)?.next().unwrap()?.path();
+        let e = connect("two")?.sync().unwrap_err().to_string();
+        let advice = format!("that pair keeps {}", first.display());
+        assert!(e.contains(&advice) && e.contains("--reset-state"), "{e}");
+        assert_eq!(fs::read_dir(&stores)?.count(), 1, "nothing created");
+        let r = connect_with("two", true)?.sync()?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert!(connect("two")?.sync()?.is_converged());
+        let mut found: Vec<_> = fs::read_dir(&stores)?.map(|e| e.unwrap().path()).collect();
+        found.sort();
+        assert_eq!(found.len(), 2, "{found:?}");
+        let ids: Vec<_> = found
+            .iter()
+            .map(|f| fs::read(f.join("id")).unwrap())
+            .collect();
+        assert_ne!(ids[0], ids[1], "each pair its own identity");
+        // Each keeps its own versions.
+        fs::write(tmp.path().join("one").join("a"), "one's edit")?;
+        assert_eq!(connect("one")?.sync()?.to_windows, 1);
+        assert!(connect("two")?.sync()?.is_converged());
+        assert_eq!(fs::read(tmp.path().join("two").join("a"))?, b"one's edit");
+        Ok(())
+    }
 
     /// `n` conflicts decided by a policy, the Windows version kept each time.
     fn decided(n: usize) -> (crate::reconcile::Actions, SyncReport, View) {

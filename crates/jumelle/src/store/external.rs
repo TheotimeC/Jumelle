@@ -403,6 +403,9 @@ pub(crate) struct Ask {
     pub dry_run: bool,
     /// The pair lock is held: moving `<root>\.jumelle` into the store is allowed.
     pub may_migrate: bool,
+    /// `--reset-state`: a first sync that starts over on purpose, so another store in
+    /// `store-dir` bound to this root is not looked for.
+    pub reset: bool,
 }
 
 /// What [`open`] found or did.
@@ -435,6 +438,7 @@ pub(crate) fn open(
     ext: &External,
     ask: Ask,
     before_change: &mut dyn FnMut() -> io::Result<()>,
+    same_folder: &dyn Fn(&str) -> bool,
 ) -> io::Result<Opened> {
     let binding = root_binding(tree.root(), root_shown)?;
     let (deepest, below) = open_existing(&ext.base, Some(binding))?;
@@ -517,8 +521,8 @@ pub(crate) fn open(
                     note: None,
                 });
             }
-            if below.is_empty() {
-                check_orphans(&deepest, ext, binding, root_shown)?;
+            if below.is_empty() && !ask.reset {
+                check_orphans(&deepest, ext, binding, root_shown, same_folder)?;
             }
             before_change()?;
             let base = create_below(deepest, &below)?;
@@ -559,12 +563,16 @@ pub(crate) fn open(
 
 /// Refuses to create a new store when another store in `base` is bound to this root: the
 /// root was renamed or moved on its volume (its pair key changed), or its Linux folder or
-/// distribution changed, and that store holds its identity and kept versions.
+/// distribution changed, and that store holds its identity and kept versions. When
+/// `same_folder` says that store's own pair still records this same Windows folder, it
+/// may also be a second pair of this folder (another WSL folder): the message says how
+/// to go on in both cases (`--reset-state` skips this check).
 fn check_orphans(
     base: &Dir,
     ext: &External,
     binding: Binding,
     root_shown: &Path,
+    same_folder: &dyn Fn(&str) -> bool,
 ) -> io::Result<()> {
     for entry in base.entries()? {
         let entry = entry?;
@@ -578,6 +586,20 @@ fn check_orphans(
         let Ok(other) = open_dir_checked(base, &name) else {
             continue;
         };
+        if read_binding(&other).ok().flatten() == Some(binding) && same_folder(&name) {
+            return Err(invalid(format!(
+                "{} is the store of another pair that syncs this same Windows folder {} (to \
+                 another Linux folder or distribution). If that pair is still in use, run \
+                 this pair's first sync with --reset-state: it gets a store of its own and \
+                 that pair keeps {}. If this pair replaces it (you changed its Linux folder or \
+                 distribution), rename that folder to {} to keep its tree identity and kept \
+                 versions. Nothing was changed",
+                ext.base.join(&name).display(),
+                root_shown.display(),
+                ext.base.join(&name).display(),
+                ext.shown()
+            )));
+        }
         if read_binding(&other).ok().flatten() == Some(binding) {
             return Err(invalid(format!(
                 "{} holds the tree identity and kept versions of the Windows folder {} under \
