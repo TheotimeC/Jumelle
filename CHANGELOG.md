@@ -75,8 +75,9 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   heartbeat stopped is not taken as owned by another process; a command the daemon could
   not start before its caller stopped waiting is dropped (answered as timed out), never
   run later. `daemon start` warns when the running daemon is another version. Stopping
-  cuts a peer that keeps the session waiting for 30 s (a round that makes progress is
-  never cut); the next sync recovers the interrupted round. No autostart is installed; the README lists per-user ways to start it at
+  cuts a peer that keeps the round in progress waiting for 30 s in total, or the final
+  flush for 5 minutes (keepalives alone, as while a peer rescans, count as waiting); the
+  next sync recovers the interrupted round. No autostart is installed; the README lists per-user ways to start it at
   logon.
 - Sessions: `jumelle session add|remove|list` name `jumelle.toml` files in
   `%LOCALAPPDATA%\jumelle\sessions.json`; `--session NAME` (or a positional session)

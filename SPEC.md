@@ -291,9 +291,13 @@ Rules:
 - Stopping either way does a final flush and refuses to report success if paths remain
   unpublished (exit code 1). A stop is read before every round, also while rounds run back
   to back. A round in progress finishes first, unless the peer keeps the session waiting
-  (a blocked read or write, or keepalives without an answer) for 30 s after the stop: the
-  peer is then stopped, the round fails (recovered by the next sync from the journal) and
-  the stop reports that no final flush ran. A round that makes progress is never cut.
+  for 30 s in total after the stop; the final flush then has 5 minutes of waiting of its
+  own (at most 15 × `idle_timeout`). Waiting means a read or write blocked for over a
+  second, or an answer that only keepalives put off. Keepalives prove the peer alive, not
+  that it progresses, so a peer still scanning or hashing before its manifest counts as
+  waiting too: past the bound the peer is stopped, the round fails (recovered by the next
+  sync from the journal) and the stop reports that the final flush did not run. A second
+  Ctrl+C ends at once. The daemon's clients wait up to 10 minutes for a stop.
 
 > As built (ADR 0020; reference `docs/daemon-ipc.md`). `jumelle run [SESSION]` and
 > `jumelle watch` (its 0.3 name) and each daemon session run one engine loop under a
@@ -691,7 +695,8 @@ The path guard, used for every write, rename, trash and conflict placement:
 - No peer can hold a round forever: a read or write blocked for `idle_timeout` stops the
   peer process; keepalives and hints may put an awaited answer off for 15 ×
   `idle_timeout` at most (§7); a stop cuts a connection whose peer has kept the session
-  waiting for 30 s (§5.4). A cut round is recovered by the next one, like a crash (§11).
+  waiting for 30 s in total, or 5 minutes during the final flush (§5.4). A cut round is
+  recovered by the next one, like a crash (§11).
 - The decoder is fuzzed (§14.6).
 
 ---

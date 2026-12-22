@@ -595,7 +595,8 @@ figures, caveats and public sources:
   trace the peer too) to print each phase with timings. A session that makes no progress
   for `idle-timeout` (120 s) is stopped with an explanation; a peer that only sends
   keepalives without answering, after 15 times that (30 min). Stopping (Ctrl+C, `daemon
-  stop`) cuts a peer that keeps the session waiting for 30 s.
+  stop`) cuts a peer that keeps the round in progress waiting for 30 s, or the final
+  flush for 5 minutes; a second Ctrl+C stops at once.
 - **Many skipped "changed during the copy"**: a build or editor was writing at that
   moment; the next pass copies them.
 - **"kept: it still holds entries that are not synced"**: a folder was deleted on one side

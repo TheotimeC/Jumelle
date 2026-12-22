@@ -64,12 +64,18 @@ pub struct WatchOptions {
     /// a source that keeps overflowing, or a peer that says so, cannot keep the
     /// controller scanning.
     pub min_full_gap: Duration,
-    /// How long a stop waits for a peer that does not answer before cutting the
-    /// connection (default 30 s): once the stop is this old and the session has been
-    /// waiting this long for the peer (a blocked read or write, or keepalives without an
-    /// answer), the peer process is stopped and the round fails, to be recovered by the
-    /// next one. A round that makes progress is never cut.
+    /// How long, in total, the round in progress when a stop arrives may keep waiting
+    /// for the peer before the connection is cut (default 30 s). Waiting means a read or
+    /// write blocked for over a second, or an answer that only keepalives put off: a peer
+    /// still scanning or hashing before its manifest waits the same way, so it is cut too.
+    /// The peer process is then stopped and the round fails, to be recovered by the next
+    /// one.
     pub stop_grace: Duration,
+    /// The same bound for the final flush of [`Control::shutdown`] (default 5 minutes,
+    /// and never more than the session's patience, 15 × its idle timeout): long enough
+    /// for a peer to rescan a large folder, short enough that a stalled peer cannot keep
+    /// `daemon stop` waiting forever.
+    pub final_flush_wait: Duration,
 }
 
 impl Default for WatchOptions {
@@ -82,6 +88,7 @@ impl Default for WatchOptions {
             poll_interval: Duration::from_secs(2),
             min_full_gap: Duration::from_secs(5),
             stop_grace: Duration::from_secs(30),
+            final_flush_wait: Duration::from_secs(300),
         }
     }
 }
@@ -232,19 +239,27 @@ struct StopInner {
     mode: Mutex<Option<Mode>>,
     /// The connection being served, which a stop may have to cut.
     armed: Mutex<Option<Armed>>,
+    /// The final flush has started: the stop watcher applies its own bound.
+    final_flush: AtomicBool,
     /// Numbers [`Armed`] connections.
     connections: AtomicU64,
 }
 
-/// A connection a stop cuts if its peer keeps it waiting for `grace`.
+/// A connection a stop cuts if its peer keeps it waiting for `grace` in total (the
+/// round in progress), or `flush` (the final flush).
 #[derive(Clone)]
 struct Armed {
     id: u64,
     breaker: Breaker,
     grace: Duration,
+    flush: Duration,
     /// A watcher thread already looks after it.
     watched: bool,
 }
+
+/// A wait shorter than this is ordinary flow (a pipe that was full for a moment), not a
+/// peer keeping the session waiting.
+const STALL_MIN: Duration = Duration::from_secs(1);
 
 /// Disarms the connection it was made for when dropped.
 struct Disarm {
@@ -268,8 +283,8 @@ impl StopToken {
     }
 
     /// Makes [`watch`] return as soon as it can. A round in progress finishes, unless
-    /// the peer keeps it waiting for [`WatchOptions::stop_grace`]: the connection is then
-    /// cut.
+    /// the peer keeps it waiting for [`WatchOptions::stop_grace`] in total: the
+    /// connection is then cut. A final flush has [`WatchOptions::final_flush_wait`].
     pub fn stop(&self) {
         self.0.stopped.store(true, Ordering::SeqCst);
         for waiter in self
@@ -289,13 +304,14 @@ impl StopToken {
     }
 
     /// Lets a stop cut the connection `breaker` belongs to, until the guard is dropped.
-    fn arm(&self, breaker: Option<Breaker>, grace: Duration) -> Option<Disarm> {
+    fn arm(&self, breaker: Option<Breaker>, grace: Duration, flush: Duration) -> Option<Disarm> {
         let breaker = breaker?;
         let id = self.0.connections.fetch_add(1, Ordering::Relaxed);
         *self.armed() = Some(Armed {
             id,
             breaker,
             grace,
+            flush,
             watched: false,
         });
         if self.is_stopped() {
@@ -307,8 +323,15 @@ impl StopToken {
         })
     }
 
-    /// After a stop: cuts the armed connection once the stop and the session's wait for
-    /// the peer are both older than the grace period.
+    /// The final flush starts: from now on the stop watcher counts its waits against
+    /// [`WatchOptions::final_flush_wait`].
+    fn final_flush_starts(&self) {
+        self.0.final_flush.store(true, Ordering::SeqCst);
+    }
+
+    /// After a stop: cuts the armed connection once the session has spent the grace
+    /// period waiting for the peer (the final flush starts a new count, with its own
+    /// bound).
     fn watch_stall(&self) {
         let armed = {
             let mut slot = self.armed();
@@ -321,15 +344,26 @@ impl StopToken {
             }
         };
         let token = self.clone();
-        let stopped = Instant::now();
         let watcher = move || {
+            let tick = Duration::from_millis(100);
+            let (mut waited, mut flushing) = (Duration::ZERO, false);
+            let mut last = Instant::now();
             loop {
-                std::thread::sleep(armed.grace.min(Duration::from_millis(100)));
+                std::thread::sleep(tick);
                 if token.armed().as_ref().is_none_or(|a| a.id != armed.id) {
                     return; // The connection ended on its own.
                 }
-                let stalled = armed.breaker.stalled_for().unwrap_or_default();
-                if stopped.elapsed() >= armed.grace && stalled >= armed.grace {
+                let now = Instant::now();
+                let step = now.duration_since(last);
+                last = now;
+                if !flushing && token.0.final_flush.load(Ordering::SeqCst) {
+                    (waited, flushing) = (Duration::ZERO, true);
+                }
+                if armed.breaker.stalled_for().is_some_and(|d| d >= STALL_MIN) {
+                    waited += step;
+                }
+                let limit = if flushing { armed.flush } else { armed.grace };
+                if waited >= limit {
                     armed.breaker.cut();
                     return;
                 }
@@ -1169,7 +1203,13 @@ fn serve(
 ) -> io::Result<Option<SyncReport>> {
     let (tx, rx) = mpsc::channel::<Msg>();
     stop.register(tx.clone());
-    let _armed = stop.arm(session.breaker(), options.stop_grace);
+    // The final flush may not wait longer than the session's patience allows anyway.
+    let patience =
+        (session.options().idle_timeout).map(|t| t.saturating_mul(crate::wire::PATIENCE_FACTOR));
+    let flush_wait = patience.map_or(options.final_flush_wait, |p| {
+        options.final_flush_wait.min(p)
+    });
+    let _armed = stop.arm(session.breaker(), options.stop_grace, flush_wait);
     let mut run = Run {
         options,
         stop,
@@ -1228,13 +1268,21 @@ fn serve(
                         let _ = peer_tx.send(Msg::Failed(e));
                     }
                 };
-                session.idle(notify, || run.drive(&rx))?
+                session.idle(notify, || {
+                    let action = run.drive(&rx);
+                    // The ping that ends the idle wait is the final flush's first exchange.
+                    if matches!(action, Action::Stop) && stop.flush_on_stop() {
+                        stop.final_flush_starts();
+                    }
+                    action
+                })?
             }
             Action::Wait(_) => run.drive(&rx),
             other => other,
         };
         let (cause, full) = match action {
             Action::Stop if stop.flush_on_stop() => {
+                stop.final_flush_starts();
                 let round = run.execute(session, standing, RoundCause::FinalFlush, true, None)?;
                 let report = round.map(|round| {
                     on_event(WatchEvent::Round(&round));
