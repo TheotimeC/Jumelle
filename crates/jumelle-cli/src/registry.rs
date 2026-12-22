@@ -363,7 +363,7 @@ pub fn check_stores(
     let shown = |p: &Path| printable(&p.display().to_string()).into_owned();
     for other in others {
         if let Some(store) = store
-            && crate::config::inside_folder(store, &other.windows_root).is_some()
+            && crate::config::same_or_inside(store, &other.windows_root)
         {
             return Err(RegistryError::Exposed(format!(
                 "the store-dir of {} ({}) is inside the Windows folder of session `{}`, where                  its WSL side can write: move it out",
@@ -377,7 +377,7 @@ pub fn check_stores(
             )));
         }
         if let (Some(root), Some(theirs)) = (windows_root, &other.store_dir)
-            && crate::config::inside_folder(theirs, root).is_some()
+            && crate::config::same_or_inside(theirs, root)
         {
             return Err(RegistryError::Exposed(format!(
                 "the Windows folder of session `{}` holds the store-dir of session `{}` ({}),                  which the WSL side could then write: move that store out first",
@@ -607,6 +607,11 @@ mod tests {
         let got = check_stores("a", None, Some(&root.join("a")), &others);
         assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
         assert!(check_stores("a", None, Some(&root.join("c")), &others).is_ok());
+        // Equal folders count as inside, both ways.
+        let got = check_stores("a", Some(&root.join("b")), None, &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        let got = check_stores("a", None, Some(&root.join("a").join("b-stores")), &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
     }
 
     #[test]

@@ -1088,9 +1088,20 @@ impl Worker {
                     continue;
                 }
             };
-            if let Err(e) =
+            let placed =
                 check_placement_in(&self.registry_path, &self.name, &self.config, None, None)
-            {
+                    .and_then(|()| {
+                        // Every start: no registered pair may reach this pair's store, nor this
+                        // pair another's (ADR 0022).
+                        let registry = Registry::load(&self.registry_path)?;
+                        registry::check_stores(
+                            &self.name,
+                            r.store_dir.as_deref(),
+                            Some(&r.pair.windows_root),
+                            &registry::placed(&registry, &self.name),
+                        )
+                    });
+            if let Err(e) = placed {
                 self.log.line(&self.name, &format!("not started: {e}"));
                 self.set_note(format!("error: {e}"));
                 self.pause(woken, delay);

@@ -3330,6 +3330,30 @@ mod external_store {
     }
 
     #[test]
+    fn the_external_trash_is_pruned_but_never_the_last_day() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a");
+        x.sync()?;
+        let trash = x.store().join("trash");
+        let old = trash.join("20200101T000000Z-abcd");
+        fs::create_dir_all(&old)?;
+        fs::write(old.join("x"), vec![1; 1000])?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        // Over the size limit: the old batch goes, the one of this round stays.
+        let options = x
+            .options()
+            .trash_retention(std::time::Duration::from_secs(365 * 24 * 3600 * 100), 10);
+        let r = p.sync(options.clone())?;
+        assert_eq!(r.deleted_windows, 1, "{r:?}");
+        assert!(!old.exists());
+        assert_eq!(x.kept("trash"), [("a".into(), b"a".to_vec())]);
+        assert!(p.sync(options)?.is_converged());
+        assert_eq!(x.kept("trash").len(), 1, "less than a day old: kept");
+        Ok(())
+    }
+
+    #[test]
     fn the_metadata_folders_are_still_never_synced() -> io::Result<()> {
         let x = Ext::new();
         let p = &x.p;

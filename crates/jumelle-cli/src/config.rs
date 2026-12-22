@@ -473,24 +473,30 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
             "mass-delete.fraction must be between 0 and 1, not {fraction}"
         )));
     }
+    // While listing the registered sessions (`check_registry` false), a store that fails
+    // its checks still counts where it is: the comparison must not lose it.
     let store_dir = match &config.store_dir {
         Some(text) => {
             let store = store_dir(text, base.as_deref(), home_dir().as_deref())?;
-            check_store_dir(&store, &pair.windows_root)?;
             if check_registry {
-                let registry = crate::registry::Registry::load_default()?;
-                let except = args.session.as_deref().unwrap_or("");
-                crate::registry::check_stores(
-                    except,
-                    Some(&store),
-                    None,
-                    &crate::registry::placed(&registry, except),
-                )?;
+                check_store_dir(&store, &pair.windows_root)?;
             }
             Some(store)
         }
         None => None,
     };
+    // A registered session (or a pair with its own store) is compared with the others: its
+    // store outside their folders, their stores outside its folder.
+    if check_registry && (store_dir.is_some() || args.session.is_some()) {
+        let registry = crate::registry::Registry::load_default()?;
+        let except = args.session.as_deref().unwrap_or("");
+        crate::registry::check_stores(
+            except,
+            store_dir.as_deref(),
+            args.session.as_ref().map(|_| pair.windows_root.as_path()),
+            &crate::registry::placed(&registry, except),
+        )?;
+    }
     options = options.windows_store(store_dir.clone());
     let state_dir = local_dir("state");
     options = options
@@ -652,15 +658,7 @@ pub(crate) fn check_store_dir(store: &Path, windows_root: &Path) -> io::Result<(
             shown(store)
         )));
     }
-    let equal = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
-    let same = canonical(store)
-        .zip(canonical(windows_root))
-        .is_some_and(|(a, b)| equal(&a, &b))
-        || equal(&without_verbatim(store), &without_verbatim(windows_root));
-    if same
-        || inside_folder(store, windows_root).is_some()
-        || inside_folder(windows_root, store).is_some()
-    {
+    if same_or_inside(store, windows_root) || inside_folder(windows_root, store).is_some() {
         return Err(invalid(format!(
             "store-dir {} must be outside the Windows folder {} and must not contain it",
             shown(store),
@@ -668,6 +666,17 @@ pub(crate) fn check_store_dir(store: &Path, windows_root: &Path) -> io::Result<(
         )));
     }
     Ok(())
+}
+
+/// True if `path` is the folder `root` or inside it, comparing the real folders (see
+/// [`inside_folder`]) and, for equality, letter case and `\\?\` aside.
+pub(crate) fn same_or_inside(path: &Path, root: &Path) -> bool {
+    let equal = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    canonical(path)
+        .zip(canonical(root))
+        .is_some_and(|(a, b)| equal(&a, &b))
+        || equal(&without_verbatim(path), &without_verbatim(root))
+        || inside_folder(path, root).is_some()
 }
 
 /// `path` relative to `root`, `/`-separated, if it is inside it. Components are compared
