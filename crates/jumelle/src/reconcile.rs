@@ -276,8 +276,9 @@ pub(crate) struct Actions {
     /// kept), so a later round whose direction allows them applies them.
     pub queued: Vec<(Side, String)>,
     /// The round displaces more files on one side than the mass-change threshold (as the
-    /// guard counts them), and does so because of an approval (`allow_mass_delete`, or
-    /// approved changes without which it would have held them).
+    /// guard counts them), or a change `jumelle repair` held, and does so because of an
+    /// approval (`allow_mass_delete`, or approved changes without which it would have held
+    /// them).
     pub mass_approved: bool,
     /// Decided paths that both sides hold in the same state once every action succeeds,
     /// and that state (`None`: absent). Used by [`next_agreed`].
@@ -408,9 +409,16 @@ pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
     // (a move) is known not to be a deletion.
     if !first && inputs.allow_mass_delete {
         let threshold = inputs.mass.threshold(agreed.files.len());
-        out.mass_approved = SIDES
-            .into_iter()
-            .any(|side| guarded(&rows, side).len() > threshold);
+        // Approved by the option: past the threshold, or a change `jumelle repair` held
+        // (pinned), which only an approval applies.
+        let pinned = |side: Side, row: &Row| {
+            (inputs.pinned)
+                .is_some_and(|p| p.get(&(side, row.path.to_owned())) == Some(&row.current))
+        };
+        out.mass_approved = SIDES.into_iter().any(|side| {
+            let counted = guarded(&rows, side);
+            counted.len() > threshold || counted.iter().any(|&i| pinned(side, &rows[i]))
+        });
     } else if !first {
         let threshold = inputs.mass.threshold(agreed.files.len());
         for side in SIDES {
@@ -1957,6 +1965,13 @@ mod tests {
         let a = case.run();
         assert!(a.held.is_empty(), "{:?}", a.held);
         assert_eq!(a.deleted_windows, 3);
+        // `--allow-mass-delete` applies them too, under the threshold: recorded as an
+        // approval (and it uses up a one-round approval, ADR 0021).
+        case.approved = None;
+        case.allow = true;
+        let a = case.run();
+        assert_eq!(a.deleted_windows, 3);
+        assert!(a.mass_approved);
     }
 
     fn held_paths(a: &Actions) -> Vec<(Side, &str, HeldKind)> {

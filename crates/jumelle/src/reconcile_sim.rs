@@ -1419,6 +1419,20 @@ impl World {
             if round.allow && over && !actions.mass_approved {
                 return Err("deletions past the threshold approved, mass_approved false".into());
             }
+            // The option applying a change `jumelle repair` held is an approval too: the
+            // intent records it, and a one-round approval is used up (ADR 0021).
+            let pinned_applied = (pinned.iter().flatten()).any(|((side, path), states)| {
+                let displaced = match side {
+                    Side::Windows => &actions.displace_windows,
+                    Side::Wsl => &actions.displace_wsl,
+                };
+                *states == now(path) && displaced.iter().any(|d| &d.path == path)
+            });
+            if round.allow && pinned_applied && !actions.mass_approved {
+                return Err(
+                    "a repair-held change applied by the option, mass_approved false".into(),
+                );
+            }
             // Held changes name what both sides hold now, and what they would have done.
             for h in &actions.held {
                 if h.states != now(&h.path) {

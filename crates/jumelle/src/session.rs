@@ -1034,9 +1034,10 @@ impl Session {
             _ => None,
         };
         if inputs.allow_mass_delete && actions.mass_approved {
-            // A one-round `--allow-mass-delete` is used up once a plan that needed it starts
-            // to apply, even if the round then fails: a peer that breaks every round must
-            // not keep it for the changes made since (ADR 0021).
+            // A one-round `--allow-mass-delete` is used up once a plan that needed it (past
+            // the threshold, or applying a change `jumelle repair` held) starts to apply,
+            // even if the round then fails: a peer that breaks every round must not keep it
+            // for the changes made since (ADR 0021).
             options.mass_round_done();
         }
         let done = execute(
