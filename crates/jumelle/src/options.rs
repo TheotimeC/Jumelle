@@ -437,8 +437,8 @@ impl SyncOptions {
 
     /// Holds every deletion the next rounds find (a threshold of 0), as a lot that later
     /// rounds hold again whatever their threshold until it is approved
-    /// ([`Session::approve`](crate::Session::approve)): what `jumelle repair` finds is
-    /// never deleted unasked. Default false.
+    /// ([`Session::approve`](crate::Session::approve)), as every held lot is (ADR 0021):
+    /// what `jumelle repair` finds is never deleted unasked. Default false.
     pub fn hold_for_approval(mut self, hold: bool) -> Self {
         self.hold_for_approval = hold;
         if hold {

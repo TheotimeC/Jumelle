@@ -1347,7 +1347,7 @@ fn lot_ids_never_go_backwards_when_the_state_folder_is_dropped() -> io::Result<(
     let p = Pair::new();
     let state = p._tmp.path().join("state");
     let guarded = SyncOptions::default().mass_delete(2, 0.0);
-    for i in 0..8 {
+    for i in 0..9 {
         p.write(Side::Windows, &format!("f{i}"), b"x");
     }
     let mut c = p.connect(guarded.clone().state_dir(Some(state.clone())))?;
@@ -1360,11 +1360,17 @@ fn lot_ids_never_go_backwards_when_the_state_folder_is_dropped() -> io::Result<(
     let saved = c.sync()?.held_lot.expect("a held lot");
     assert!(saved > 1, "journal lots number every round: {saved}");
     // Without a state folder, ids come from memory: they continue after the last one.
+    // Changes that already wait do not count toward the limit (ADR 0021): three more
+    // deletions each time, which join the lot under a new id.
     c.session.as_mut().unwrap().set_options(guarded.clone());
-    fs::remove_file(p.path(Side::Wsl, "f3"))?;
+    for i in 3..6 {
+        fs::remove_file(p.path(Side::Wsl, &format!("f{i}")))?;
+    }
     let memory = c.sync()?.held_lot.expect("a new held lot");
     assert!(memory > saved, "{memory} after {saved}");
-    fs::remove_file(p.path(Side::Wsl, "f4"))?;
+    for i in 6..9 {
+        fs::remove_file(p.path(Side::Wsl, &format!("f{i}")))?;
+    }
     let next = c.sync()?.held_lot.expect("another held lot");
     assert!(next > memory, "{next} after {memory}");
     Ok(())

@@ -107,6 +107,15 @@ fn failure(reply: &Reply) -> io::Result<()> {
 /// Prints a reply that carries a report as the local command would, and returns its exit
 /// code.
 fn report_reply(reply: &Reply, out: Output) -> io::Result<u8> {
+    report_reply_then(reply, out, |_| {})
+}
+
+/// [`report_reply`], then `after` with the report printed.
+fn report_reply_then(
+    reply: &Reply,
+    out: Output,
+    after: impl FnOnce(&jumelle::SyncReport),
+) -> io::Result<u8> {
     failure(reply)?;
     if reply.kind == ReplyKind::Timeout {
         eprintln!("{reply}");
@@ -117,6 +126,7 @@ fn report_reply(reply: &Reply, out: Output) -> io::Result<u8> {
         .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
     let report = config::report_from_value(&body.report)?;
     crate::print_report(&report, out);
+    after(&report);
     Ok(reply.exit.code())
 }
 
@@ -567,7 +577,10 @@ pub fn approve_via_daemon(pair: &PairArgs, lot: u64, out: Output) -> io::Result<
             lot,
         },
     )?;
-    report_reply(&reply, out).map(Some)
+    report_reply_then(&reply, out, |report| {
+        crate::decide::print_left_held(lot, report, out);
+    })
+    .map(Some)
 }
 
 // ---------------------------------------------------------------------------------------

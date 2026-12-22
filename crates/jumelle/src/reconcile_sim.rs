@@ -38,9 +38,10 @@
 //!
 //! Conflicts follow per-path rules (a random default and up to two gitignore rules, ADR
 //! 0017). What waits for the user is kept as the controller keeps it ([`Decisions`] on the
-//! same disk): the deletions the guard held (a held lot) and the frozen conflicts. Some
-//! rounds approve the held lot (`jumelle approve`), possibly after its paths changed; some
-//! resolve a frozen conflict (`jumelle resolve`), possibly after one side changed it.
+//! same disk): the changes the guard held (the held lot) and the frozen conflicts. WSL
+//! often saves a held file again. Some rounds approve the held lot (`jumelle approve`,
+//! with its current id or an older one), possibly after its paths changed; some resolve a
+//! frozen conflict (`jumelle resolve`), possibly after one side changed it.
 //!
 //! Checked after every round:
 //!
@@ -52,9 +53,15 @@
 //!   ([`released_folders`]), as the controller does, and reported;
 //! * **settings files**: no action writes a protected path on Windows, whatever the
 //!   conflict rule, the mode or the round;
-//! * **repair-held deletions**: a deletion `jumelle repair` held is applied only by an
-//!   approval of a lot that lists it (or the option) while both sides hold what they held
-//!   then, also after the lot that held it was replaced;
+//! * **held is sticky** (ADR 0021): once the guard held a change at `(side, path)`, no
+//!   round displaces that file until it is approved, applied by the option, decided by a
+//!   resolve, or the policy no longer wants it displaced (the plan without the guard, in
+//!   two-way mode, displaces nothing there), across full and scoped rounds, modes,
+//!   crashes, repairs and WSL saving the file again; `approve N` never applies a state
+//!   first held after `N`, and is refused exactly when no change held at or before `N`
+//!   still waits or `N` was not issued to the waiting lot. The sim keeps its own record of
+//!   what waits and of the ids issued, from what the rounds held, not from the decisions
+//!   code;
 //! * **I6**: no side loses more files than the threshold unless approved: by the option,
 //!   or as a held deletion approved by its lot whose path both sides still hold as held
 //!   (the intent records `mass_approved` only then);
@@ -170,10 +177,19 @@ struct Stats {
     approvals_refused_mode: AtomicUsize,
     /// Full rounds in a restricted mode that kept a lot whose other deletions were queued.
     lots_kept_queued: AtomicUsize,
-    /// `jumelle repair` rounds (every deletion held, the lot pinned).
+    /// `jumelle repair` rounds (every change held).
     repairs: AtomicUsize,
-    /// Deletions of a pinned lot that a later round held again instead of applying.
-    pinned_kept: AtomicUsize,
+    /// Held changes checked in a later round (the sticky rule).
+    sticky_checked: AtomicUsize,
+    /// Held changes held again with a new state (WSL saved the file again, or it became
+    /// a deletion or a folder).
+    re_edited_held: AtomicUsize,
+    /// Held changes a scoped (watch) round looked at.
+    scoped_over_held: AtomicUsize,
+    /// Approvals naming an id older than the lot's current one, run.
+    older_id_approvals: AtomicUsize,
+    /// Approvals that applied part of the lot and left the rest held.
+    partial_approvals: AtomicUsize,
     damaged: AtomicUsize,
     /// Crashes that were power cuts: the journal lost what was not flushed.
     power_cuts: AtomicUsize,
@@ -184,8 +200,6 @@ struct Stats {
     /// Rounds in which a protected path differed between the sides (a write on Windows
     /// was possible, and refused).
     protected_contested: AtomicUsize,
-    /// Repair-held deletions (also of lots replaced since) checked in later rounds.
-    repair_held_checked: AtomicUsize,
     /// Overwrites of Windows files held by the guard, and those by a folder.
     held_overwrites: AtomicUsize,
     held_folder_replacements: AtomicUsize,
@@ -195,8 +209,8 @@ struct Stats {
     changed_before_approval: AtomicUsize,
     /// Held changes at or below a path whose type the unguarded plan changes.
     half_held_checked: AtomicUsize,
-    /// Folders replaced by a file around a change a repair held (pinned).
-    replaced_around_pinned: AtomicUsize,
+    /// Folders replaced by a file around a held change.
+    replaced_around_held: AtomicUsize,
     /// Rounds that displaced Windows files past the threshold only because of overwrites
     /// (the deletions alone were within it), checked against the threshold.
     overwrites_past_limit: AtomicUsize,
@@ -218,6 +232,10 @@ impl Stats {
 
 /// The tree identities of the simulated roots.
 const IDS: ([u8; 16], [u8; 16]) = ([1; 16], [2; 16]);
+
+/// The sim's record of the held lot: per (side, path), the states held and the lot id at
+/// which these states were first held.
+type HeldOracle = BTreeMap<(Side, String), ([Option<Entry>; 2], u64)>;
 
 fn saved(agreed: Agreed) -> Saved {
     Saved {
@@ -243,6 +261,19 @@ fn scanned(files: &Manifest, dirs: &BTreeSet<String>, path: &str) -> Option<Entr
         None if dirs.contains(path) => Some(Entry::Dir),
         None => None,
     }
+}
+
+/// True if `a` displaces the file at `path` on `side` as the mass-change guard counts it
+/// (the sim's own reading of ADR 0021): on Windows any displacement, in WSL a deletion
+/// only (not a file replaced by Windows' version or a folder).
+fn guarded_displacement(a: &Actions, side: Side, path: &str) -> bool {
+    let (displaced, copies, mkdirs) = match side {
+        Side::Windows => (&a.displace_windows, &a.pull, &a.mkdir_windows),
+        Side::Wsl => (&a.displace_wsl, &a.push, &a.mkdir_wsl),
+    };
+    displaced.iter().any(|d| d.path == path)
+        && (side == Side::Windows
+            || !(copies.iter().any(|(p, _)| p == path) || mkdirs.iter().any(|p| p == path)))
 }
 
 fn count(counter: &AtomicUsize, n: usize) {
@@ -650,10 +681,16 @@ struct World {
     log: Vec<String>,
     /// What the test counts.
     stats: &'static Stats,
-    /// Every deletion `jumelle repair` held, with what both sides held then, while both
-    /// sides still hold it: kept whatever happens to the lot that held it (a later lot
-    /// must keep it, ADR 0017), so that a deletion that lost its protection is caught.
-    repair_held: BTreeMap<(Side, String), [Option<Entry>; 2]>,
+    /// The sim's own record of the held lot (ADR 0021), kept from what the rounds held
+    /// and never from the decisions code: per held change, what both sides held when it
+    /// was last held and the lot id that first held that state.
+    held_oracle: HeldOracle,
+    /// The ids issued to the lot while it waits (a change joined it or took a new state),
+    /// ascending, at most `MAX_ISSUED`.
+    issued_oracle: Vec<u64>,
+    /// What waited before `--reset-state`, until the reset session first saves its
+    /// decisions: a crash before that save brings the lot back from the disk, still held.
+    reset_stash: Option<(HeldOracle, Vec<u64>)>,
 }
 
 /// What a watcher reports for one change.
@@ -750,7 +787,9 @@ impl World {
             hints: Pending::default(),
             log: vec![format!("policy {policy:?}, rules {patterns:?}")],
             stats,
-            repair_held: BTreeMap::new(),
+            held_oracle: BTreeMap::new(),
+            issued_oracle: Vec::new(),
+            reset_stash: None,
         }
     }
 
@@ -1005,16 +1044,13 @@ impl World {
         self.log.push(format!("{name}: rewrite {done:?}"));
     }
 
-    /// The other side replaces the folder holding a change of the lot `jumelle repair`
-    /// held (pinned) by a file: the folder's other files become deletions the threshold
-    /// would let through, while the pinned one is held whatever the threshold. The guard
-    /// must hold them together (never half a replacement).
-    fn replace_around_pinned(&mut self, rng: &mut Rng) {
-        let Some(lot) = self.decisions.held.as_ref().filter(|h| h.pinned) else {
-            return;
-        };
-        let around: Vec<(Side, String)> = (lot.paths.iter())
-            .filter_map(|p| Some((p.side, p.path.rsplit_once('/')?.0.to_owned())))
+    /// The other side replaces the folder holding a held change by a file: the folder's
+    /// other files become deletions the threshold would let through, while the held one is
+    /// held whatever the threshold. The guard must hold them together (never half a
+    /// replacement).
+    fn replace_around_held(&mut self, rng: &mut Rng) {
+        let around: Vec<(Side, String)> = (self.held_oracle.keys())
+            .filter_map(|(side, path)| Some((*side, path.rsplit_once('/')?.0.to_owned())))
             .collect();
         let Some((side, dir)) = rng.pick(&around) else {
             return;
@@ -1028,11 +1064,45 @@ impl World {
         m.remove_tree(&dir);
         m.write(&dir, id);
         self.hints.gone(&dir);
-        count(&self.stats.replaced_around_pinned, 1);
+        count(&self.stats.replaced_around_held, 1);
         self.log.push(format!(
-            "{}: dir->file {dir}={id} (around a pinned change)",
+            "{}: dir->file {dir}={id} (around a held change)",
             side_of(windows)
         ));
+    }
+
+    /// The side a held change comes from changes it again while it waits: WSL saves a
+    /// held file again (most often), deletes it, or puts a folder there; Windows writes a
+    /// file a held WSL deletion would remove.
+    fn edit_held(&mut self, rng: &mut Rng) {
+        let keys: Vec<(Side, String)> = self.held_oracle.keys().cloned().collect();
+        let Some((side, path)) = rng.pick(&keys) else {
+            return;
+        };
+        let windows = side == Side::Wsl;
+        let id = self.fresh();
+        let m = self.side(windows);
+        let what = match rng.below(10) {
+            0 if m.files.contains_key(&path) => {
+                m.remove_file(&path);
+                format!("rm {path}")
+            }
+            1 if m.files.contains_key(&path) => {
+                m.remove_file(&path);
+                m.dirs.insert(path.clone());
+                m.write(&format!("{path}/b"), id);
+                format!("{path}->dir(+b={id})")
+            }
+            _ if m.files.contains_key(&path) || m.can_create_file(&path) => {
+                m.write(&path, id);
+                format!("write {path}={id}")
+            }
+            _ => return,
+        };
+        self.hints.file(&path);
+        self.hints.gone(&path);
+        self.log
+            .push(format!("{}: {what} (held)", side_of(windows)));
     }
 
     /// The same new content written on both sides.
@@ -1051,19 +1121,30 @@ impl World {
 
     fn round(&mut self, rng: &mut Rng, round: Round) -> Result<Actions, String> {
         self.refused = false;
-        if round.approve
-            && let Some(named) = round.approve_lot
-            && let Err(why) = self.decisions.waiting_lot(named)
-        {
-            // Refused before any scan, with the session's own rule: nothing changes.
-            count(&self.stats.approvals_refused, 1);
-            self.refused = true;
-            self.log.push(format!("approve {named}: refused ({why})"));
-            return Ok(Actions::default());
+        // `jumelle approve <id>` (the lot's current id if none is named).
+        let approve_id = (round.approve)
+            .then(|| {
+                round
+                    .approve_lot
+                    .or(self.decisions.held.as_ref().map(|h| h.id))
+            })
+            .flatten();
+        let mut approving = None;
+        if round.approve {
+            match approve_id.map(|n| self.decisions.waiting_lot(n)) {
+                Some(Ok(at)) => approving = Some(at),
+                why => {
+                    // Refused before any scan, with the session's own rule: nothing changes.
+                    count(&self.stats.approvals_refused, 1);
+                    self.refused = true;
+                    self.log
+                        .push(format!("approve {approve_id:?}: refused ({why:?})"));
+                    return Ok(Actions::default());
+                }
+            }
         }
-        if round.approve
-            && let Some(held) = &self.decisions.held
-            && let Some(why) = mode_refuses(held, round.direction)
+        if let Some(at) = &approving
+            && let Some(why) = mode_refuses(at, round.direction)
         {
             // Refused before any scan, as `Session::approve` does: nothing changes.
             count(&self.stats.approvals_refused_mode, 1);
@@ -1073,14 +1154,6 @@ impl World {
         }
         let lot_before = self.decisions.held.clone();
         let stats = self.stats;
-        // A repair-held deletion is the deletion repair held while both sides hold what
-        // they held then; once either side changes the path, it is another question.
-        {
-            let ((w, wd), (l, ld)) = (self.w.view(None), self.l.view(None));
-            self.repair_held.retain(|(_, path), states| {
-                [scanned(&w, &wd, path), scanned(&l, &ld, path)] == *states
-            });
-        }
         let resolving = round.resolve.as_ref().map(|(path, keep)| {
             let record = self.decisions.frozen.get(path).cloned();
             (path.clone(), *keep, record)
@@ -1192,15 +1265,14 @@ impl World {
             }
             count(&self.stats.resolves, 1);
         }
-        let approved: Option<Approved> = if round.approve {
-            self.decisions.held.as_ref().map(|h| h.approved())
-        } else {
-            None
-        };
+        let approved: Option<Approved> = approving.as_ref().map(|at| at.approved());
         if approved.is_some() {
             count(&self.stats.approvals, 1);
+            if approve_id < self.decisions.held.as_ref().map(|h| h.id) {
+                count(&self.stats.older_id_approvals, 1);
+            }
         }
-        let pinned: Option<Approved> = self.decisions.held.as_ref().and_then(|h| h.pinned());
+        let waiting: Option<Approved> = self.decisions.held.as_ref().map(|h| h.approved());
         if round.repair {
             count(&self.stats.repairs, 1);
         }
@@ -1218,7 +1290,7 @@ impl World {
             rules: &rules,
             only,
             approved: approved.as_ref(),
-            pinned: pinned.as_ref(),
+            waiting: waiting.as_ref(),
             protection: &protection,
             scope: scope.as_ref(),
             mass: if round.repair {
@@ -1247,55 +1319,25 @@ impl World {
         {
             return Err(format!("a protected path is written on Windows: {p}"));
         }
-        // Every deletion `jumelle repair` held, also of a lot replaced since: applied only
-        // by an approval of a lot that holds it (or the option), never by the threshold.
-        for ((side, path), states) in &self.repair_held {
-            count(&stats.repair_held_checked, 1);
-            let approved_here =
-                (approved.as_ref()).is_some_and(|a| a.get(&(*side, path.clone())) == Some(states));
-            if round.allow || approved_here {
+        // Held is sticky (ADR 0021), checked against the sim's own record: a held change is
+        // displaced only by the option, a resolve of its path, or an approval naming an id
+        // at or after the one that first held its current state, while both sides still
+        // hold that state. (A move is no displacement.)
+        let now_at = |path: &str| [scanned(&wf, &wd, path), scanned(&lf, &ld, path)];
+        for ((side, path), (states, since)) in &self.held_oracle {
+            count(&stats.sticky_checked, 1);
+            if !guarded_displacement(&actions, *side, path) {
                 continue;
             }
-            let displaced = match side {
-                Side::Windows => &actions.displace_windows,
-                Side::Wsl => &actions.displace_wsl,
-            };
-            if displaced.iter().any(|d| &d.path == path) {
+            let approved_here = approve_id.is_some_and(|n| *since <= n) && now_at(path) == *states;
+            if !(round.allow || only == Some(path.as_str()) || approved_here) {
                 return Err(format!(
-                    "a deletion repair held was applied unapproved: {path} on {side:?} (the \
-                     lot waiting: {:?})",
+                    "a held change was applied unapproved: {path} on {side:?}, held as \
+                     {states:?} since lot {since} (now {:?}; approving {approve_id:?}; the lot \
+                     waiting: {:?})",
+                    now_at(path),
                     self.decisions.held
                 ));
-            }
-        }
-        // A deletion `jumelle repair` held is applied by an approval (or the option) only:
-        // while both sides hold what they held then, a round keeps it, whatever the
-        // threshold (a normal round would apply those below it).
-        if let Some(pinned) = &pinned
-            && approved.is_none()
-            && !round.allow
-        {
-            for ((side, path), states) in pinned {
-                let now = [scanned(&wf, &wd, path), scanned(&lf, &ld, path)];
-                if now != *states {
-                    continue;
-                }
-                let (displaced, held_side) = match side {
-                    Side::Windows => (&actions.displace_windows, Side::Windows),
-                    Side::Wsl => (&actions.displace_wsl, Side::Wsl),
-                };
-                if displaced.iter().any(|d| &d.path == path) {
-                    return Err(format!(
-                        "a deletion repair held was applied unapproved: {path} on {side:?}"
-                    ));
-                }
-                if actions
-                    .held
-                    .iter()
-                    .any(|h| h.side == held_side && &h.path == path)
-                {
-                    count(&self.stats.pinned_kept, 1);
-                }
             }
         }
         count(&self.stats.rounds, 1);
@@ -1419,19 +1461,12 @@ impl World {
             if round.allow && over && !actions.mass_approved {
                 return Err("deletions past the threshold approved, mass_approved false".into());
             }
-            // The option applying a change `jumelle repair` held is an approval too: the
-            // intent records it, and a one-round approval is used up (ADR 0021).
-            let pinned_applied = (pinned.iter().flatten()).any(|((side, path), states)| {
-                let displaced = match side {
-                    Side::Windows => &actions.displace_windows,
-                    Side::Wsl => &actions.displace_wsl,
-                };
-                *states == now(path) && displaced.iter().any(|d| &d.path == path)
-            });
-            if round.allow && pinned_applied && !actions.mass_approved {
-                return Err(
-                    "a repair-held change applied by the option, mass_approved false".into(),
-                );
+            // The option applying a held change is an approval too: the intent records it,
+            // and a one-round approval is used up (ADR 0021).
+            let held_applied = (self.held_oracle.keys())
+                .any(|(side, path)| guarded_displacement(&actions, *side, path));
+            if round.allow && held_applied && !actions.mass_approved {
+                return Err("a held change applied by the option, mass_approved false".into());
             }
             // Held changes name what both sides hold now, and what they would have done.
             for h in &actions.held {
@@ -1509,15 +1544,18 @@ impl World {
         // action. A crash may hit any write or fall between any two actions.
         let total = action_count(&actions);
         let decided = Decided::new(scope.as_ref(), only, unreadable.iter().map(String::as_str));
-        let held = held_round(
-            self.decisions.held.as_ref(),
-            &actions,
-            scope.is_none(),
-            round.direction,
-            &decided,
-            |path| [scanned(&wf, &wd, path), scanned(&lf, &ld, path)],
-            round.repair,
-        );
+        let held = held_round(self.decisions.held.as_ref(), &actions, &decided);
+        // What the policy wants displaced, without the guard and whatever the mode: a held
+        // change it no longer wants is no longer a held change.
+        let unguarded = (!self.held_oracle.is_empty()).then(|| {
+            reconcile(&Inputs {
+                allow_mass_delete: true,
+                direction: Direction::Both,
+                approved: None,
+                waiting: None,
+                ..inputs
+            })
+        });
         if round.crash {
             // Each action, the recovery, intent and commit writes, the progress batches,
             // and the decisions file.
@@ -1684,11 +1722,16 @@ impl World {
                 }
                 self.decisions = d;
                 self.decisions_dirty = false;
-                if let Some(lot) = self.decisions.held.as_ref().filter(|h| h.pinned) {
-                    for p in &lot.paths {
-                        self.repair_held.insert((p.side, p.path.clone()), p.states);
-                    }
-                }
+                self.reset_stash = None;
+                self.update_held_oracle(
+                    &actions,
+                    unguarded.as_ref(),
+                    scope.as_ref(),
+                    only,
+                    &unreadable,
+                    lot,
+                    approved.is_some(),
+                )?;
                 for f in &frozen_unread {
                     if self.decisions.frozen.get(&f.path) != Some(f) {
                         return Err(format!(
@@ -1705,13 +1748,26 @@ impl World {
                 if let Some(before) = &lot_before {
                     let (written, waiting): (Vec<_>, Vec<_>) =
                         (before.paths.iter()).partition(|p| round.direction.allows(p.side));
+                    // Queued, and still a change the guard counts (ADR 0021): a Windows file
+                    // to replace or delete, a WSL file to delete (Windows holds nothing
+                    // there). A side that removed its file itself leaves nothing to hold.
                     let queued = |p: &&crate::decisions::HeldPath| {
-                        actions.queued.contains(&(p.side, p.path.clone()))
+                        let counted = match p.side {
+                            Side::Windows => wf.contains_key(&p.path),
+                            Side::Wsl => {
+                                lf.contains_key(&p.path) && scanned(&wf, &wd, &p.path).is_none()
+                            }
+                        };
+                        counted && actions.queued.contains(&(p.side, p.path.clone()))
+                    };
+                    let same = |a: &crate::decisions::HeldPath, b: &crate::decisions::HeldPath| {
+                        (a.key(), a.kind, a.states) == (b.key(), b.kind, b.states)
                     };
                     if scope.is_none()
                         && !waiting.is_empty()
                         && waiting.iter().all(queued)
-                        && written.into_iter().eq(actions.held.iter())
+                        && written.len() == actions.held.len()
+                        && written.iter().zip(&actions.held).all(|(a, b)| same(a, b))
                     {
                         if self.decisions.held.as_ref().map(|h| h.id) != Some(before.id) {
                             return Err(format!(
@@ -1794,6 +1850,14 @@ impl World {
                 self.store = store;
                 self.decisions = decisions;
                 self.decisions_dirty = false;
+                // A reset session that crashed before it saved its decisions reads the
+                // lot that waited before the reset back from the disk.
+                if let Some((held, issued)) = self.reset_stash.take()
+                    && self.decisions.held.is_some()
+                {
+                    self.held_oracle = held;
+                    self.issued_oracle = issued;
+                }
             }
             None => {
                 self.agreed = next;
@@ -2019,13 +2083,16 @@ impl World {
         } else {
             self.max_lot = floor;
         }
-        // A repair-held deletion is protected by the decisions file: lost with it.
-        let pinned = decisions.held.as_ref().filter(|h| h.pinned);
-        self.repair_held.retain(|(side, path), states| {
-            pinned.is_some_and(|h| {
-                (h.paths.iter()).any(|p| (p.side, &p.path, &p.states) == (*side, path, &*states))
-            })
-        });
+        // What waits is protected by the decisions file: lost with it. A reset session
+        // that had not saved its decisions yet reads back the lot from before the reset.
+        if decisions.held.is_none() {
+            self.held_oracle.clear();
+            self.issued_oracle.clear();
+        } else if let Some((held, issued)) = self.reset_stash.take() {
+            self.held_oracle = held;
+            self.issued_oracle = issued;
+        }
+        self.reset_stash = None;
         self.agreed = back;
         self.open = open;
         self.store = store;
@@ -2048,11 +2115,147 @@ impl World {
         let (decisions, dirty) = self.store.load_decisions(false).unwrap();
         self.decisions = decisions;
         self.decisions_dirty = dirty;
-        self.repair_held.clear();
+        let stash = (
+            std::mem::take(&mut self.held_oracle),
+            std::mem::take(&mut self.issued_oracle),
+        );
+        if !stash.0.is_empty() {
+            self.reset_stash = Some(stash);
+        }
     }
 
     /// A file conflict decided by the policy leaves the winner on both sides and the
     /// loser in the loser's conflicts store.
+    /// Keeps the sim's record of what waits after a round whose decisions were saved, by
+    /// its own reading of ADR 0021: a held change the round did not look at stays; one it
+    /// held again takes the state it held (a new state takes the round's lot id, which
+    /// must exist); one it displaced or moved leaves (the check before the apply said
+    /// whether it could); one the policy no longer wants displaced (`unguarded`, the plan
+    /// without the guard in two-way mode) leaves; any other stays. Changes held for the
+    /// first time join with the round's lot id. Then checks that the decisions name exactly
+    /// these changes, each with its `since`, and the ids issued.
+    #[allow(clippy::too_many_arguments)]
+    fn update_held_oracle(
+        &mut self,
+        actions: &Actions,
+        unguarded: Option<&Actions>,
+        scope: Option<&Scope>,
+        only: Option<&str>,
+        unreadable: &[String],
+        lot: Option<u64>,
+        approving: bool,
+    ) -> Result<(), String> {
+        let looked_at = |path: &str| {
+            scope.is_none_or(|s| s.covers(path))
+                && only.is_none_or(|o| o == path)
+                && !(unreadable.iter())
+                    .any(|u| u.is_empty() || u == path || under(path, u.trim_end_matches('/')))
+        };
+        let side_lists = |a: &Actions, side: Side| -> (Vec<String>, Vec<String>) {
+            let (displaced, moved) = match side {
+                Side::Windows => (&a.displace_windows, &a.move_windows),
+                Side::Wsl => (&a.displace_wsl, &a.move_wsl),
+            };
+            (
+                displaced.iter().map(|d| d.path.clone()).collect(),
+                moved.iter().map(|m| m.from.clone()).collect(),
+            )
+        };
+        let before = self.held_oracle.len();
+        let mut left = 0;
+        let mut new_state = false;
+        let mut next = BTreeMap::new();
+        for ((side, path), (states, since)) in std::mem::take(&mut self.held_oracle) {
+            let held = actions
+                .held
+                .iter()
+                .find(|h| h.side == side && h.path == path);
+            let (displaced, moved) = side_lists(actions, side);
+            if let Some(h) = held {
+                if scope.is_some() {
+                    count(&self.stats.scoped_over_held, 1);
+                }
+                let since = if h.states == states {
+                    since
+                } else {
+                    count(&self.stats.re_edited_held, 1);
+                    new_state = true;
+                    lot.ok_or("a held change took a new state without a new lot id")?
+                };
+                next.insert((side, path), (h.states, since));
+            } else if !looked_at(&path) {
+                next.insert((side, path), (states, since));
+            } else if displaced.contains(&path) || moved.contains(&path) {
+                left += 1;
+            } else if unguarded.is_some_and(|u| guarded_displacement(u, side, &path)) {
+                if scope.is_some() {
+                    count(&self.stats.scoped_over_held, 1);
+                }
+                next.insert((side, path), (states, since));
+            } else {
+                left += 1;
+            }
+        }
+        for h in &actions.held {
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                next.entry((h.side, h.path.clone()))
+            {
+                new_state = true;
+                let since = lot.ok_or("a change was held without a new lot id")?;
+                e.insert((h.states, since));
+            }
+        }
+        if approving && left > 0 && !next.is_empty() && before > 0 {
+            count(&self.stats.partial_approvals, 1);
+        }
+        self.held_oracle = next;
+        if self.held_oracle.is_empty() {
+            self.issued_oracle.clear();
+        } else if new_state {
+            self.issued_oracle.push(lot.unwrap_or(0));
+            let extra = (self.issued_oracle.len()).saturating_sub(crate::decisions::MAX_ISSUED);
+            self.issued_oracle.drain(..extra);
+        }
+        // The decisions name what the sim expects to wait, each change since the lot id
+        // the sim saw first hold its state, under the ids the sim saw issued.
+        let recorded: HeldOracle = (self.decisions.held)
+            .iter()
+            .flat_map(|h| &h.paths)
+            .map(|p| ((p.side, p.path.clone()), (p.states, p.since)))
+            .collect();
+        let issued = self
+            .decisions
+            .held
+            .as_ref()
+            .map_or(&[][..], |h| &h.issued[..]);
+        if recorded != self.held_oracle || issued != self.issued_oracle {
+            return Err(format!(
+                "held lot: the decisions hold {recorded:?} issued {issued:?}, the sim expects \
+                 {:?} issued {:?} (the round held {:?}, kept {:?}, skipped {:?}, scope {scope:?}, \
+                 only {only:?})",
+                self.held_oracle,
+                self.issued_oracle,
+                actions.held,
+                actions.still_waiting,
+                actions.skipped
+            ));
+        }
+        Ok(())
+    }
+
+    /// The sim's own reading of `jumelle approve <n>`: run if `n` was issued to the waiting
+    /// lot and a change held at or before `n` still waits; `Some` the sides it changes.
+    fn expect_approval(&self, n: u64) -> Option<Vec<Side>> {
+        if !self.issued_oracle.contains(&n) {
+            return None;
+        }
+        let sides: Vec<Side> = (self.held_oracle.iter())
+            .filter(|(_, (_, since))| *since <= n)
+            .map(|((side, _), _)| *side)
+            .collect();
+        (!sides.is_empty()).then_some(sides)
+    }
+
     /// A file/folder replacement is never half held: the plan without the guard (the same
     /// inputs, approved) tells which paths change type on each side; a held change at or
     /// below such a path means that side displaces nothing at or below it.
@@ -2788,9 +2991,27 @@ fn run_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), String
                 world.mass_edit(&mut rng, windows);
             }
         }
-        // Not only in the bursts: a repair's lot often waits a single step.
-        if rng.chance(40) {
-            world.replace_around_pinned(&mut rng);
+        // Not only in the bursts: a lot often waits a single step.
+        if rng.chance(15) {
+            world.replace_around_held(&mut rng);
+        }
+        if rng.chance(30) {
+            world.edit_held(&mut rng);
+        }
+        // One change of a lot of several is saved again in WSL and held again under a new
+        // id, then the lot is approved with the id printed before: what did not change
+        // since applies, the re-edited change stays held.
+        let mut older_first = false;
+        if world.held_oracle.len() >= 2 && rng.chance(40) {
+            world.edit_held(&mut rng);
+            let round = Round {
+                scoped: rng.chance(50),
+                ..Round::clean(false)
+            };
+            world
+                .round(&mut rng, round)
+                .map_err(|e| format!("{e}\n{}", world.log.join("\n")))?;
+            older_first = true;
         }
         if rng.chance(2) {
             world.reset_state();
@@ -2836,26 +3057,30 @@ fn run_seed(seed: u64, steps: usize, stats: &'static Stats) -> Result<(), String
         let held_id = world.decisions.held.as_ref().map(|h| h.id);
         let mut wrong_lot = false;
         let mut mode_refused = false;
-        if (held_id.is_some() && rng.chance(60)) || rng.chance(1) {
+        if (held_id.is_some() && (older_first || rng.chance(60))) || rng.chance(1) {
             round.approve = true;
             round.allow = false;
-            // `jumelle approve <id>`: usually the lot waiting, sometimes an old, a future
-            // or a made-up id, which must be refused.
+            // `jumelle approve <id>`: usually the lot's current id, often an older id it
+            // was issued, sometimes a future or a made-up id, which must be refused.
+            let older = rng.pick(&world.issued_oracle);
+            let before: Vec<u64> = (world.issued_oracle.iter())
+                .copied()
+                .filter(|n| Some(*n) < held_id)
+                .collect();
             let named = match held_id {
-                Some(id) if rng.chance(80) => id,
+                Some(_) if older_first && !before.is_empty() => before[rng.below(before.len())],
+                Some(id) if rng.chance(55) => id,
+                Some(_) if older.is_some() && rng.chance(70) => older.unwrap_or(0),
                 Some(id) if rng.chance(50) => id.saturating_sub(1 + rng.below(3) as u64),
                 Some(id) => id + 1 + rng.below(3) as u64,
                 None => 1 + rng.below(50) as u64,
             };
-            wrong_lot = Some(named) != held_id;
-            // A lot with deletions on a side this round's mode does not write is refused
-            // too (the sim's own reading of the rule).
-            mode_refused = !wrong_lot
-                && world
-                    .decisions
-                    .held
-                    .as_ref()
-                    .is_some_and(|h| h.paths.iter().any(|p| !round.direction.allows(p.side)));
+            // The sim's own reading of the rules: an id the lot was issued, under which a
+            // change still waits; not on a side this round's mode does not write.
+            let expected = world.expect_approval(named);
+            wrong_lot = expected.is_none();
+            mode_refused = expected
+                .is_some_and(|sides| sides.iter().any(|side| !round.direction.allows(*side)));
             round.approve_lot = Some(named);
             world
                 .log
@@ -2930,8 +3155,11 @@ const FLOOR_APPROVALS_REFUSED: u64 = 190;
 const FLOOR_APPROVALS_REFUSED_MODE: u64 = 37;
 const FLOOR_LOTS_KEPT_QUEUED: u64 = 14;
 const FLOOR_REPAIRS: u64 = 680;
-const FLOOR_PINNED_KEPT: u64 = 600;
-const FLOOR_REPAIR_HELD_CHECKED: u64 = 700;
+const FLOOR_STICKY_CHECKED: u64 = 1600;
+const FLOOR_RE_EDITED_HELD: u64 = 100;
+const FLOOR_SCOPED_OVER_HELD: u64 = 20;
+const FLOOR_OLDER_ID_APPROVALS: u64 = 10;
+const FLOOR_PARTIAL_APPROVALS: u64 = 14;
 const FLOOR_FROZEN: u64 = 160;
 const FLOOR_RESOLVES: u64 = 5;
 const FLOOR_RESOLVES_REFUSED: u64 = 11;
@@ -2950,7 +3178,7 @@ const FLOOR_APPROVED_OVERWRITES: u64 = 15;
 const FLOOR_CHANGED_BEFORE_APPROVAL: u64 = 20;
 const FLOOR_HALF_HELD_CHECKED: u64 = 250;
 const FLOOR_OVERWRITES_PAST_LIMIT: u64 = 110;
-const FLOOR_REPLACED_AROUND_PINNED: u64 = 30;
+const FLOOR_REPLACED_AROUND_HELD: u64 = 22;
 
 /// Runs the seeds on every core; the smallest failing seed is reported.
 fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
@@ -3001,14 +3229,29 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
             ),
             ("repairs", &s.repairs, FLOOR_REPAIRS),
             (
-                "repair-held deletions kept",
-                &s.pinned_kept,
-                FLOOR_PINNED_KEPT,
+                "held changes checked in later rounds",
+                &s.sticky_checked,
+                FLOOR_STICKY_CHECKED,
             ),
             (
-                "repair-held deletions checked in later rounds",
-                &s.repair_held_checked,
-                FLOOR_REPAIR_HELD_CHECKED,
+                "held changes held again with a new state",
+                &s.re_edited_held,
+                FLOOR_RE_EDITED_HELD,
+            ),
+            (
+                "held changes a scoped round looked at",
+                &s.scoped_over_held,
+                FLOOR_SCOPED_OVER_HELD,
+            ),
+            (
+                "approvals with an older id",
+                &s.older_id_approvals,
+                FLOOR_OLDER_ID_APPROVALS,
+            ),
+            (
+                "partial approvals",
+                &s.partial_approvals,
+                FLOOR_PARTIAL_APPROVALS,
             ),
             ("frozen conflicts", &s.frozen, FLOOR_FROZEN),
             ("resolves", &s.resolves, FLOOR_RESOLVES),
@@ -3073,9 +3316,9 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
                 FLOOR_OVERWRITES_PAST_LIMIT,
             ),
             (
-                "folders replaced around a repair-held change",
-                &s.replaced_around_pinned,
-                FLOOR_REPLACED_AROUND_PINNED,
+                "folders replaced around a held change",
+                &s.replaced_around_held,
+                FLOOR_REPLACED_AROUND_HELD,
             ),
         ] {
             let floor = (per_1000 * runs / 1000).max(1);
@@ -3096,14 +3339,14 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
          {} progress records ({} by the timer), {} actions refused under concurrent changes, \
          {} one-sided checks, {} folders released, {} lots held, {} approvals \
          ({} deletions approved, {} refused as naming another lot, {} by the mode), \
-         {} lots kept while a restricted mode queued them, {} repairs ({} held deletions \
-         kept unapproved), {} frozen conflicts \
+         {} lots kept while a restricted mode queued them, {} repairs, {} held changes \
+         checked in later rounds ({} held again with a new state, {} looked at by scoped \
+         rounds), {} approvals with an older id, {} partial approvals, {} frozen conflicts \
          ({} kept while unreadable), {} resolves ({} refused as changed), {} files damaged, {} partial Windows outcomes recorded, {} races (gone or \
          unexpected), {} crashes checked against the trees, {} power cuts, {} snapshots \
-         written, {} rounds with a protected path contested, {} repair-held deletions \
-         checked in later rounds, {} held overwrites ({} by a folder, {} approved, {} changed \
+         written, {} rounds with a protected path contested, {} held overwrites ({} by a folder, {} approved, {} changed \
          before approval), {} held changes below a replaced path, {} rounds past the \
-         threshold only with overwrites, {} folders replaced around a repair-held change",
+         threshold only with overwrites, {} folders replaced around a held change",
         n(&s.rounds),
         n(&s.first_sync_compared),
         n(&s.actions),
@@ -3134,7 +3377,11 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.approvals_refused_mode),
         n(&s.lots_kept_queued),
         n(&s.repairs),
-        n(&s.pinned_kept),
+        n(&s.sticky_checked),
+        n(&s.re_edited_held),
+        n(&s.scoped_over_held),
+        n(&s.older_id_approvals),
+        n(&s.partial_approvals),
         n(&s.frozen),
         n(&s.frozen_kept_unreadable),
         n(&s.resolves),
@@ -3146,14 +3393,13 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
         n(&s.power_cuts),
         n(&s.compactions),
         n(&s.protected_contested),
-        n(&s.repair_held_checked),
         n(&s.held_overwrites),
         n(&s.held_folder_replacements),
         n(&s.approved_overwrites),
         n(&s.changed_before_approval),
         n(&s.half_held_checked),
         n(&s.overwrites_past_limit),
-        n(&s.replaced_around_pinned),
+        n(&s.replaced_around_held),
     );
 }
 

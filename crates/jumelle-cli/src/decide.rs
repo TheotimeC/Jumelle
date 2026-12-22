@@ -3,7 +3,7 @@
 
 use crate::config::{self, Resolved, SyncArgs, TransportArg};
 use clap::{Args, ValueEnum};
-use jumelle::{PendingDecisions, Session, Side, SyncReport, human_bytes, printable};
+use jumelle::{PendingDecisions, Session, Side, SkipReason, SyncReport, human_bytes, printable};
 use std::{io, path::PathBuf};
 
 /// The folder pair, as for `jumelle restore`.
@@ -140,7 +140,35 @@ pub fn approve(args: &ApproveArgs) -> io::Result<u8> {
     let (report, code) = decide_here(&r, "approve", &crate::engine::wsl, |s| run_approve(s, lot))
         .map_err(|e| crate::route::busy_here("approve", e))?;
     crate::print_report(&report, out);
+    print_left_held(lot, &report, out);
     Ok(code)
+}
+
+/// After `jumelle approve <lot>`, says how many held changes it left waiting, and why.
+pub(crate) fn print_left_held(lot: u64, report: &SyncReport, out: crate::Output) {
+    if let (Some(note), false) = (left_held(lot, report), out.json) {
+        println!("{note}");
+    }
+}
+
+/// The changes an approval of `lot` left held (ADR 0021): those held again with a new
+/// version after `lot` listed them, changed on either side since, or held for the first
+/// time by this round. They wait under the lot's current id.
+fn left_held(lot: u64, report: &SyncReport) -> Option<String> {
+    let current = report.held_lot?;
+    let left = (report.skipped.iter())
+        .filter(|s| {
+            matches!(
+                s.reason,
+                SkipReason::MassDeletion | SkipReason::MassOverwrite
+            )
+        })
+        .count();
+    Some(format!(
+        "{left} held change(s) not applied: new, or changed since lot {lot} listed them (held \
+         again with a new version, or changed on a side); they wait as lot {current}: check \
+         them with `jumelle conflicts`, then `jumelle approve {current}`"
+    ))
 }
 
 /// Runs a decision here, in a session of its own, and records it in the pair's
@@ -178,7 +206,8 @@ fn run_resolve(session: &mut Session, path: &str, keep: Side) -> io::Result<(Syn
 }
 
 /// Approves lot `lot`. Exit codes as for `jumelle sync` (0 in sync, 1 something left);
-/// an unknown or superseded lot is an error (exit code 2).
+/// an id the waiting lot was never issued, or under which nothing still waits as it was,
+/// is an error (exit code 2).
 fn run_approve(session: &mut Session, lot: u64) -> io::Result<(SyncReport, u8)> {
     let report = session.approve(lot)?;
     let code = if report.is_converged() { 0 } else { 1 };
@@ -490,9 +519,10 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_sync_supersedes_a_held_lot() {
+    fn an_older_id_approves_what_it_listed_and_the_rest_keeps_waiting() {
         let p = Pair::new();
-        for name in ["a", "b", "c", "d", "e"] {
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        for name in names {
             p.write(Side::Windows, name, name);
         }
         p.sync();
@@ -500,15 +530,46 @@ mod tests {
             fs::remove_file(p.root(Side::Wsl).join(name)).unwrap();
         }
         let first = p.sync().0.held_lot.unwrap();
-        fs::remove_file(p.root(Side::Wsl).join("d")).unwrap();
+        // A later sync holds more: they join the lot under a new id; the first id still
+        // approves what it listed.
+        for name in ["d", "e", "f"] {
+            fs::remove_file(p.root(Side::Wsl).join(name)).unwrap();
+        }
         let second = p.sync().0.held_lot.unwrap();
         assert!(second > first);
-        let e = p.with_session(|s| run_approve(s, first).unwrap_err());
-        assert!(e.to_string().contains("superseded"), "{e}");
-        let (_, code) = p.with_session(|s| run_approve(s, second)).unwrap();
+        let (report, code) = p.with_session(|s| run_approve(s, first)).unwrap();
+        // Something is left (held): exit code 1, as for a sync.
+        assert_eq!(code, 1, "{report:?}");
+        for name in ["a", "b", "c"] {
+            assert_eq!(p.read(Side::Windows, name), None, "{name}");
+        }
+        for name in ["d", "e", "f", "g"] {
+            assert!(p.read(Side::Windows, name).is_some(), "{name}");
+        }
+        assert_eq!(report.held_lot, Some(second));
+        let note = left_held(first, &report).expect("left held");
+        assert!(
+            note.starts_with("3 held change(s) not applied")
+                && note.contains(&format!("jumelle approve {second}")),
+            "{note}"
+        );
+        // An id never issued is refused, naming the waiting lot.
+        let e = p.with_session(|s| run_approve(s, second + 1).unwrap_err());
+        assert!(
+            e.to_string()
+                .contains(&format!("the lot waiting for approval is {second}")),
+            "{e}"
+        );
+        let (report, code) = p.with_session(|s| run_approve(s, second)).unwrap();
         assert_eq!(code, 0);
-        assert_eq!(p.read(Side::Windows, "d"), None);
-        assert!(Path::new(&p.root(Side::Windows).join("e")).exists());
+        assert_eq!(left_held(second, &report), None);
+        for name in ["d", "e", "f"] {
+            assert_eq!(p.read(Side::Windows, name), None, "{name}");
+        }
+        assert!(Path::new(&p.root(Side::Windows).join("g")).exists());
+        // Applied: no id is waiting any more.
+        let e = p.with_session(|s| run_approve(s, first).unwrap_err());
+        assert!(e.to_string().contains("no changes are waiting"), "{e}");
     }
 
     #[test]

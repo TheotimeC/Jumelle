@@ -317,15 +317,16 @@ impl Session {
         self.pending_decisions().held
     }
 
-    /// Applies the deletions of the held lot `lot` (SPEC §8.6, ADR 0017) in a full round:
-    /// each one only if both sides still hold exactly what they held when it was held
-    /// back; anything that changed since is reconciled as usual, and deletions beyond the
-    /// threshold that were not in the lot are held again (a new lot). The round is
-    /// otherwise a normal sync, journaled like any other.
+    /// Applies the held changes lot id `lot` showed (SPEC §8.6, ADR 0017, ADR 0021) in a
+    /// full round: those first held at or before `lot`, each one only if both sides still
+    /// hold exactly what they held when it was last held. The other changes of the lot
+    /// (held again with a new version after `lot`, or changed since) stay held under the
+    /// lot's current id, and are listed as held in the report. The round is otherwise a
+    /// normal sync, journaled like any other.
     ///
-    /// Fails with [`io::ErrorKind::NotFound`] if `lot` is not the lot waiting for
-    /// approval (unknown, already applied, or superseded by a newer one); the session
-    /// stays usable.
+    /// Fails with [`io::ErrorKind::NotFound`] if `lot` was not issued to the waiting lot
+    /// (unknown, already applied, or older than the ids it remembers), or if nothing held
+    /// at `lot` still waits as recorded; the session stays usable.
     pub fn approve(&mut self, lot: u64) -> io::Result<SyncReport> {
         if self.options.direction == crate::Direction::Neither {
             return Err(io::Error::new(
@@ -333,7 +334,7 @@ impl Session {
                 "the session is paused: nothing is applied, so no held change can be approved (choose another mode first)",
             ));
         }
-        let held = (self.decisions.waiting_lot(lot).cloned())
+        let held = (self.decisions.waiting_lot(lot))
             .map_err(|why| io::Error::new(io::ErrorKind::NotFound, why))?;
         if let Some(why) = crate::decisions::mode_refuses(&held, self.options.direction) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
@@ -766,7 +767,7 @@ impl Session {
         let rules = self.rules(special.resolve.map(|(r, keep)| (r.path.as_str(), keep)))?;
         let only = special.resolve.map(|(r, _)| r.path.as_str());
         let approved = special.approve.map(HeldLotRecord::approved);
-        let pinned = self.decisions.held.as_ref().and_then(HeldLotRecord::pinned);
+        let waiting = self.decisions.held.as_ref().map(HeldLotRecord::approved);
         let first = self.saved.is_none();
         // Pruning walks the trash: only after full rounds, not after every watch event.
         let prune = (!options.dry_run && scope.is_none()).then_some(TrashLimits {
@@ -939,7 +940,7 @@ impl Session {
             },
             allow_mass_delete: options.mass_allowed(scope.is_none() && only.is_none()),
             approved: approved.as_ref(),
-            pinned: pinned.as_ref(),
+            waiting: waiting.as_ref(),
         };
         let actions = reconcile(&inputs);
         report.queued = actions
@@ -980,23 +981,11 @@ impl Session {
             journal::changes(agreed, &actions, &HashSet::new())
         };
         let (early, now) = Early::new(&actions, &targets);
-        // Held deletions other than the waiting lot's make a new lot: its id is the
-        // sequence number of this round's intent, written even if nothing else changes.
+        // A change that joins the held lot, or takes a new state there, gives the lot a new
+        // id: the sequence number of this round's intent, written even if nothing else
+        // changes.
         let decided = Decided::new(scope, only, scan_skipped.iter().map(String::as_str));
-        let held = held_round(
-            self.decisions.held.as_ref(),
-            &actions,
-            scope.is_none(),
-            options.direction,
-            &decided,
-            |path| {
-                [
-                    journal::view_state(&windows, path),
-                    journal::view_state(&wsl, path),
-                ]
-            },
-            self.options.hold_for_approval,
-        );
+        let held = held_round(self.decisions.held.as_ref(), &actions, &decided);
         let lot = match &mut self.store {
             Some(store) if !actions.is_empty() || held.change == HeldChange::New => {
                 let intent = Intent {
@@ -1035,7 +1024,7 @@ impl Session {
         };
         if inputs.allow_mass_delete && actions.mass_approved {
             // A one-round `--allow-mass-delete` is used up once a plan that needed it (past
-            // the threshold, or applying a change `jumelle repair` held) starts to apply,
+            // the threshold, or applying a change of the held lot) starts to apply,
             // even if the round then fails: a peer that breaks every round must not keep it
             // for the changes made since (ADR 0021).
             options.mass_round_done();
