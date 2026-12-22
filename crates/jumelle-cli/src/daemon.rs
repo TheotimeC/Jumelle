@@ -883,8 +883,9 @@ impl Host {
         name: &str,
         config: &Path,
         windows_root: Option<&Path>,
+        store_dir: Option<&Path>,
     ) -> Result<(), registry::RegistryError> {
-        check_placement_in(&self.registry_path, name, config, windows_root)
+        check_placement_in(&self.registry_path, name, config, windows_root, store_dir)
     }
 
     /// The config the registry lists for `name`, if it lists it.
@@ -916,14 +917,12 @@ fn check_placement_in(
     name: &str,
     config: &Path,
     windows_root: Option<&Path>,
+    store_dir: Option<&Path>,
 ) -> Result<(), registry::RegistryError> {
     let registry = Registry::load(registry_path)?;
-    registry::check_placement(
-        name,
-        config,
-        windows_root,
-        &registry::placed(&registry, name),
-    )
+    let others = registry::placed(&registry, name);
+    registry::check_placement(name, config, windows_root, &others)?;
+    registry::check_stores(name, store_dir, windows_root, &others)
 }
 
 fn refused(e: impl std::fmt::Display) -> Reply {
@@ -1089,7 +1088,8 @@ impl Worker {
                     continue;
                 }
             };
-            if let Err(e) = check_placement_in(&self.registry_path, &self.name, &self.config, None)
+            if let Err(e) =
+                check_placement_in(&self.registry_path, &self.name, &self.config, None, None)
             {
                 self.log.line(&self.name, &format!("not started: {e}"));
                 self.set_note(format!("error: {e}"));
@@ -1312,10 +1312,12 @@ impl Daemon {
             Err(e) => return refused(e),
         };
         let _changes = self.host.changes();
-        if let Err(e) = self
-            .host
-            .check_placement(name, &config, Some(&r.pair.windows_root))
-        {
+        if let Err(e) = self.host.check_placement(
+            name,
+            &config,
+            Some(&r.pair.windows_root),
+            r.store_dir.as_deref(),
+        ) {
             return refused(e);
         }
         if self.host.pick(Some(name)).is_ok() {

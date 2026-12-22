@@ -268,6 +268,8 @@ pub struct Placed {
     pub name: String,
     pub config: PathBuf,
     pub windows_root: PathBuf,
+    /// Its `store-dir`, if it has one (ADR 0022).
+    pub store_dir: Option<PathBuf>,
 }
 
 /// The registered sessions other than `except`, with their Windows folders (a session
@@ -278,7 +280,7 @@ pub fn placed(registry: &Registry, except: &str) -> Vec<Placed> {
         .iter()
         .filter(|e| !e.name.eq_ignore_ascii_case(except))
         .filter_map(|e| {
-            let r = crate::config::resolve(&crate::config::SyncArgs {
+            let r = crate::config::resolve_unregistered(&crate::config::SyncArgs {
                 config: Some(e.config.clone()),
                 ..Default::default()
             })
@@ -287,6 +289,7 @@ pub fn placed(registry: &Registry, except: &str) -> Vec<Placed> {
                 name: e.name.clone(),
                 config: e.config.clone(),
                 windows_root: r.pair.windows_root,
+                store_dir: r.store_dir,
             })
         })
         .collect()
@@ -346,8 +349,49 @@ pub fn check_placement(
     Ok(())
 }
 
+/// Refuses Windows stores (`store-dir`, ADR 0022) the WSL side of a registered pair could
+/// write, which would let it forge a tree identity or reach kept versions: `store`
+/// inside another session's Windows folder, and, with `windows_root` (adding a session),
+/// another session's store inside this pair's Windows folder.
+pub fn check_stores(
+    name: &str,
+    store: Option<&Path>,
+    windows_root: Option<&Path>,
+    others: &[Placed],
+) -> Result<(), RegistryError> {
+    use jumelle::printable;
+    let shown = |p: &Path| printable(&p.display().to_string()).into_owned();
+    for other in others {
+        if let Some(store) = store
+            && crate::config::inside_folder(store, &other.windows_root).is_some()
+        {
+            return Err(RegistryError::Exposed(format!(
+                "the store-dir of {} ({}) is inside the Windows folder of session `{}`, where                  its WSL side can write: move it out",
+                if name.is_empty() {
+                    "this pair".to_owned()
+                } else {
+                    format!("session `{}`", printable(name))
+                },
+                shown(store),
+                printable(&other.name)
+            )));
+        }
+        if let (Some(root), Some(theirs)) = (windows_root, &other.store_dir)
+            && crate::config::inside_folder(theirs, root).is_some()
+        {
+            return Err(RegistryError::Exposed(format!(
+                "the Windows folder of session `{}` holds the store-dir of session `{}` ({}),                  which the WSL side could then write: move that store out first",
+                printable(name),
+                printable(&other.name),
+                shown(theirs)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A path on a share or a device rather than a local drive (`C:\...`, `\\?\C:\...`).
-fn on_share(path: &Path) -> bool {
+pub(crate) fn on_share(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -545,12 +589,34 @@ mod tests {
     }
 
     #[test]
+    fn a_store_inside_another_pair_or_holding_one_is_refused() {
+        let root = std::env::temp_dir().join("jumelle-store-placement");
+        let b = Placed {
+            name: "b".into(),
+            config: root.join("conf").join("b.toml"),
+            windows_root: root.join("b"),
+            store_dir: Some(root.join("a").join("b-stores")),
+        };
+        let others = [b];
+        let ok = check_stores("a", Some(&root.join("stores")), None, &others);
+        assert!(ok.is_ok(), "{ok:?}");
+        // a's store in b's Windows folder: b's WSL side could write it.
+        let got = check_stores("a", Some(&root.join("b").join("s")), None, &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        // Adding a, whose Windows folder holds b's store.
+        let got = check_stores("a", None, Some(&root.join("a")), &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        assert!(check_stores("a", None, Some(&root.join("c")), &others).is_ok());
+    }
+
+    #[test]
     fn a_config_inside_another_pair_is_refused_unless_protected_there() {
         let root = std::env::temp_dir().join("jumelle-placement");
         let b = Placed {
             name: "b".into(),
             config: root.join("conf").join("b.toml"),
             windows_root: root.join("b"),
+            store_dir: None,
         };
         let others = [b.clone()];
         // Any other name inside b's Windows folder: WSL syncs it.
@@ -594,6 +660,7 @@ mod tests {
             name: "b".into(),
             config: base.join("b.toml"),
             windows_root: b_root.clone(),
+            store_dir: None,
         }];
         // The canonical (`\\?\C:\...` on Windows) spelling of b's folder.
         let canonical = std::fs::canonicalize(&b_root).unwrap();
