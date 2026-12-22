@@ -4,8 +4,8 @@
 use crate::peer::Duplex;
 use crate::trace::trace;
 use crate::{
-    ConflictPolicy, DEFAULT_IGNORE_FILE, PendingDecisions, Progress, Side, SkipReason, Skipped,
-    SyncOptions, SyncReport,
+    ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, PendingDecisions, Progress, Side, SkipReason,
+    Skipped, SyncOptions, SyncReport,
     apply::{Applied, LocalPlan, apply},
     conflict_rules::Rules,
     decisions::{
@@ -1384,8 +1384,9 @@ impl Session {
     /// and the mass-change guard does not hold back the deletions of a small tree.
     /// (Without `store-dir`, a wiped folder loses its `.jumelle/id` and the identity
     /// check refuses it.) The files counted: those the scan found, plus, in a round
-    /// limited to a scope, the agreed files outside it (left as they are); agreed files
-    /// excluded now do not count. Empty folders left behind count as nothing. A scan that
+    /// limited to a scope, the agreed files outside it that are still on disk (looked up
+    /// until one is found, so a folder wiped one subfolder at a time is refused too);
+    /// agreed files excluded now do not count. Empty folders left behind count as nothing. A scan that
     /// could not read something proceeds (it holds those paths at their agreed state).
     /// So does a round where WSL holds none of the agreed files either: both sides were
     /// emptied (the remedy the refusal names), so the round only records it.
@@ -1407,14 +1408,21 @@ impl Session {
         let synced =
             |path: &&String| !ignore.is_some_and(|gi| crate::scope::is_ignored(gi, path, false));
         let outside = |path: &String| scope.is_some_and(|s| !s.covers(path));
-        let (count, kept, in_wsl) =
-            (saved.agreed.files.keys().filter(synced)).fold((0, 0, 0), |(n, k, w), p| {
-                let on_wsl = usize::from(wsl.contains_key(p));
-                (n + 1, k + usize::from(outside(p)), w + on_wsl)
+        let (count, in_wsl) = (saved.agreed.files.keys().filter(synced))
+            .fold((0, 0), |(n, w), p| {
+                (n + 1, w + usize::from(wsl.contains_key(p)))
             });
-        if count == 0 || kept > 0 || in_wsl == 0 {
+        if count == 0 || in_wsl == 0 {
             return Ok(());
         }
+        let mut elsewhere = (saved.agreed.files.keys().filter(synced)).filter(|p| outside(p));
+        if elsewhere.any(|p| self.still_on_windows(p)) {
+            return Ok(());
+        }
+        let copy_back = match self.options.direction {
+            Direction::Both | Direction::ToWindows => "",
+            _ => " in two-way mode (this mode copies nothing to Windows)",
+        };
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -1422,12 +1430,24 @@ impl Session {
                  at the last sync, {in_wsl} of them still in WSL: an emptied folder is not \
                  treated as deleting everything, and nothing was changed. If you emptied it \
                  on purpose, delete the files in WSL instead (the next round then records \
-                 that both sides are empty), or run again with --reset-state to copy the WSL \
-                 files back (a first sync, which deletes nothing; for a session the daemon \
+                 that both sides are empty), or run again with --reset-state{copy_back} to \
+                 copy the WSL files back (a first sync, which deletes nothing; for a session the daemon \
                  runs: `jumelle run <session> --take-over --reset-state`)",
                 self.root.display(),
             ),
         ))
+    }
+
+    /// False only when the agreed file `path` is known to be gone from Windows (nothing
+    /// there, or a folder). What cannot be looked up counts as present, as an unreadable
+    /// entry does in a full scan. Links are not followed.
+    fn still_on_windows(&self, path: &str) -> bool {
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let found = (self.tree.dir(parent, false)).and_then(|dir| dir.symlink_metadata(name));
+        match found {
+            Ok(m) => crate::tree::kind(&m) != crate::tree::Kind::Dir,
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
     }
 
     /// Ends a round that applies nothing (a dry run, or a round refused after the scans):
@@ -2202,6 +2222,81 @@ mod tests {
         assert_eq!(connect("one")?.sync()?.to_windows, 1);
         assert!(connect("two")?.sync()?.is_converged());
         assert_eq!(fs::read(tmp.path().join("two").join("a"))?, b"one's edit");
+        Ok(())
+    }
+
+    /// One round of an open session after `change`, limited to `scope`.
+    #[cfg(windows)]
+    fn scoped_round(
+        direction: Direction,
+        scope: &[&str],
+        change: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<(io::Result<SyncReport>, usize)> {
+        let tmp = tempfile::tempdir()?;
+        let (local, remote) = (tmp.path().join("w"), tmp.path().join("r"));
+        for dir in ["a", "b"] {
+            fs::create_dir_all(local.join(dir))?;
+            fs::write(local.join(dir).join("x"), dir)?;
+        }
+        fs::create_dir_all(&remote)?;
+        let (from_peer, to_controller) = io::pipe()?;
+        let (from_controller, to_peer) = io::pipe()?;
+        let served = remote.clone();
+        std::thread::spawn(move || crate::serve(&served, from_controller, to_controller));
+        let options = SyncOptions::default()
+            .state_dir(Some(tmp.path().join("state")))
+            .hash_cache_dir(None)
+            .windows_store(Some(tmp.path().join("stores")));
+        let (input, output) = (Box::new(from_peer), Box::new(to_peer));
+        let mut session = Session::open(
+            &local,
+            input,
+            output,
+            options,
+            None,
+            Some(("/scoped", "test")),
+        )?;
+        session.sync()?;
+        change(&local)?;
+        session.set_direction(direction);
+        let mut dirs = Scope::default();
+        scope.iter().for_each(|dir| dirs.add_deep(dir));
+        let result = session.sync_scoped(Some(&dirs));
+        let left = ["a/x", "b/x"].iter().filter(|p| remote.join(p).exists());
+        Ok((result, left.count()))
+    }
+
+    /// File events turn a wipe into rounds limited to some folders: the files outside
+    /// such a round count as present only if they still are on disk.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_wiped_one_subfolder_at_a_time_is_refused() -> io::Result<()> {
+        // Every file deleted, the round looks at `a` only (`del /s`, then Explorer).
+        type Change = fn(&Path) -> io::Result<()>;
+        let files: Change = |w| {
+            fs::remove_file(w.join("a/x"))?;
+            fs::remove_file(w.join("b/x"))
+        };
+        let folders: Change = |w| {
+            fs::remove_dir_all(w.join("a"))?;
+            fs::remove_dir_all(w.join("b"))
+        };
+        for wipe in [files, folders] {
+            let (result, left) = scoped_round(Direction::Both, &["a"], wipe)?;
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("holds no synced file"), "{e}");
+            assert!(e.contains("with --reset-state to copy"), "{e}");
+            assert_eq!(left, 2, "nothing deleted in WSL");
+        }
+        // `b` still there: an ordinary deletion.
+        let one: Change = |w| fs::remove_dir_all(w.join("a"));
+        let (result, left) = scoped_round(Direction::Both, &["a"], one)?;
+        assert_eq!((result?.deleted.len(), left), (1, 1));
+        // The mode that copies nothing to Windows: the advice says to leave it.
+        let (result, left) = scoped_round(Direction::ToWsl, &["a", "b"], files)?;
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("with --reset-state in two-way mode"), "{e}");
+        assert_eq!(left, 2);
         Ok(())
     }
 

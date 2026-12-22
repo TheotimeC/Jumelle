@@ -341,7 +341,11 @@ profile; a relative path is relative to the config file. The WSL side keeps its 
   WSL (empty folders left behind do not count). Delete those files in WSL instead (the
   next sync then records that both sides are empty), or run `--reset-state` to copy the
   WSL files back; for a session the daemon runs, `jumelle run <session> --take-over
-  --reset-state`. This also refuses deleting the very last file of the folder on
+  --reset-state` (in two-way mode: `pull-only` copies nothing to Windows). The same holds
+  when `run` or the daemon notices the files going folder by folder: once none of them is
+  left on Windows, the round is refused. Subfolders deleted slowly, one after another, are
+  ordinary deletions until then (kept in WSL's trash). This also refuses deleting the very
+  last file of the folder on
   Windows: delete it in WSL.
 - Reports then give kept Windows versions as absolute paths in the store
   (`C:\Users\me\.jumelle-stores\5924...\trash\20261222T103354Z-e88c\src\main.rs`);

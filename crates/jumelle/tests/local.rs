@@ -2310,6 +2310,14 @@ fn crash_loop(external: bool) -> io::Result<()> {
                 }
             }
         }
+        // With `store-dir`, a Windows folder left without any file is refused on purpose
+        // (ADR 0022, tested on its own): leave one.
+        let is_file = |f: &String| !f.contains(".jumelle-tmp-");
+        if external && !listing(&p.path(Side::Windows, "")).iter().any(is_file) {
+            let path = random_path(&mut rng);
+            let id = write_new(&mut rng, &p.path(Side::Windows, &path))?;
+            changed[0].insert(path, Some(id));
+        }
         if let Some((agreed, _)) = &baseline {
             for (s, side) in [Side::Windows, Side::Wsl].into_iter().enumerate() {
                 let mut paths: BTreeSet<String> = listing(&p.path(side, "")).into_iter().collect();

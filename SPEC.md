@@ -804,7 +804,8 @@ The path guard, used for every write, rename, trash and conflict placement:
 > sync that would create a store refuses while another store in the same store-dir is
 > bound to the root (a renamed folder's, or a second pair's of the same folder when that
 > store's record names this folder: `--reset-state` then creates a store of its own). A
-> round whose full scan finds no synced file in the Windows folder, nothing unreadable,
+> round that finds no synced file left in the Windows folder (one limited to some folders
+> looks up the files outside them), nothing unreadable,
 > while the agreed state holds non-excluded files and WSL still holds at least one of
 > them, is refused too (an emptied folder keeps its file id); with WSL emptied as well,
 > the round records it.
