@@ -62,6 +62,12 @@ pub const MIN_RATE: u64 = 1 << 20;
 /// The longest the peer sleeps for its limits in one round (see the module comment).
 pub const PEER_BUDGET: Duration = Duration::from_secs(30);
 
+/// The longest [`Pacer::prepay`] sleeps in one round. The urgent copies' sizes come from
+/// the scans, the WSL ones from an untrusted peer: what a claimed size makes this side
+/// sleep without the bytes ever arriving is bounded by this; bytes past it are charged
+/// as they arrive.
+pub const PREPAY_MAX: Duration = Duration::from_secs(30);
+
 /// The longest one sleep lasts before the stop is looked at again.
 const SLICE: Duration = Duration::from_millis(50);
 
@@ -268,6 +274,9 @@ pub(crate) struct Pacer {
     /// The stop that lifts the pacing, if any.
     stop: Mutex<Option<StopToken>>,
     lifted: AtomicBool,
+    /// What [`prepay`](Self::prepay) paid for and urgent copies have not used yet, on this
+    /// side and the other.
+    credit: Mutex<(u64, u64)>,
     /// The old-peer warning was given (once per pacer).
     warned: AtomicBool,
     /// Time spent sleeping, for traces and measurements.
@@ -328,6 +337,7 @@ impl Pacer {
             left: Mutex::new(budget),
             stop: Mutex::new(None),
             lifted: AtomicBool::new(false),
+            credit: Mutex::new((0, 0)),
             warned: AtomicBool::new(false),
             slept: Mutex::new(Duration::ZERO),
         }
@@ -379,17 +389,26 @@ impl Pacer {
     }
 
     /// Before a round's intent, pays for the copies that will run urgent (they replace a
-    /// file moved aside): `own` bytes on this side, `other` on the other side. Holds
-    /// nothing while it sleeps; a stop ends it.
+    /// file moved aside): `own` bytes on this side, `other` on the other side, at most
+    /// [`PREPAY_MAX`] of each side's rate. Urgent copies then use this credit, and what
+    /// they send past it is charged as it arrives, without sleeping. Holds nothing while
+    /// it sleeps; a stop ends it.
     pub(crate) fn prepay(&self, own: u64, other: u64) {
         let now = self.clock.now();
         let mut wait = Duration::ZERO;
-        if let Some(b) = &self.own {
-            wait = wait.max(lock(b).charge(now, own as f64));
+        let mut paid = (0, 0);
+        for (bucket, bytes, slot) in [
+            (&self.own, own, &mut paid.0),
+            (&self.other, other, &mut paid.1),
+        ] {
+            if let Some(b) = bucket {
+                let mut b = lock(b);
+                let most = (b.rate * PREPAY_MAX.as_secs_f64()) as u64;
+                *slot = bytes.min(most);
+                wait = wait.max(b.charge(now, *slot as f64));
+            }
         }
-        if let Some(b) = &self.other {
-            wait = wait.max(lock(b).charge(now, other as f64));
-        }
+        *lock(&self.credit) = paid;
         if !wait.is_zero() {
             trace!(
                 "limits",
@@ -397,6 +416,22 @@ impl Pacer {
             );
         }
         self.pause(wait);
+    }
+
+    /// Bytes of an urgent copy: taken from the prepaid credit, the rest charged as debt.
+    fn urgent(&self, bytes: u64) {
+        let now = self.clock.now();
+        let mut guard = lock(&self.credit);
+        let (own, other) = &mut *guard;
+        for (bucket, left) in [(&self.own, own), (&self.other, other)] {
+            let used = bytes.min(*left);
+            *left -= used;
+            if let Some(b) = bucket
+                && bytes > used
+            {
+                lock(b).charge(now, (bytes - used) as f64);
+            }
+        }
     }
 
     /// Sleeps `wait`, in slices, until a stop lifts the pacing; never more than the
@@ -526,10 +561,11 @@ impl<'p> Worker<'p> {
     }
 
     /// Charges `bytes` of a copy: this side's bytes and the other side's. Urgent copies
-    /// were paid before the round's intent and are not charged again.
+    /// use what was paid before the round's intent and never sleep.
     pub(crate) fn transfer(&mut self, bytes: u64) {
         let Some(p) = self.pacer else { return };
         if !self.calm {
+            p.urgent(bytes);
             return;
         }
         let now = p.clock.now();
@@ -738,17 +774,47 @@ mod tests {
     #[test]
     fn urgent_copies_are_prepaid_before_the_intent_and_not_charged_again() {
         let (clock, p) = pacer(rate(MIB), 1, None);
-        p.prepay(5 * MIB, 3 * MIB);
-        // 5 MiB on this side: 4 s past the burst (the other side's 3 MiB: 2 s).
+        p.prepay(5 * MIB, 5 * MIB);
+        // 5 MiB on each side: 4 s past the burst.
         assert!((clock.now().as_secs_f64() - 4.0).abs() < 0.01);
         let mut w = p.worker(false);
-        w.transfer(100 * MIB);
+        w.transfer(5 * MIB);
+        assert!(
+            (clock.now().as_secs_f64() - 4.0).abs() < 0.01,
+            "never asleep"
+        );
         let mut calm = p.worker(true);
         let before = clock.now();
         calm.transfer(MIB);
         assert!(
             (clock.now() - before).as_secs_f64() <= 1.01,
             "urgent copies were not charged twice"
+        );
+    }
+
+    #[test]
+    fn a_claimed_size_buys_at_most_the_prepay_bound_and_real_bytes_are_charged() {
+        // A peer claims 10 GiB of urgent copies at 1 MiB/s: 30 s of sleep, not hours.
+        let (clock, p) = pacer(rate(MIB), 1, None);
+        p.prepay(10 << 30, 10 << 30);
+        let slept = clock.now();
+        assert!(slept <= PREPAY_MAX, "slept {slept:?}");
+        // It never sends them: nothing more is owed.
+        let mut calm = p.worker(true);
+        calm.transfer(MIB);
+        assert!(clock.now() - slept <= Duration::from_millis(1010));
+        // Bytes past the credit that do arrive are charged, and paid by calm work.
+        let (clock, p) = pacer(rate(MIB), 1, None);
+        p.prepay(2 * MIB, 2 * MIB);
+        let mut urgent = p.worker(false);
+        urgent.transfer(12 * MIB);
+        let before = clock.now();
+        let mut calm = p.worker(true);
+        calm.transfer(1);
+        assert!(
+            clock.now() - before >= Duration::from_secs(9),
+            "{:?}",
+            clock.now() - before
         );
     }
 
