@@ -1376,6 +1376,71 @@ fn lot_ids_never_go_backwards_when_the_state_folder_is_dropped() -> io::Result<(
     Ok(())
 }
 
+/// `approve` with an id printed before a held file was saved again in WSL (ADR 0021):
+/// it applies what it listed and is unchanged since; the re-edited file waits under the
+/// lot's new id, Windows' version untouched, until that id is approved.
+#[test]
+fn an_older_id_approves_what_it_listed_while_a_file_is_edited_again() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let options = || {
+        SyncOptions::default()
+            .state_dir(Some(state.clone()))
+            .mass_delete(3, 0.0)
+    };
+    let name = |i: usize| format!("d{}/f{i}", i % 3);
+    for i in 0..6 {
+        p.write(Side::Windows, &name(i), b"windows");
+    }
+    p.sync(options())?;
+    for i in 0..6 {
+        p.write(Side::Wsl, &name(i), b"wsl 1");
+    }
+    let r = p.sync(options())?;
+    let listed = r.held_lot.expect("six overwrites past the limit of 3");
+    // WSL saves one held file again while the user reads the list.
+    p.write(Side::Wsl, &name(0), b"wsl 2");
+    let r = p.sync(options())?;
+    let current = r.held_lot.expect("still held");
+    assert!(
+        current > listed,
+        "a new version, a new id: {current} after {listed}"
+    );
+    assert_eq!(
+        p.read(Side::Windows, &name(0)).as_deref(),
+        Some(&b"windows"[..])
+    );
+    // The id printed first applies the five unchanged ones only.
+    let mut c = p.connect(options())?;
+    let r = c.session.as_mut().unwrap().approve(listed)?;
+    assert_eq!(r.held_lot, Some(current), "{r:?}");
+    for i in 1..6 {
+        assert_eq!(
+            p.read(Side::Windows, &name(i)).as_deref(),
+            Some(&b"wsl 1"[..])
+        );
+    }
+    assert_eq!(
+        p.read(Side::Windows, &name(0)).as_deref(),
+        Some(&b"windows"[..])
+    );
+    // Nothing it listed waits as it was any more: refused, naming the waiting lot.
+    let e = c.session.as_mut().unwrap().approve(listed).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    assert!(
+        e.to_string()
+            .contains(&format!("the lot waiting for approval is {current}")),
+        "{e}"
+    );
+    let r = c.session.as_mut().unwrap().approve(current)?;
+    assert!(r.is_converged() && r.held_lot.is_none(), "{r:?}");
+    assert_eq!(
+        p.read(Side::Windows, &name(0)).as_deref(),
+        Some(&b"wsl 2"[..])
+    );
+    Ok(())
+}
+
 #[test]
 fn deletions_repair_held_wait_for_approval_across_sessions() -> io::Result<()> {
     let p = Pair::new();

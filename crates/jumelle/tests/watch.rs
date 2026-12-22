@@ -202,6 +202,136 @@ fn watch_propagates_edits_deletions_and_folder_deletions() -> io::Result<()> {
     result
 }
 
+/// A lot held by the mass-change guard is not drained by the targeted rounds of a watch
+/// (ADR 0021): six WSL edits in three folders, limit 3, are held by the first round; an
+/// edit in WSL of a held file, or a new file next to held ones, triggers a round over that
+/// folder only, which holds them still (two per folder, under the limit) and applies the
+/// rest.
+#[test]
+fn targeted_rounds_of_a_watch_never_drain_a_held_lot() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (local, remote) = (tmp.path().join("windows"), tmp.path().join("wsl"));
+    let state = tmp.path().join("state");
+    fs::create_dir(&local)?;
+    fs::create_dir(&remote)?;
+    let name = |i: usize| format!("d{}/f{i}", i % 3);
+    for i in 0..6 {
+        fs::create_dir_all(local.join(format!("d{}", i % 3)))?;
+        fs::write(local.join(name(i)), b"windows")?;
+    }
+    let sync_options = SyncOptions::default()
+        .state_dir(Some(state))
+        .mass_delete(3, 0.0);
+    let connect =
+        |options: SyncOptions| -> io::Result<(Session, std::thread::JoinHandle<io::Result<()>>)> {
+            let (from_peer, to_controller) = io::pipe()?;
+            let (from_controller, to_peer) = io::pipe()?;
+            let root = remote.clone();
+            let peer = std::thread::spawn(move || serve(&root, from_controller, to_controller));
+            Ok((
+                Session::from_streams(&local, from_peer, to_peer, options)?,
+                peer,
+            ))
+        };
+    let (mut session, peer) = connect(sync_options.clone())?;
+    session.sync()?;
+    drop(session);
+    peer.join().unwrap()?;
+    for i in 0..6 {
+        fs::write(remote.join(name(i)), b"wsl 1")?;
+    }
+    let stop = StopToken::new();
+    let (tx, rounds) = mpsc::channel();
+    let mut options = WatchOptions::default();
+    options.debounce = Duration::from_millis(30);
+    options.rescan = None;
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        let handle = {
+            let stop = stop.clone();
+            let sync_options = sync_options.clone();
+            scope.spawn(move || {
+                watch(
+                    || {
+                        let (session, peer) = connect(sync_options.clone())?;
+                        peer_tx.send(peer).unwrap();
+                        Ok(session)
+                    },
+                    &options,
+                    &stop,
+                    |event| {
+                        if let WatchEvent::Round(round) = event {
+                            let _ = tx.send(round.report.clone());
+                        }
+                    },
+                )
+            })
+        };
+        let _stop_on_exit = StopOnDrop(stop.clone());
+        let check = || -> io::Result<()> {
+            let next = |what: &str| {
+                rounds
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap_or_else(|_| panic!("no round: {what}"))
+            };
+            let held = |r: &jumelle::SyncReport| {
+                let mut held: Vec<String> = (r.skipped.iter())
+                    .filter(|s| s.reason == jumelle::SkipReason::MassOverwrite)
+                    .map(|s| s.path.clone())
+                    .collect();
+                held.sort();
+                held
+            };
+            // The first round is full: all six held.
+            let first = next("the first round");
+            assert!(!first.targeted && held(&first).len() == 6, "{first:?}");
+            let lot = first.held_lot.expect("a held lot");
+            // WSL saves a held file again: a round over d0 holds d0's two, with the new
+            // version under a new id.
+            fs::write(remote.join(name(0)), b"wsl 2")?;
+            let mut r = next("the round over d0");
+            while held(&r).is_empty() {
+                r = next("the round over d0");
+            }
+            assert!(r.targeted, "{r:?}");
+            assert_eq!(held(&r), [name(0), name(3)], "{r:?}");
+            assert!(r.held_lot.is_some_and(|id| id > lot), "{r:?}");
+            // A new file next to held ones: copied, the held ones kept.
+            fs::write(remote.join("d1/new"), b"new")?;
+            eventually("the new file on Windows", || local.join("d1/new").exists());
+            for i in 0..6 {
+                assert_eq!(fs::read(local.join(name(i)))?, b"windows", "{}", name(i));
+            }
+            Ok(())
+        };
+        let checked = check();
+        stop.stop();
+        let watched = handle.join().unwrap();
+        checked.and(watched)
+    });
+    for peer in peer_rx.try_iter() {
+        peer.join().unwrap()?;
+    }
+    result?;
+    // A full round after the watch, under the limit for each folder: all still held.
+    let (mut session, peer) = connect(sync_options)?;
+    let r = session.sync()?;
+    assert_eq!(
+        r.skipped
+            .iter()
+            .filter(|s| s.reason == jumelle::SkipReason::MassOverwrite)
+            .count(),
+        6,
+        "{r:?}"
+    );
+    drop(session);
+    peer.join().unwrap()?;
+    for i in 0..6 {
+        assert_eq!(fs::read(local.join(name(i)))?, b"windows");
+    }
+    Ok(())
+}
+
 /// `jumelle watch` keeps status.json fresh while nothing happens (SPEC §12.3: at least
 /// every heartbeat), with a short heartbeat injected so the test is fast.
 #[test]
