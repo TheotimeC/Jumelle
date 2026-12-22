@@ -380,6 +380,8 @@ struct StatusConfig {
 struct WatchConfig {
     /// Use change notifications (default true).
     events: Option<bool>,
+    /// Sync a few finished changes at once, without waiting for `debounce` (default true).
+    instant: Option<bool>,
     debounce: Option<String>,
     max_delay: Option<String>,
     rescan: Option<String>,
@@ -646,6 +648,9 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
     if let Some(events) = w.events {
         watch.events = events;
     }
+    if let Some(instant) = w.instant {
+        watch.instant = instant;
+    }
     if let Some(d) = time(&w.debounce)? {
         watch.debounce = d;
     }
@@ -739,7 +744,7 @@ thread_local! {
 }
 
 /// The user profile, for a leading `~` in `store-dir`.
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
@@ -839,7 +844,7 @@ pub(crate) fn inside_folder(path: &Path, root: &Path) -> Option<String> {
 
 /// The canonical form of `path`, `\\?\` removed. For a path that does not exist (yet),
 /// its nearest existing ancestor canonicalized, with the rest appended.
-fn canonical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
     let path = std::path::absolute(path).ok()?;
     let mut missing = Vec::new();
     let mut at = path.as_path();
@@ -928,7 +933,7 @@ pub fn parse_rescan(text: &str) -> Result<Option<Duration>, String> {
 }
 
 /// A TOML basic string holding `text`.
-fn toml_string(text: &str) -> String {
+pub(crate) fn toml_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -1061,7 +1066,8 @@ ignore = [
 # `jumelle watch` reacts to file changes on both sides. Uncomment to tune.
 # [watch]
 # events = true                          # false: timed full rounds only (see interval)
-# debounce = "100ms"                     # quiet time after the last change before syncing
+# instant = true                         # false: every change waits for debounce
+# debounce = "100ms"                     # quiet time before syncing many changes at once
 # max-delay = "1s"                       # ... but never wait longer than this
 # rescan = "5m"                          # safety-net full scan; "never" disables
 # interval = "2s"                        # time between rounds when events are off
@@ -1463,12 +1469,14 @@ pub(crate) mod tests {
             .replace("{linux}", &toml_string("~/x"))
             .replace("# [watch]", "[watch]")
             .replace("# events = true", "events = true")
+            .replace("# instant", "instant")
             .replace("# debounce", "debounce")
             .replace("# max-delay", "max-delay")
             .replace("# rescan", "rescan")
             .replace("# interval", "interval");
         let c: Config = toml::from_str(&text).unwrap();
         assert_eq!(c.watch.events, Some(true));
+        assert_eq!(c.watch.instant, Some(true));
         assert_eq!(c.watch.debounce.as_deref(), Some("100ms"));
         assert_eq!(parse_rescan("never").unwrap(), None);
         assert_eq!(parse_rescan("0").unwrap(), None);

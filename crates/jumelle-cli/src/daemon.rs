@@ -178,20 +178,42 @@ fn other_version_warning(server: &ipc::ServerInfo) -> Option<String> {
 }
 
 fn start(args: &DaemonArgs) -> io::Result<u8> {
+    match ensure_running()? {
+        Running::Already(server, reply) => {
+            say(
+                args.json,
+                &serde_json::json!({"running": true, "started": false, "pid": server.pid,
+                    "version": server.version, "compatible": server.compatible()}),
+                &format!("the daemon already runs (pid {}): {reply}", server.pid),
+            );
+            // Still exit code 0: a daemon runs, as asked.
+            if let Some(warning) = other_version_warning(&server) {
+                eprintln!("{warning}");
+            }
+        }
+        Running::Started(pid, log) => say(
+            args.json,
+            &serde_json::json!({"running": true, "started": true, "pid": pid, "log": log}),
+            &format!("daemon started (pid {pid}); log: {}", log.display()),
+        ),
+    }
+    Ok(0)
+}
+
+/// What [`ensure_running`] found or did.
+pub enum Running {
+    /// A daemon ran already, maybe of another version; its answer to `ping`.
+    Already(ipc::ServerInfo, Reply),
+    /// Started now: its pid and its log.
+    Started(u32, PathBuf),
+}
+
+/// Starts the daemon unless one runs, and waits until it answers. Prints nothing.
+pub fn ensure_running() -> io::Result<Running> {
     if let Some(mut c) = client(Duration::from_secs(5), true)? {
         let server = c.server().clone();
         let reply = request(&mut c, &Request::Ping)?;
-        say(
-            args.json,
-            &serde_json::json!({"running": true, "started": false, "pid": server.pid,
-                "version": server.version, "compatible": server.compatible()}),
-            &format!("the daemon already runs (pid {}): {reply}", server.pid),
-        );
-        // Still exit code 0: a daemon runs, as asked.
-        if let Some(warning) = other_version_warning(&server) {
-            eprintln!("{warning}");
-        }
-        return Ok(0);
+        return Ok(Running::Already(server, reply));
     }
     if !cfg!(windows) {
         return Err(io::Error::new(
@@ -206,17 +228,7 @@ fn start(args: &DaemonArgs) -> io::Result<u8> {
     loop {
         if let Some(mut c) = client(Duration::from_secs(5), true)? {
             request(&mut c, &Request::Ping)?;
-            let pid = c.server().pid;
-            say(
-                args.json,
-                &serde_json::json!({"running": true, "started": true, "pid": pid,
-                    "log": dir.join("daemon.log")}),
-                &format!(
-                    "daemon started (pid {pid}); log: {}",
-                    dir.join("daemon.log").display()
-                ),
-            );
-            return Ok(0);
+            return Ok(Running::Started(c.server().pid, dir.join("daemon.log")));
         }
         if let Some(code) = child.try_wait()? {
             let tail = log_tail(&dir.join("daemon.log"));
@@ -274,8 +286,25 @@ fn spawn_detached(dir: &Path) -> io::Result<std::process::Child> {
     }
 }
 
-fn stop(args: &DaemonArgs) -> io::Result<u8> {
+/// Stops the daemon, if one runs, after its final flushes, and waits until it is gone.
+/// Prints nothing.
+pub fn stop_running() -> io::Result<Option<Reply>> {
     let Some(mut c) = client(FINAL_FLUSH_WAIT, true)? else {
+        return Ok(None);
+    };
+    let pid = c.server().pid;
+    let reply = request(&mut c, &Request::Stop)?;
+    drop(c);
+    // It stops accepting once the reply is out.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while process_alive(pid) == Some(true) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(Some(reply))
+}
+
+fn stop(args: &DaemonArgs) -> io::Result<u8> {
+    let Some(reply) = stop_running()? else {
         say(
             args.json,
             &serde_json::json!({"running": false}),
@@ -283,14 +312,6 @@ fn stop(args: &DaemonArgs) -> io::Result<u8> {
         );
         return Ok(0);
     };
-    let pid = c.server().pid;
-    let reply = request(&mut c, &Request::Stop)?;
-    drop(c);
-    // It stops accepting once the reply is out; wait until it is gone.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while process_alive(pid) == Some(true) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
     if args.json {
         println!(
             "{}",

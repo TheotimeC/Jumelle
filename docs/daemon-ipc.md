@@ -220,12 +220,11 @@ WSL side is escaped as in `status.json` (control and bidirectional characters).
 
 ## Starting the daemon at logon
 
-Jumelle does not install an autostart. Any per-user mechanism that runs
-`jumelle daemon start` at logon works, for example:
-
-- a shortcut to `jumelle.exe daemon start` in `shell:startup`;
-- a per-user Run key: `reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v
-  Jumelle /d "\"C:\path\to\jumelle.exe\" daemon start"`;
-- a scheduled task "At log on" of the current user, "Run only when user is logged on".
+`jumelle up` writes a value named `Jumelle` under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (ADR 0024) that runs
+`jumelle-background.exe`, next to `jumelle.exe`: it runs `jumelle daemon start` without a
+console window and exits with its code. The `jumelle down` of the last session removes it;
+Task Manager's "Startup apps" can switch it off. After moving the programs, run `jumelle
+up` again. A scheduled task or a shortcut to `jumelle.exe daemon start` works too.
 
 `daemon start` returns once the daemon answers, and does nothing if one already runs.

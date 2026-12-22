@@ -45,6 +45,11 @@ jobs:
           $linuxHome = wsl.exe -d $env:DISTRO --exec sh -c 'printf %s "$HOME"'
           if ($LASTEXITCODE -ne 0 -or -not $linuxHome) { throw "cannot read the WSL home" }
           "JUMELLE_TEST_PEER=$linuxHome/.local/bin/jumelle-peer" >> $env:GITHUB_ENV
+      - name: jumelle up to jumelle down
+        shell: pwsh
+        env:
+          JUMELLE_TEST_DISTRO: ${{ env.DISTRO }}
+        run: cargo test --locked --release -p jumelle-cli --test up -- --ignored
       - name: Windows <-> WSL suite (light cases)
         shell: pwsh
         env:

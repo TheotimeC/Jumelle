@@ -55,7 +55,7 @@ pub fn hosted_name(list: &[ListEntry], r: &Resolved) -> Option<String> {
         .map(|e| e.name.clone())
 }
 
-fn list(client: &mut ipc::Client) -> io::Result<Vec<ListEntry>> {
+pub(crate) fn list(client: &mut ipc::Client) -> io::Result<Vec<ListEntry>> {
     let reply = daemon::request(client, &Request::SessionList)?;
     failure(&reply)?;
     let body: ListBody = reply
@@ -91,7 +91,7 @@ pub fn route(
 }
 
 /// A failure reply as an error (exit code 2, message on stderr).
-fn failure(reply: &Reply) -> io::Result<()> {
+pub(crate) fn failure(reply: &Reply) -> io::Result<()> {
     if reply.exit == ExitClass::Failure {
         let kind = match reply.kind {
             ReplyKind::UnknownSession => io::ErrorKind::NotFound,
@@ -625,12 +625,34 @@ pub fn session(command: &SessionCommand) -> io::Result<u8> {
 }
 
 fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u8> {
-    registry::check_name(name)?;
     let path = std::path::absolute(
         config
             .cloned()
             .unwrap_or_else(|| config::CONFIG_FILE.into()),
     )?;
+    let (r, hosted) = add_session(name, &path)?;
+    print_line(
+        json,
+        &serde_json::json!({"name": name, "config": path, "hosted": hosted}),
+        &format!(
+            "session {name}: {} <-> {} ({}); {}",
+            r.pair.windows_root.display(),
+            r.pair.linux_root,
+            path.display(),
+            if hosted {
+                "the daemon runs it"
+            } else {
+                "`jumelle daemon start` runs it in the background"
+            }
+        ),
+    );
+    Ok(0)
+}
+
+/// Registers the session `name` for the config at `path` (absolute), through the daemon
+/// if one runs. Returns its pair, and whether a daemon hosts it now. Prints nothing.
+pub(crate) fn add_session(name: &str, path: &std::path::Path) -> io::Result<(Resolved, bool)> {
+    registry::check_name(name)?;
     if !path.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -639,7 +661,7 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
     }
     // It must describe the whole pair: the daemon has no flags and no current folder.
     let r = config::resolve(&SyncArgs {
-        config: Some(path.clone()),
+        config: Some(path.to_owned()),
         ..SyncArgs::default()
     })
     .map_err(|e| {
@@ -651,19 +673,13 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
     // Nowhere the WSL side can rewrite it (the daemon checks again).
     let registry = Registry::load_default()?;
     let others = registry::placed(&registry, name);
-    registry::check_placement(name, &path, Some(&r.pair.windows_root), &others)?;
+    registry::check_placement(name, path, Some(&r.pair.windows_root), &others)?;
     registry::check_stores(
         name,
         r.store_dir.as_deref(),
         Some(&r.pair.windows_root),
         &others,
     )?;
-    let text = format!(
-        "session {name}: {} <-> {} ({})",
-        r.pair.windows_root.display(),
-        r.pair.linux_root,
-        path.display()
-    );
     let path_text = path
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path is not UTF-8"))?;
@@ -676,25 +692,37 @@ fn session_add(name: &str, config: Option<&PathBuf>, json: bool) -> io::Result<u
             },
         )?;
         failure(&reply)?;
-        print_line(
-            json,
-            &serde_json::json!({"name": name, "config": path, "hosted": true}),
-            &format!("{text}; the daemon runs it"),
-        );
-        return Ok(0);
+        return Ok((r, true));
     }
     let mut registry = registry;
-    registry.add(name, path.clone())?;
+    registry.add(name, path.to_owned())?;
     registry.save_default()?;
-    print_line(
-        json,
-        &serde_json::json!({"name": name, "config": path, "hosted": false}),
-        &format!("{text}; `jumelle daemon start` runs it in the background"),
-    );
-    Ok(0)
+    Ok((r, false))
 }
 
 fn session_remove(name: &str, json: bool) -> io::Result<u8> {
+    let removed = remove_session(name)?;
+    print_line(
+        json,
+        &serde_json::json!({"name": removed.name, "removed": true,
+            "final_flush": removed.final_flush}),
+        &removed.message,
+    );
+    Ok(removed.exit)
+}
+
+/// A session [`remove_session`] removed.
+pub(crate) struct Removed {
+    pub name: String,
+    /// Its final flush, if a daemon hosted it.
+    pub final_flush: Option<daemon::Stopped>,
+    pub message: String,
+    /// The final flush's exit code (0 without a daemon).
+    pub exit: u8,
+}
+
+/// Unregisters a session, after a final flush if a daemon hosts it. Prints nothing.
+pub(crate) fn remove_session(name: &str) -> io::Result<Removed> {
     registry::check_name(name)?;
     if let Some(mut client) = daemon::client(daemon::FINAL_FLUSH_WAIT, false)? {
         let reply = daemon::request(
@@ -708,23 +736,24 @@ fn session_remove(name: &str, json: bool) -> io::Result<u8> {
             .body_as()
             .map_err(|e| io::Error::other(format!("daemon: {e}")))?;
         let stopped = body.sessions.into_iter().next();
-        let removed = stopped.as_ref().map_or(name, |s| s.name.as_str());
-        print_line(
-            json,
-            &serde_json::json!({"name": removed, "removed": true, "final_flush": stopped}),
-            &reply.to_string(),
-        );
-        return Ok(daemon::stop_exit(&reply));
+        return Ok(Removed {
+            name: stopped
+                .as_ref()
+                .map_or_else(|| name.to_owned(), |s| s.name.clone()),
+            final_flush: stopped,
+            message: reply.to_string(),
+            exit: daemon::stop_exit(&reply),
+        });
     }
     let mut registry = Registry::load_default()?;
     let entry = registry.remove(name)?;
     registry.save_default()?;
-    print_line(
-        json,
-        &serde_json::json!({"name": entry.name, "removed": true, "final_flush": null}),
-        &format!("session {} removed", entry.name),
-    );
-    Ok(0)
+    Ok(Removed {
+        message: format!("session {} removed", entry.name),
+        name: entry.name,
+        final_flush: None,
+        exit: 0,
+    })
 }
 
 fn session_list(json: bool) -> io::Result<u8> {

@@ -1,14 +1,17 @@
 //! `jumelle`: sync a Windows folder with a WSL folder from the command line.
 
+mod autostart;
 mod config;
 mod daemon;
 mod decide;
 mod engine;
+mod isolate;
 mod registry;
 mod restore;
 mod route;
 mod setup;
 mod status;
+mod up;
 
 use clap::{Args, Parser, Subcommand};
 use config::{Resolved, SyncArgs};
@@ -31,8 +34,8 @@ use std::{
 /// Settings come from command-line flags, then from `jumelle.toml` in the current
 /// directory (or the file given with --config).
 ///
-/// From your Windows project folder, run `jumelle watch --wsl '~/app'`.
-/// Run `jumelle install-peer` once for the WSL distribution you use.
+/// From your Windows project folder, run `jumelle up`: it stays in sync with a folder in
+/// WSL, in the background, from then on. `jumelle down` stops that.
 #[derive(Parser)]
 #[command(name = "jumelle", version, propagate_version = true)]
 struct Cli {
@@ -42,6 +45,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Keep a Windows folder in sync with WSL from now on: picks the distribution, installs
+    /// the peer, writes the settings outside the folder, runs the pair in the background
+    /// (now and after each logon) and waits for the first sync. Run it again to apply
+    /// edited settings. Exit code: 0 in sync, 1 paths need attention or the first sync is
+    /// still copying, 2 error.
+    ///
+    /// Examples: `jumelle up`, `jumelle up C:\Docs --wsl '~/docs'`.
+    Up(up::UpArgs),
+    /// Stop what `jumelle up` set up for a folder, after a final flush. The files on both
+    /// sides, the kept versions and the settings stay. Exit code: 0, 1 if paths may remain
+    /// unpublished, 2 error.
+    Down(up::DownArgs),
+    /// Close WSL's access to the rest of this PC: no Windows drive (/mnt/c) and no Windows
+    /// programs in a distribution, so what runs there sees only what is synced. Shows the
+    /// change; --yes applies it and restarts the distribution, --undo takes it back.
+    Isolate(isolate::IsolateArgs),
     /// Sync once and exit: copies creations and edits, applies deletions (into
     /// .jumelle/trash), resolves conflicts by policy. Exit code: 0 in sync (resolved
     /// conflicts included), 1 unresolved conflicts or skipped paths (including deletions and
@@ -152,7 +171,9 @@ struct TuneArgs {
     /// 2s, 1m.
     #[arg(long, value_parser = config::parse_duration)]
     interval: Option<Duration>,
-    /// Quiet time after the last change before syncing (default 100ms).
+    /// Quiet time before syncing when many files change at once, or one is still being
+    /// written (default 100ms). A few finished changes are synced at once, unless the
+    /// `[watch]` table says `instant = false`.
     #[arg(long, value_parser = config::parse_duration)]
     debounce: Option<Duration>,
     /// Never wait longer than this after the first change of a burst (default 1s).
@@ -204,6 +225,9 @@ struct InitArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Up(args) => up::up(&args),
+        Command::Down(args) => up::down(&args),
+        Command::Isolate(args) => isolate::run(&args),
         Command::Sync(args) => run_sync(&args),
         Command::Run(args) => run_command(&args),
         Command::Watch { sync, tune } => run_continuous(&sync, &tune, "watch", false),
@@ -518,8 +542,12 @@ fn on_watch_event(
     match event {
         WatchEvent::Mode(mode) if !r.quiet => match mode {
             WatchMode::Events => eprintln!(
-                "following changes on both sides (settle {:?}, full rescan {})",
-                options.debounce,
+                "following changes on both sides ({}, full rescan {})",
+                if options.instant {
+                    "at once".to_owned()
+                } else {
+                    format!("settle {:?}", options.debounce)
+                },
                 options
                     .rescan
                     .map_or("never".to_owned(), |d| format!("every {d:?}")),
