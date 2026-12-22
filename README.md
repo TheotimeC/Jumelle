@@ -321,7 +321,7 @@ places:
   `jumelle up` ([what people change most](#change-the-settings)). If the project has its own
   `jumelle.toml`, `up` asks you to confirm the WSL folder it names (it prints the command),
   then works from a copy in that place: later changes of the project's file are not
-  followed. Read such a file first when the project is not yours.
+  followed, and its `store-dir` and `mass-delete` are left out. Read such a file first when the project is not yours.
 - **By hand** (`sync`, `watch`, `run`...): `jumelle.toml` in the current folder, or
   `--config FILE`; `jumelle init` writes a commented one. Command-line flags win. Relative
   paths are relative to the file.

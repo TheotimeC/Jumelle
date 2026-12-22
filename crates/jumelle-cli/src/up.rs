@@ -779,7 +779,6 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
     let source = source(&root, args.name.as_deref(), &registry, &known, &dir)?;
 
     // The pair: from its config, or chosen here.
-    let mut accepted = None;
     let peer_asked = args.peer.as_deref().unwrap_or(config::DEFAULT_PEER);
     let (linux, distro, peer) = match &source {
         Source::Session(_, file) | Source::File(_, file) | Source::Own(_, _, file) => {
@@ -800,12 +799,6 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
             }
             if matches!(source, Source::Own(..)) {
                 check_confirmed(args, &r)?;
-                accepted = Some(format!(
-                    "# Copied by `jumelle up` from the project's own {}, which is not read any \
-                     more.\n# Edit this file, then run `jumelle up` again in the folder.\n\n{}",
-                    config::CONFIG_FILE,
-                    config::text_for_copy(file, &r)?
-                ));
             }
             (r.pair.linux_root, r.pair.distribution, r.pair.peer)
         }
@@ -850,18 +843,15 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
         | Source::New(name, file)
         | Source::Own(name, file, _) => (name.clone(), file.clone()),
     };
-    if let Some(text) = accepted {
-        std::fs::create_dir_all(&dir)?;
-        registry::write_atomic(&file, text.as_bytes())?;
-    } else if is_new {
+    if is_new {
+        let pair = FolderPair {
+            windows_root: root.clone(),
+            distribution: distro.clone(),
+            linux_root: linux.clone(),
+            peer: peer.clone(),
+        };
         let mut store = store_for(&root, config::home_dir().as_deref());
         if let Some(text) = &store {
-            let pair = FolderPair {
-                windows_root: root.clone(),
-                distribution: distro.clone(),
-                linux_root: linux.clone(),
-                peer: peer.clone(),
-            };
             let checked = config::store_dir(text, None, config::home_dir().as_deref())
                 .and_then(|dir| pair.check_windows_store(&dir));
             if let Err(e) = checked {
@@ -874,15 +864,32 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
             }
         }
         std::fs::create_dir_all(&dir)?;
-        let text = config_text(&Settings {
-            windows: &root,
-            linux: &linux,
-            distro: &distro,
-            peer: args.peer.as_deref(),
-            store: store.as_deref(),
-            mode: args.mode.map(Mode::from),
-            ignore: &args.ignore,
-        });
+        let text = if let Source::Own(_, _, own) = &source {
+            let (text, left_out) = config::text_for_copy(own, &pair, store.as_deref())?;
+            if !left_out.is_empty() {
+                say(&format!(
+                    "note: not taken over from the project's {}: {} (set them in the settings \
+                     below if you want them)",
+                    config::CONFIG_FILE,
+                    left_out.join(", ")
+                ));
+            }
+            format!(
+                "# Copied by `jumelle up` from the project's own {}, which is not read any \
+                 more.\n# Edit this file, then run `jumelle up` again in the folder.\n\n{text}",
+                config::CONFIG_FILE
+            )
+        } else {
+            config_text(&Settings {
+                windows: &root,
+                linux: &linux,
+                distro: &distro,
+                peer: args.peer.as_deref(),
+                store: store.as_deref(),
+                mode: args.mode.map(Mode::from),
+                ignore: &args.ignore,
+            })
+        };
         registry::write_atomic(&file, text.as_bytes())?;
     }
     let register = |name: &str| route::add_session(name, &file);
@@ -1186,7 +1193,7 @@ mod tests {
         std::fs::write(
             &own,
             "windows = '.'\nlinux = '~/app'\nstore-dir = '../kept'\nmode = 'push-only'\n\
-             [watch]\ndebounce = '1s'\n",
+             mass-delete = { count = 1000000 }\n[watch]\ndebounce = '1s'\n",
         )
         .unwrap();
         let copy = dir.join("app-2.toml");
@@ -1194,11 +1201,16 @@ mod tests {
             source(&app, None, &registry, &[], &dir).unwrap(),
             Source::Own("app-2".into(), copy.clone(), own.clone())
         );
-        let r = resolve_file(&own).unwrap();
-        std::fs::write(&copy, config::text_for_copy(&own, &r).unwrap()).unwrap();
+        let mut pair = resolve_file(&own).unwrap().pair;
+        pair.windows_root = app.clone();
+        let (text, left_out) = config::text_for_copy(&own, &pair, Some("~/.kept")).unwrap();
+        assert_eq!(left_out, ["mass-delete", "store-dir"]);
+        assert!(!text.contains("mass-delete"), "{text}");
+        std::fs::write(&copy, text).unwrap();
         let c = resolve_file(&copy).unwrap();
-        assert_eq!(place(&c.pair.windows_root, &app), Place::Same);
-        assert_eq!((c.mode, &c.store_dir), (Mode::PushOnly, &r.store_dir));
+        assert_eq!(c.pair.windows_root, app);
+        assert_eq!(c.mode, Mode::PushOnly);
+        assert!(c.store_dir.is_some_and(|s| s.ends_with(".kept")));
         assert_eq!(c.watch.debounce, Duration::from_secs(1));
         std::fs::write(&own, "windows = '.'\nlinux = '~/.ssh'\n").unwrap();
         assert_eq!(

@@ -925,7 +925,8 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > resolved). A `jumelle.toml` found in the folder may have come with a downloaded project:
 > its WSL folder, and its distribution and peer if it sets them, must be named on the
 > command line before anything is run or copied; `up` then works from a copy in its own
-> folder, so a later change of the project's file changes nothing. A file that does not answer as a `jumelle-peer` is
+> folder, so a later change of the project's file changes nothing. The copy takes only
+> listed settings: neither `store-dir` nor `mass-delete`. A file that does not answer as a `jumelle-peer` is
 > never replaced by the install. `session add` stays the way to register any other layout.
 >
 > Implemented today: `sync`, `watch`, `init`, `install-peer`, `doctor`, `restore`, and

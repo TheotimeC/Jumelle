@@ -431,27 +431,59 @@ pub(crate) fn pasteable(value: &str) -> bool {
         .all(|c| c.is_alphanumeric() || " ._-/~+@".contains(c))
 }
 
-/// The text of the config at `path` for a copy of it elsewhere: `r`, what it resolves to,
-/// gives the paths that were relative to the file, and the pair as it was checked, should
-/// the file have changed since.
-pub(crate) fn text_for_copy(path: &Path, r: &Resolved) -> io::Result<String> {
+/// What `jumelle up` takes over from a project's own config: how to sync, not where, with
+/// what, or with which safety nets. Not `store-dir` (where replaced files are written) nor
+/// `mass-delete` (the guard), nor a key added later, until it is listed here.
+const TAKEN_OVER: [&str; 15] = [
+    "ignore",
+    "ignore-file",
+    "mode",
+    "direction",
+    "conflicts",
+    "durability",
+    "transport",
+    "hash-cache",
+    "workers",
+    "max-file-size",
+    "max-entries",
+    "idle-timeout",
+    "watch",
+    "status",
+    "limits",
+];
+
+/// The text of a config for `pair` with the harmless settings of the one at `path`, and
+/// the names of those left out.
+pub(crate) fn text_for_copy(
+    path: &Path,
+    pair: &FolderPair,
+    store: Option<&str>,
+) -> io::Result<(String, Vec<String>)> {
     let text = std::fs::read_to_string(path)?;
     let mut table: toml::Table =
         toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let store = r.store_dir.as_ref().map(|s| s.display().to_string());
-    for (key, value) in [
-        ("windows", Some(r.pair.windows_root.display().to_string())),
-        ("linux", Some(r.pair.linux_root.clone())),
-        ("distro", Some(r.pair.distribution.clone())),
-        ("peer", Some(r.pair.peer.clone())),
-        ("store-dir", store),
-    ] {
-        match value.filter(|v| !v.is_empty()) {
-            Some(v) => table.insert(key.into(), v.into()),
-            None => table.remove(key),
-        };
+    let pair_keys = [
+        ("windows", pair.windows_root.display().to_string()),
+        ("linux", pair.linux_root.clone()),
+        ("distro", pair.distribution.clone()),
+        ("peer", pair.peer.clone()),
+    ];
+    let mut left_out = Vec::new();
+    table.retain(|key, _| {
+        let keep = TAKEN_OVER.contains(&key);
+        if !keep && pair_keys.iter().all(|(k, _)| *k != key) {
+            left_out.push(key.to_owned());
+        }
+        keep
+    });
+    let store = store.map(|s| ("store-dir", s.to_owned()));
+    for (key, value) in pair_keys.into_iter().chain(store) {
+        if !value.is_empty() {
+            table.insert(key.into(), value.into());
+        }
     }
-    toml::to_string(&table).map_err(io::Error::other)
+    let text = toml::to_string(&table).map_err(io::Error::other)?;
+    Ok((text, left_out))
 }
 
 pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
