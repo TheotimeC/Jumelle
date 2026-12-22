@@ -30,10 +30,11 @@ use windows_sys::Win32::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
             SE_KERNEL_OBJECT,
         },
-        DACL_SECURITY_INFORMATION, GetSidSubAuthority, GetSidSubAuthorityCount,
-        GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorOwner, GetSidSubAuthority,
+        GetSidSubAuthorityCount, GetTokenInformation, LABEL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        TokenIntegrityLevel, TokenUser,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
@@ -564,9 +565,30 @@ fn read_sddl(handle: HANDLE) -> io::Result<String> {
     if err != 0 {
         return Err(os_error(err));
     }
-    let sd = Local(sd);
+    descriptor_text(&Local(sd))
+}
+
+/// A descriptor's owner, DACL and label as SDDL, the owner always as a full SID. Windows
+/// writes well-known accounts there as aliases (`LA` for the built-in Administrator), which
+/// cannot be compared with the SID of a token.
+fn descriptor_text(sd: &Local) -> io::Result<String> {
+    let (mut owner, mut defaulted) = (null_mut(), 0);
+    // SAFETY: `sd.0` is a valid descriptor; `owner` receives a pointer into it, or null.
+    if unsafe { GetSecurityDescriptorOwner(sd.0, &mut owner, &mut defaulted) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if owner.is_null() {
+        return Err(io::Error::other("the descriptor has no owner"));
+    }
+    let mut sid = null_mut();
+    // SAFETY: `owner` is a SID inside `sd`, alive here; `sid` receives a LocalAlloc string.
+    if unsafe { ConvertSidToStringSidW(owner, &mut sid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sid = Local(sid.cast());
+    let what = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
     let mut text = null_mut();
-    // SAFETY: `sd.0` is the descriptor just read; `text` receives a LocalAlloc string.
+    // SAFETY: `sd.0` is a valid descriptor; `text` receives a LocalAlloc string.
     let ok = unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd.0,
@@ -580,8 +602,9 @@ fn read_sddl(handle: HANDLE) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let text = Local(text.cast());
-    // SAFETY: a NUL-terminated string returned by the call above, alive in `text`.
-    Ok(unsafe { read_wide(text.0.cast()) })
+    // SAFETY: NUL-terminated strings returned by the calls above, alive in `sid` and `text`.
+    let (sid, rest) = unsafe { (read_wide(sid.0.cast()), read_wide(text.0.cast())) };
+    Ok(format!("O:{sid}{rest}"))
 }
 
 /// The security descriptor of the pipe a client end is connected to, as SDDL (the client
@@ -775,12 +798,12 @@ pub(crate) fn keep_std_handles() {
 pub(crate) mod tests {
     use super::*;
 
-    /// Creates a bare pipe instance with any SDDL (a squatter, a foreign server).
-    pub(crate) fn raw_instance(
-        name: &str,
-        sddl_text: &str,
-        first: bool,
-    ) -> io::Result<OwnedHandle> {
+    /// What `pipe_identity` would read from a pipe with this descriptor.
+    pub(crate) fn read_back(sddl_text: &str) -> io::Result<String> {
+        descriptor_text(&parse(sddl_text)?)
+    }
+
+    fn parse(sddl_text: &str) -> io::Result<Local> {
         let text = wide(sddl_text);
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: as in `security_descriptor`.
@@ -795,7 +818,16 @@ pub(crate) mod tests {
         {
             return Err(io::Error::last_os_error());
         }
-        create_instance(&wide(name), &Local(sd), 4, first)
+        Ok(Local(sd))
+    }
+
+    /// Creates a bare pipe instance with any SDDL (a squatter, a foreign server).
+    pub(crate) fn raw_instance(
+        name: &str,
+        sddl_text: &str,
+        first: bool,
+    ) -> io::Result<OwnedHandle> {
+        create_instance(&wide(name), &parse(sddl_text)?, 4, first)
     }
 
     /// Waits for a client on a bare instance and wraps it.

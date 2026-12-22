@@ -126,7 +126,7 @@ fn join_soon<T>(t: thread::JoinHandle<T>) -> T {
 }
 
 #[test]
-fn the_pipe_grants_the_current_user_only_with_a_medium_label() {
+fn the_pipe_grants_the_current_user_only_with_a_label_at_its_level() {
     let me = sys::own_identity().unwrap();
     let ep = endpoint();
     let listener = Listener::bind(ep.path(), &me, 4).unwrap();
@@ -147,14 +147,40 @@ fn the_pipe_grants_the_current_user_only_with_a_medium_label() {
     assert_eq!(aces.len(), 1, "{sddl}");
     let fields: Vec<&str> = aces[0].split(';').collect();
     assert_eq!(fields[0], "A", "an allow ACE: {sddl}");
-    assert_eq!(fields[5], me.user_sid, "trustee: {sddl}");
+    // (Windows writes the built-in Administrator, account 500, as an alias there.)
+    let administrator = me.user_sid.ends_with("-500") && fields[5] == "LA";
+    assert!(fields[5] == me.user_sid || administrator, "trustee: {sddl}");
     for foreign in [";WD)", ";AU)", ";BU)", ";SY)", ";BA)", ";AN)", ";AC)"] {
         assert!(!sddl.contains(foreign), "{foreign} in {sddl}");
     }
     // Control flags (the kernel adds `AI`), then exactly the label ACE.
     let sacl = sddl.split("S:").nth(1).unwrap();
     let label = &sacl[sacl.find('(').unwrap_or(sacl.len())..];
-    assert_eq!(label, "(ML;;NWNR;;;ME)", "{sddl}");
+    // High when the tests run elevated, as on GitHub's Windows machines.
+    let level = if me.integrity >= INTEGRITY_HIGH {
+        "HI"
+    } else {
+        "ME"
+    };
+    assert_eq!(label, format!("(ML;;NWNR;;;{level})"), "{sddl}");
+}
+
+/// The built-in Administrator owns the pipe of its daemon: Windows writes that owner as
+/// `LA` in SDDL, and its clients must still recognise the pipe as theirs.
+#[test]
+fn a_pipe_of_the_built_in_administrator_is_read_with_its_full_sid() {
+    let text = raw::read_back("O:LAD:P(A;;GA;;;LA)S:(ML;;NWNR;;;HI)").unwrap();
+    let id = sddl_identity(&text).unwrap_or_else(|| panic!("not read: {text}"));
+    assert!(
+        id.user_sid.starts_with("S-1-5-21-") && id.user_sid.ends_with("-500"),
+        "{text}"
+    );
+    assert_eq!(id.integrity, INTEGRITY_HIGH);
+    // Another well-known owner is itself, not the user.
+    let text = raw::read_back("O:BAD:(A;;GA;;;WD)").unwrap();
+    assert_eq!(sddl_identity(&text).unwrap().user_sid, "S-1-5-32-544");
+    // No owner: refused.
+    assert!(raw::read_back("D:(A;;GA;;;WD)").is_err());
 }
 
 #[test]
