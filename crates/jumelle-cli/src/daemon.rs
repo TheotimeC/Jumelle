@@ -740,9 +740,13 @@ impl Host {
             log: self.log.clone(),
             keep_mode: mode.is_some(),
         };
+        // Taken here, not on the new thread: a take-over replies once this returns, and a
+        // quick foreground run could otherwise start before a loaded machine ran the
+        // thread, look older than the take-over, and be waited for until the hold-off.
+        let since = Timestamp::now();
         let spawned = std::thread::Builder::new()
             .name(format!("jumelle-session-{name}"))
-            .spawn(move || worker.run(&woken, hold_off));
+            .spawn(move || worker.run(&woken, hold_off, since));
         match spawned {
             Ok(t) => hosted.thread = Some(t),
             Err(e) => {
@@ -1062,9 +1066,9 @@ impl Worker {
         }
     }
 
-    fn run(self, woken: &mpsc::Receiver<()>, hold_off: Option<Duration>) {
-        // Taken before the take-over's reply goes out: a foreground run starts after it.
-        let since = Timestamp::now();
+    /// `since`: when the session was hosted (for a take-over, before its reply went out: a
+    /// foreground run starts after it).
+    fn run(self, woken: &mpsc::Receiver<()>, hold_off: Option<Duration>, since: Timestamp) {
         let mut hold_off = hold_off;
         if hold_off.is_some() {
             self.set_note(format!(

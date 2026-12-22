@@ -482,6 +482,67 @@ fn a_foreground_run_that_came_and_went_between_two_looks_gives_the_pair_back_at_
     host.stop_all();
 }
 
+/// The time a foreground run is compared with is never later than the take-over's reply,
+/// however late the session's new thread starts (a loaded machine): a quick run would
+/// look older than the take-over, and the daemon would wait out the whole hold-off.
+#[test]
+fn a_take_over_is_timed_before_its_reply() {
+    let world = World::new();
+    let a = world.config("a", "");
+    world.register(&[("a", &a)]);
+    let seen = Arc::new(Mutex::new(None));
+    let probe = seen.clone();
+    let host = Arc::new(
+        Host::new(
+            world.registry.clone(),
+            connector(&world.state),
+            Arc::new(Log::open(None)),
+        )
+        .with_hold_off(Duration::from_secs(600))
+        .with_owner(Arc::new(move |_: &Resolved, since| {
+            *probe.lock().unwrap() = Some(since);
+            Foreground::Ended
+        })),
+    );
+    host.load().unwrap();
+    running(&host, "a");
+    let daemon = Daemon { host: host.clone() };
+    // Threads that keep every processor busy delay the new one.
+    let busy = Arc::new(AtomicBool::new(true));
+    let load: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()) * 2)
+        .map(|_| {
+            let busy = busy.clone();
+            std::thread::spawn(move || {
+                while busy.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    let mut late = Vec::new();
+    for _ in 0..3 {
+        *seen.lock().unwrap() = None;
+        let take_over = Request::TakeOver {
+            session: "a".into(),
+        };
+        daemon.handle(take_over, client_info());
+        let replied = Timestamp::now();
+        let since = loop {
+            if let Some(since) = *seen.lock().unwrap() {
+                break since;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if since > replied {
+            late.push(since.millis() - replied.millis());
+        }
+    }
+    busy.store(false, Ordering::Relaxed);
+    load.into_iter().for_each(|t| t.join().unwrap());
+    host.stop_all();
+    assert!(late.is_empty(), "timed after the reply, by {late:?} ms");
+}
+
 #[test]
 fn a_status_tells_a_foreground_run_that_came_and_went() {
     use jumelle::status::Heartbeat;
