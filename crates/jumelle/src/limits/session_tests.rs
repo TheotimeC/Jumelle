@@ -328,3 +328,51 @@ fn two_sessions_with_different_limits_stay_independent() {
     slow.assert_same();
     fast.assert_same();
 }
+
+/// Recovering an interrupted round journals what both sides hold of its targets; with
+/// `priority = "low"` that write runs at normal priority, like every journal write (the
+/// store's `append` asserts it in tests on Windows).
+#[test]
+fn recovery_journals_at_normal_priority() {
+    use crate::{
+        journal::Intent,
+        reconcile::Entry,
+        session::session_key,
+        state::{FileDisk, StateStore, state_file},
+        tree::Version,
+    };
+    let pair = Pair::new();
+    let state = tempfile::tempdir().unwrap();
+    let with_state = || SyncOptions::default().state_dir(Some(state.path().to_path_buf()));
+    Pair::fill(&pair.windows, "w", 3, 1000);
+    sync(&pair, with_state()).unwrap();
+    // A round interrupted after its intent: both sides hold its target, nothing recorded.
+    let data = b"recovered".to_vec();
+    fs::write(pair.windows.join("new.bin"), &data).unwrap();
+    fs::write(pair.wsl.join("new.bin"), &data).unwrap();
+    let file = state_file(state.path(), &session_key(&pair.windows, None));
+    let (mut store, loaded) = StateStore::open(FileDisk::new(&file)).unwrap();
+    let saved = loaded.saved.expect("a saved state");
+    let version = Version {
+        len: data.len() as u64,
+        hash: *blake3::hash(&data).as_bytes(),
+    };
+    let intent = Intent {
+        targets: vec![("new.bin".into(), Some(Entry::File(version)))],
+        ..Intent::default()
+    };
+    store.begin(Some(&saved), intent, &[]).unwrap();
+    drop(store);
+    let low = with_state().limits(Limits {
+        priority: Priority::Low,
+        ..Limits::default()
+    });
+    let report = sync(&pair, low).unwrap();
+    assert!(report.is_converged(), "{report}");
+    let (_, loaded) = StateStore::open(FileDisk::new(&file)).unwrap();
+    assert!(
+        loaded.saved.unwrap().agreed.files.contains_key("new.bin"),
+        "recovered"
+    );
+    assert!(loaded.open.is_empty(), "the interrupted round is closed");
+}

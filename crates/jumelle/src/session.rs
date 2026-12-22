@@ -990,10 +990,14 @@ impl Session {
             );
             closes = recovery.closes;
             if let Some(store) = &mut self.store {
+                // The journal is urgent (ADR 0023): written at normal priority, never from
+                // a lowered thread holding the store behind every other I/O.
+                paced.set_calm(false);
                 if let Err(e) = store.progress(recovery.last, &recovery.entries) {
                     trace!("controller", "recovery not journaled: {e}");
                 }
                 store.keep_open(&recovery.open);
+                paced.set_calm(true);
             }
             self.open_lots = recovery.open;
         }
@@ -1757,14 +1761,21 @@ impl Drop for StopTicker<'_, '_> {
 }
 
 impl Recorder<'_> {
-    /// Writes what waits every `interval` until [`stop`](Self::stop).
+    /// Writes what waits every `interval`, or as soon as a batch is full, until
+    /// [`stop`](Self::stop).
     fn tick(&self) {
         let mut copying = self.copying.lock().unwrap_or_else(|e| e.into_inner());
         while *copying {
-            copying = match self.wake.wait_timeout(copying, self.interval) {
-                Ok((guard, _)) => guard,
-                Err(e) => e.into_inner().0,
-            };
+            // A batch filled while this thread was writing: no wait. Checked with `copying`
+            // held, which `pulled` takes to wake it, so no wake-up is lost.
+            let full =
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).len() >= PROGRESS_BATCH;
+            if !full {
+                copying = match self.wake.wait_timeout(copying, self.interval) {
+                    Ok((guard, _)) => guard,
+                    Err(e) => e.into_inner().0,
+                };
+            }
             if *copying {
                 drop(copying);
                 self.flush();
@@ -1796,10 +1807,13 @@ impl Recorder<'_> {
         let full = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.push(entry);
-            (pending.len() >= PROGRESS_BATCH).then(|| std::mem::take(&mut *pending))
+            pending.len() >= PROGRESS_BATCH
         };
-        if let Some(batch) = full {
-            self.record(&batch);
+        // Called from the copy threads, which may be calm and lowered (ADR 0023): they never
+        // write the journal nor wait for its lock. The ticker, at normal priority, does.
+        if full {
+            let _copying = self.copying.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.notify_all();
         }
     }
 
@@ -1877,6 +1891,84 @@ mod recorder_tests {
         assert_eq!(read()?, Some(1));
         recorder.flush();
         assert_eq!(read()?, Some(2));
+        Ok(())
+    }
+
+    /// The copy threads (calm, at low priority with `priority = "low"`) never write the
+    /// journal nor wait for its lock, even when a whole batch is pending: the ticker writes
+    /// (ADR 0023, no priority inversion).
+    #[test]
+    fn copy_threads_never_take_the_journal() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = state_file(tmp.path(), b"pair");
+        let (mut store, _) = StateStore::open(FileDisk::new(&file))?;
+        let base = Saved {
+            agreed: Default::default(),
+            windows_id: [1; 16],
+            wsl_id: [2; 16],
+        };
+        store.commit(true, None, 0, &[], &base)?;
+        let v = Version {
+            len: 1,
+            hash: [7; 32],
+        };
+        let names: Vec<String> = (0..PROGRESS_BATCH * 2).map(|i| format!("f{i}")).collect();
+        let mut actions = Actions::default();
+        actions.pull = names.iter().map(|n| (n.clone(), v)).collect();
+        let targets: Vec<_> = names
+            .iter()
+            .map(|n| (n.clone(), Some(Entry::File(v))))
+            .collect();
+        let (early, _) = Early::new(&actions, &targets);
+        let intent = Intent {
+            targets,
+            ..Intent::default()
+        };
+        let lot = store.begin(Some(&base), intent, &[])?;
+        let recorder = Recorder {
+            store: Mutex::new(&mut store),
+            lot,
+            early: Mutex::new(early),
+            pending: Mutex::new(Vec::new()),
+            copying: Mutex::new(true),
+            wake: Condvar::new(),
+            interval: Duration::from_secs(3600),
+        };
+        std::thread::scope(|s| {
+            let held = recorder.store.lock().unwrap_or_else(|e| e.into_inner());
+            let copier = s.spawn(|| {
+                for n in &names {
+                    recorder.pulled(n);
+                }
+            });
+            let started = Instant::now();
+            while !copier.is_finished() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "a copy thread waits for the journal"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(held);
+        });
+        // A full batch wakes the ticker, which writes it at once (the interval is an hour).
+        let read = || -> io::Result<_> {
+            let (_, loaded) = StateStore::open(FileDisk::new(&file))?;
+            Ok(loaded.saved.map(|s| s.agreed.files.len()).unwrap_or(0))
+        };
+        std::thread::scope(|s| -> io::Result<()> {
+            s.spawn(|| recorder.tick());
+            let started = Instant::now();
+            while read()? < PROGRESS_BATCH {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "batch not written"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            recorder.stop();
+            Ok(())
+        })?;
         Ok(())
     }
 }
