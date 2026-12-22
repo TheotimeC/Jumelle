@@ -960,3 +960,21 @@ fn a_case_only_rename_is_a_plain_rename_on_linux() {
     assert!(matches!(r, Ok(Outcome::Moved)), "{r:?}");
     assert_eq!(names(&f, ""), ["README"]);
 }
+
+#[test]
+fn kept_paths_are_relative_in_the_folder_and_absolute_in_an_external_store() {
+    assert_eq!(
+        kept_path(None, Bin::Trash, "20261214T153012Z-3fa9", "a/b", "c.txt"),
+        ".jumelle/trash/20261214T153012Z-3fa9/a/b/c.txt"
+    );
+    assert_eq!(
+        kept_path(
+            Some(r"C:\Users\me\.jumelle-stores\0123"),
+            Bin::Conflicts,
+            "20261214T153012Z-3fa9",
+            "",
+            "c.txt~1"
+        ),
+        r"C:\Users\me\.jumelle-stores\0123\conflicts\20261214T153012Z-3fa9\c.txt~1"
+    );
+}

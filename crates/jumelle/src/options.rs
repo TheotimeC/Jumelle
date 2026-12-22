@@ -264,6 +264,7 @@ pub struct SyncOptions {
     pub(crate) rehash: bool,
     pub(crate) hold_for_approval: bool,
     pub(crate) state_dir: Option<std::path::PathBuf>,
+    pub(crate) windows_store: Option<std::path::PathBuf>,
     pub(crate) reset_state: bool,
     pub(crate) conflicts: ConflictPolicy,
     pub(crate) conflict_rules: Vec<(String, ConflictPolicy)>,
@@ -327,6 +328,7 @@ impl Default for SyncOptions {
             rehash: false,
             hold_for_approval: false,
             state_dir: None,
+            windows_store: None,
             reset_state: false,
             conflicts: ConflictPolicy::AlphaWins,
             conflict_rules: Vec::new(),
@@ -470,6 +472,24 @@ impl SyncOptions {
     /// then behaves like a first sync (union of both folders, nothing deleted).
     pub fn state_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.state_dir = dir;
+        self
+    }
+
+    /// Keeps the Windows folder's metadata (tree identity, trash and conflicts stores) in
+    /// `<dir>\<pair>\` instead of `<windows folder>\.jumelle\` (ADR 0022): nothing of
+    /// Jumelle is created in the Windows folder. `dir` must be absolute, on the Windows
+    /// folder's volume (a deleted or replaced file is moved there by a rename), on a
+    /// local NTFS or ReFS drive, outside the Windows folder, and reached without links,
+    /// junctions or mount points; every round checks this on opened handles and refuses
+    /// otherwise. The store is bound to the Windows folder's NTFS identity, so a folder
+    /// deleted and re-created, restored or moved to another drive is refused like a
+    /// missing tree identity, and a folder holding nothing synced while the agreed state
+    /// lists entries is refused too. An existing `<windows folder>\.jumelle` is moved into
+    /// the store by the first round that changes something (it needs
+    /// [`state_dir`](Self::state_dir), for the pair lock). The WSL side keeps its own
+    /// `.jumelle` in its folder. Windows only. Default `None`.
+    pub fn windows_store(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.windows_store = dir;
         self
     }
 
@@ -632,6 +652,7 @@ impl fmt::Debug for SyncOptions {
             .field("rehash", &self.rehash)
             .field("hold_for_approval", &self.hold_for_approval)
             .field("state_dir", &self.state_dir)
+            .field("windows_store", &self.windows_store)
             .field("reset_state", &self.reset_state)
             .field("conflicts", &self.conflicts)
             .field("conflict_rules", &self.conflict_rules)

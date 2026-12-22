@@ -45,9 +45,10 @@ use windows_sys::{
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
             FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
             FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_128, FILE_ID_INFO,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo,
-            FileDispositionInfoEx, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+            FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+            FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRemoteProtocolInfo,
+            FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
             SYNCHRONIZE, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
@@ -450,4 +451,94 @@ pub(super) fn hide(dir: &Dir, name: &OsStr) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The volume serial number and 128-bit file id of an open folder (`FILE_ID_INFO`), read
+/// from the handle itself: what an external store is bound to and compared with (ADR 0022).
+/// The file id includes NTFS's sequence number, so a folder deleted and re-created gets
+/// another one even if the MFT record is reused.
+pub(super) fn folder_identity(dir: &Dir) -> io::Result<(u64, u128)> {
+    let mut info = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    // SAFETY: the handle is owned by `dir` and valid for the call; `info` is a writable
+    // FILE_ID_INFO whose size is passed alongside it.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle() as HANDLE,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
+/// The file system of the volume holding the open folder `dir` (`NTFS`, `ReFS`, `FAT32`,
+/// `exFAT`...), and whether the folder is on a network share (redirector), both read
+/// from the handle, not from the path text.
+pub(super) fn volume_kind(dir: &Dir) -> io::Result<(String, bool)> {
+    let mut name = [0u16; 64];
+    // SAFETY: the handle is owned by `dir` and valid for the call; `name` is a writable
+    // buffer of the length passed; the other out-parameters are null, which the call
+    // allows (they are not wanted).
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            dir.as_raw_handle() as HANDLE,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let fs = String::from_utf16_lossy(&name[..len]);
+    // SAFETY: FILE_REMOTE_PROTOCOL_INFO is plain data (integers and arrays of integers),
+    // for which all-zero bytes are a valid value.
+    let mut remote: FILE_REMOTE_PROTOCOL_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: as in `folder_identity`, with a FILE_REMOTE_PROTOCOL_INFO. The call only
+    // succeeds for a file reached through a network redirector.
+    let is_remote = unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle() as HANDLE,
+            FileRemoteProtocolInfo,
+            (&raw mut remote).cast(),
+            size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+        )
+    } != 0;
+    Ok((fs, is_remote))
+}
+
+/// Renames the folder `name` of `parent` to `to` inside `dest`, through a handle opened
+/// on the folder itself without following a reparse point, never replacing anything. A
+/// junction or link at `name` is refused and left alone. Fails (`ERROR_NOT_SAME_DEVICE`)
+/// rather than copying if `dest` is on another volume.
+pub(super) fn rename_folder(parent: &Dir, name: &str, dest: &Dir, to: &str) -> io::Result<()> {
+    let folder = nt_open(
+        parent,
+        OsStr::new(name),
+        DELETE | FILE_READ_ATTRIBUTES,
+        SHARE_ALL,
+        FILE_DIRECTORY_FILE,
+    )
+    .map_err(status_error)?;
+    if basic_info(&folder)?.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid(format!("{name} is a junction or link")));
+    }
+    rename_no_replace(&folder, dest.as_raw_handle(), to)
 }

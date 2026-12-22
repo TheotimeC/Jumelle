@@ -121,6 +121,31 @@ impl FolderPair {
         Ok(session)
     }
 
+    /// Read-only checks of a Windows store outside the folder (`store-dir`, ADR 0022), for
+    /// `jumelle doctor`: the Windows folder is on a local NTFS or ReFS drive, and
+    /// `store_dir` is reached without links, junctions or mount points, outside the folder
+    /// and on its volume. Returns what the store holds, in words. Nothing is created.
+    pub fn check_windows_store(&self, store_dir: &std::path::Path) -> io::Result<String> {
+        let root = std::path::absolute(&self.windows_root)?;
+        let key = crate::session::session_key(&root, Some((&self.linux_root, &self.distribution)));
+        let ext = crate::store::external::External::new(store_dir.to_path_buf(), &key);
+        if !root.is_dir() {
+            return Ok(format!(
+                "{} (checked when the Windows folder exists)",
+                ext.folder().display()
+            ));
+        }
+        let tree = crate::tree::Tree::open(&root)?;
+        crate::store::external::check(&tree, &root, &ext)
+    }
+
+    /// The folder in `store_dir` that holds this pair's Windows store (ADR 0022).
+    pub fn windows_store_folder(&self, store_dir: &std::path::Path) -> io::Result<PathBuf> {
+        let root = std::path::absolute(&self.windows_root)?;
+        let key = crate::session::session_key(&root, Some((&self.linux_root, &self.distribution)));
+        Ok(crate::store::external::External::new(store_dir.to_path_buf(), &key).folder())
+    }
+
     /// What waits for the user on this pair (frozen conflicts, changes held back by the
     /// mass-change guard), as the last sync or watch round recorded it in
     /// [`SyncOptions::state_dir`]. Does not start the peer, takes no lock and writes
