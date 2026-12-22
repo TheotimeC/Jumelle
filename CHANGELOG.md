@@ -95,8 +95,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   go through the daemon when it runs the pair, with the output and exit codes they have
   without it. Without the daemon, the triggers, `resolve` and `approve` run a round of
   their own and take the pair lock: a foreground `jumelle run` refuses them, and cannot
-  have its mode changed. The daemon's replies and the new `--json` outputs are documented
-  in [docs/daemon-ipc.md](docs/daemon-ipc.md).
+  have its mode changed. `sync`, `repair` and `doctor` ask the daemon whether it runs the
+  pair only to say so; a daemon that does not answer within 2 seconds is left to the pair
+  lock. The daemon's replies and the new `--json` outputs are documented in
+  [docs/daemon-ipc.md](docs/daemon-ipc.md).
 - `jumelle repair`: re-hashes every file on both sides and reconciles them in the pair's
   mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot
   for `jumelle approve`, and later syncs keep them held whatever their mass-deletion

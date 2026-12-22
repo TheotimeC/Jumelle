@@ -794,12 +794,41 @@ fn print_line(json: bool, value: &serde_json::Value, text: &str) {
 // ---------------------------------------------------------------------------------------
 // `jumelle repair`.
 
-/// The session the daemon runs for the pair of `r`, if a daemon runs and hosts it.
+/// How long [`hosted_session`] waits for the daemon's answer. The question only words a
+/// refusal better, and a healthy daemon answers it at once; a daemon that does not
+/// answer in time is left to the pair lock, which keeps one owner per pair.
+const HOSTED_LOOKUP: Duration = Duration::from_secs(2);
+
+/// The session the daemon runs for the pair of `r`, if a daemon runs, answers within
+/// [`HOSTED_LOOKUP`] and hosts it.
 pub fn hosted_session(r: &Resolved) -> io::Result<Option<String>> {
-    let Some(mut client) = daemon::client(Duration::from_secs(10), false)? else {
-        return Ok(None);
+    hosted_in(daemon::client(HOSTED_LOOKUP, false), |list| {
+        hosted_name(list, r)
+    })
+}
+
+/// [`hosted_session`] on a connection already tried: no daemon, or one too slow to
+/// answer, is `None`.
+fn hosted_in(
+    client: io::Result<Option<ipc::Client>>,
+    pick: impl FnOnce(&[ListEntry]) -> Option<String>,
+) -> io::Result<Option<String>> {
+    let slow = |e: io::Error| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            Ok(None)
+        } else {
+            Err(e)
+        }
     };
-    Ok(hosted_name(&list(&mut client)?, r))
+    let mut client = match client {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(None),
+        Err(e) => return slow(e),
+    };
+    match list(&mut client) {
+        Ok(list) => Ok(pick(&list)),
+        Err(e) => slow(e),
+    }
 }
 
 /// Says why a command routed to the daemon was refused the pair lock here: it goes
@@ -947,6 +976,39 @@ mod tests {
                 "{mode}"
             );
         }
+    }
+
+    /// A daemon that takes this long to answer is hung, for the lookup.
+    struct Hung;
+
+    impl ipc::Handler for Hung {
+        fn handle(&self, _: Request, _: ipc::ClientInfo) -> Reply {
+            std::thread::sleep(Duration::from_secs(20));
+            Reply::new(ExitClass::Converged, ReplyKind::Ok, "late")
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_answer_the_lookup_is_left_to_the_pair_lock() {
+        let suffix = format!("test-route-hung-{}", std::process::id());
+        let endpoint = ipc::Endpoint::with_suffix(&suffix).unwrap();
+        let server = ipc::Server::bind(&endpoint, ipc::ServerOptions::default()).unwrap();
+        // Left running: its handler outlives the test, and the process ends with it.
+        std::thread::spawn(move || server.serve(Hung));
+        let options = ipc::ClientOptions {
+            reply_timeout: HOSTED_LOOKUP,
+            ..ipc::ClientOptions::default()
+        };
+        let client = ipc::Client::connect(&endpoint, options).unwrap();
+        let start = std::time::Instant::now();
+        let got = hosted_in(Ok(Some(client)), |_| Some("never".into())).unwrap();
+        assert_eq!(got, None);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "the lookup took {took:?}");
+        // Other failures still come back.
+        let refused = io::Error::new(io::ErrorKind::PermissionDenied, "refused");
+        assert!(hosted_in(Err(refused), |_| None).is_err());
+        assert_eq!(hosted_in(Ok(None), |_| Some("x".into())).unwrap(), None);
     }
 
     #[test]
