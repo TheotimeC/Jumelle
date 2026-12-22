@@ -170,8 +170,6 @@ pub(crate) fn root_binding(root: &Dir, shown: &Path) -> io::Result<Binding> {
 /// that folder (compared by volume and file id on each opened handle): a store inside
 /// the synced folder.
 fn open_existing(path: &Path, root: Option<Binding>) -> io::Result<(Dir, Vec<String>)> {
-    #[cfg(not(windows))]
-    let _ = root;
     let refuse = |why: &str| {
         invalid(format!(
             "store-dir {}: {why}",
@@ -202,17 +200,51 @@ fn open_existing(path: &Path, root: Option<Binding>) -> io::Result<(Dir, Vec<Str
             _ => return Err(refuse("`.` and `..` are not allowed")),
         }
     }
-    let mut dir = Dir::open_ambient_dir(&start, ambient_authority())
+    let dir = Dir::open_ambient_dir(&start, ambient_authority())
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", start.display())))?;
-    let mut at = start;
+    walk(dir, start, &names, root, path)
+}
+
+/// Opens `names` one below the other from `dir` (the folder at `at`), without following a
+/// link, junction or mount point; returns the deepest existing folder and the names below
+/// it that do not exist. With `root`, refuses a walk through that folder, `dir` itself
+/// included: a drive letter can be mapped to the synced folder (`subst`), so the first
+/// folder opened may already be it. `path` is the store-dir, for messages.
+fn walk(
+    mut dir: Dir,
+    mut at: PathBuf,
+    names: &[String],
+    root: Option<Binding>,
+    path: &Path,
+) -> io::Result<(Dir, Vec<String>)> {
+    #[cfg(not(windows))]
+    let _ = (root, path);
+    #[cfg(windows)]
+    let refuse = |why: &str| {
+        invalid(format!(
+            "store-dir {}: {why}",
+            crate::printable(&path.display().to_string())
+        ))
+    };
+    #[cfg(windows)]
+    let is_root = |dir: &Dir| -> io::Result<bool> {
+        match root {
+            Some(root) => Ok(super::imp::folder_identity(dir)? == (root.volume, root.file)),
+            None => Ok(false),
+        }
+    };
+    #[cfg(windows)]
+    if is_root(&dir)? {
+        return Err(refuse(
+            "inside the synced Windows folder; it must be outside it",
+        ));
+    }
     for (i, name) in names.iter().enumerate() {
         at.push(name);
         match open_dir_checked(&dir, name) {
             Ok(next) => {
                 #[cfg(windows)]
-                if let Some(root) = root
-                    && super::imp::folder_identity(&next)? == (root.volume, root.file)
-                {
+                if is_root(&next)? {
                     return Err(refuse(
                         "inside the synced Windows folder; it must be outside it",
                     ));
@@ -693,6 +725,34 @@ mod tests {
         ] {
             assert_eq!(Binding::parse(bad.as_bytes()), None, "{bad:?}");
         }
+    }
+
+    /// The first folder opened is compared with the root too: a drive letter mapped to
+    /// the synced folder (`subst X: C:\Docs`, then `store-dir = 'X:\stores'`) opens the
+    /// root itself as the drive's root. Simulated by walking from the root's own handle.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_that_starts_at_the_root_itself_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+        let (volume, file) = super::super::imp::folder_identity(&root).unwrap();
+        let binding = Binding { volume, file };
+        let shown = Path::new(r"X:\stores");
+        for names in [vec![], vec!["stores".to_owned()]] {
+            let start = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+            let e = walk(start, PathBuf::from(r"X:\"), &names, Some(binding), shown)
+                .err()
+                .expect("refused");
+            assert!(
+                e.to_string().contains("inside the synced Windows folder"),
+                "{e}"
+            );
+        }
+        // Starting elsewhere, the same walk is fine.
+        let other = tempfile::tempdir().unwrap();
+        let start = Dir::open_ambient_dir(other.path(), ambient_authority()).unwrap();
+        let names = ["stores".to_owned()];
+        assert!(walk(start, other.path().to_owned(), &names, Some(binding), shown).is_ok());
     }
 
     #[test]
