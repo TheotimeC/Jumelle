@@ -11,13 +11,13 @@ detection of ADR 0012 and the `restore` command of ADR 0013; 0.4, unreleased: th
 intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` and
 `approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
 the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and
-`jumelle repair` of ADR 0020).
+`jumelle repair` of ADR 0020; the mass-change guard of ADR 0021).
 Implemented: the `jumelle` CLI; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
 ways, a rename or move on one side being a rename on the other (§8.4 step 4); conflict policies `alpha-wins` (default), `beta-wins` and `freeze` (§4.3), with
 per-path rules and `jumelle resolve` for frozen paths (ADR 0017); the trash and conflicts
-stores with trash pruning (§8.5); tree identity (I7); the mass-deletion guard (§8.6,
+stores with trash pruning (§8.5); tree identity (I7); the mass-change guard (§8.6,
 approval of the held lot with `jumelle approve <lot-id>`, or `--allow-mass-delete`); atomic
 create-if-absent publication with optional durability (ADR 0005); skip-and-continue for
 hostile or unreadable entries (ADR 0004); gitignore exclusions; a persistent Windows hash
@@ -106,7 +106,7 @@ violate one of them is a bug, whatever its performance benefit.
 | **I3 Idempotence** | A cycle that follows a converged cycle applies no action. |
 | **I4 Confinement** | No write ever happens outside the alpha root or the beta root, nor inside a protected path (`.git` by default), whatever the names the beta side contains. |
 | **I5 Visibility** | Every path that is not converged appears in status with a machine-readable reason. |
-| **I6 Bounded deletion** | No lot deletes more than the configured threshold (count and fraction of the tree) without explicit approval. |
+| **I6 Bounded deletion** | No lot deletes more than the configured threshold (count and fraction of the tree) without explicit approval. On the Windows side, existing files a lot would replace with the Linux side's content count with its deletions (ADR 0021). |
 | **I7 Identity** | No reconciliation happens if either root's tree identity differs from the state's. An emptied or re-created root is never read as "everything was deleted". |
 | **I8 Crash safety** | Killing any process at any instant, then restarting, preserves I1 and reaches I2. |
 
@@ -553,7 +553,7 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 > conditional like a displacement (source stamp checked on a handle, no link followed,
 > rename by handle without replacing; Linux re-checks the moved inode) and creates the
 > destination's folders. A failed move leaves both paths at their agreed state; the next
-> round decides again. Moves are not deletions for the mass-deletion guard. Pairing by
+> round decides again. Moves are not counted by the mass-change guard. Pairing by
 > file id is not implemented: a rename combined with an edit is a deletion and a copy.
 
 ### 8.5 Trash, conflicts, retention
@@ -569,12 +569,44 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 - Per side, on the same volume/filesystem as the root, outside the root.
 - Retention: 7 days and 2 GiB per side by default (oldest first). The conflicts store is
   never purged automatically.
+
+> As built (ADR 0021): the size limit never deletes a batch less than 24 hours old (one
+> dated in the future counts as recent), so the versions a bad round just displaced stay
+> recoverable for a day whatever their size. The cost: the trash can exceed its size
+> limit for up to a day. The age limit still applies to recent batches. The rule is a
+> constant of the peer and of the controller, not a setting; the protocol is unchanged.
 - `jumelle restore` never overwrites a different existing file.
 
-### 8.6 Mass-deletion guard
+### 8.6 Mass-change guard
 
 A lot that would delete more than `max(N, F% of the tree)` paths (defaults: 1 000 and 20 %)
 is not applied; it is reported and needs `jumelle approve <lot-id>`. Both directions.
+
+> As built (ADR 0021): on the **Windows** side the guard counts, with the deletions, the
+> existing Windows files the round would replace with the WSL side's content: edits,
+> replacement by a folder, conflicts the WSL version wins (`beta-wins`). Above the same
+> threshold (`mass-delete`) all of them are held as one lot, kept in `<pair>.decisions`
+> (format version 2, which marks each held path as a deletion or an overwrite). On the
+> WSL side it counts deletions only. New files and moves are never counted; a first
+> sync (no agreed state) has no guard. A held overwrite leaves both sides and the
+> agreed entry untouched: it is reported as blocked with reason `MassOverwrite` (a held
+> deletion: `MassDeletion`). A replacement is never half held: when a held path is a
+> folder replaced by a file or a file replaced by a folder (on either side of the
+> pair), every counted change below it is held with it, and the paths below it that the
+> round would create are left for after the approval (reported as type conflicts).
+> `jumelle approve <lot-id>` applies a held overwrite only while both sides still hold
+> exactly what they held, WSL's new version included; otherwise the path is reconciled
+> again, and counted again. Repair-pinned lots, direction modes and scoped rounds treat
+> held overwrites as they treat held deletions; `jumelle repair` therefore holds every
+> overwrite of a Windows file too.
+>
+> `--allow-mass-delete` approves every round of a one-shot `jumelle sync` (or `jumelle
+> repair`'s round). On `jumelle run` and `jumelle watch` it approves the first full round
+> only, in whichever connection it happens: later rounds, in the same connection or after
+> a reconnection, hold mass changes for `jumelle approve`. A round that fails before it
+> starts applying an approved plan does not use the approval; one that starts applying
+> changes past the threshold (or changes `jumelle repair` held) uses it even if it fails
+> later, so that a peer cannot keep it alive by failing rounds.
 
 > As built (ADR 0017): the held deletions form one lot, kept in `<pair>.decisions` with
 > the state both sides held at each path; its id is the sequence number of the intent of
@@ -584,7 +616,7 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
 > approve <lot-id>` runs a full round in which a held deletion is exempt from the guard
 > only if both sides still hold what they held then; changed paths are reconciled as
 > usual and, like every other deletion, counted against the threshold. Another id is
-> refused (exit 2). `--allow-mass-delete` still approves a whole run. Lot ids are never
+> refused (exit 2). Lot ids are never
 > reused, even after damage to the journal (see §11).
 >
 > A lot `jumelle repair` held is *pinned*: a later round holds its deletions whatever the
@@ -718,8 +750,8 @@ The path guard, used for every write, rename, trash and conflict placement:
 > stays open until a full round can read it (only such lots: the round's commit closes
 > every other one, writing a snapshot when they come after a lot kept open); so the reconciliation redoes or undoes what remains (a version
 > moved aside whose replacement never landed is "modified against deleted" and is copied
-> again); nothing is ever moved or deleted by recovery itself (I1), and every deletion it
-> leads to passes the mass-deletion guard again (I6). Reading stops at the first torn,
+> again); nothing is ever moved or deleted by recovery itself (I1), and every deletion or overwrite it
+> leads to passes the mass-change guard again (I6). Reading stops at the first torn,
 > damaged or out-of-sequence record; the next write cuts it off. Compaction runs at a
 > commit when the journal is larger than both 1 MiB and the snapshot, and carries the
 > open lots into the snapshot; a crash between the snapshot's rename and the journal's truncation leaves records
@@ -755,7 +787,7 @@ Jumelle status [<session>] [--json]        through the daemon when it runs
 Jumelle flush | checkpoint | pull-now [--timeout 15s]
 Jumelle mode two-way|push-only|pull-only|paused
 Jumelle conflicts | resolve <path> --keep alpha|beta | restore <id>
-Jumelle approve <lot-id>                   mass-deletion guard
+Jumelle approve <lot-id>                   mass-change guard
 Jumelle repair                             full re-reconciliation by hash, never deletes
 Jumelle doctor                             diagnostic archive (no file contents)
 Jumelle peer --root <path> [--staging <path>]   (run by the transport on Linux)
@@ -773,8 +805,9 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > pull-now [SESSION] [--timeout]`, `jumelle mode [MODE] [SESSION]` and `jumelle repair`
 > (one round in the pair's mode, refused while `paused`, that hashes everything again and
 > holds every deletion as a lot to approve: it never deletes, and later rounds hold that
-> lot's deletions again whatever their threshold until it is approved). `jumelle approve`
-> is refused while the mode does not write a side the lot deletes on; a round in such a
+> lot's deletions again whatever their threshold until it is approved; since ADR 0021 it
+> holds the overwrites of Windows files it finds too). `jumelle approve`
+> is refused while the mode does not write a side the lot changes; a round in such a
 > mode keeps the lot while it only queues those deletions. `--session NAME` selects a registered session
 > wherever the folders are taken; `status [--session]` reads through the daemon when it
 > runs the pair. `jumelle peer` is `jumelle-peer` (a separate binary).
@@ -843,12 +876,13 @@ compression = "auto"
 > connection and failure, and at least every heartbeat (default and maximum 5 s,
 > `[status] heartbeat`). The written `state` is derived from engine facts alone, first
 > rule first: round running → `syncing`; lost connection → `offline`; other failure →
-> `error`; unresolved conflicts → `conflict`; blocked paths (held deletions included), or
+> `error`; unresolved conflicts → `conflict`; blocked paths (held changes included), or
 > changes the mode keeps queued → `pending`; else `synced`. Readers add liveness: `running: false`, a process that no
 > longer exists, or a heartbeat older than 3 intervals reads as `offline`, the written
 > state kept as `recorded_state`. Blocked paths carry the ADR 0004 reasons; conflicts a
 > stable id (hash of the full path); `held_lots` the journal lot id (ADR 0016) of the
-> round that held the deletions. `events.jsonl` (off by default; `[status] events` or
+> round that held the changes, and how many of them are deletions and overwrites
+> (ADR 0021). `events.jsonl` (off by default; `[status] events` or
 > `--events`): one JSON object per line (`schema`, `time`, `pid`, `seq`, `event`),
 > appended in flushed batches without fsync, a cut tail removed before appending, rotated
 > by size (`events-max-size`, `events-keep`). Paths are capped at 1024 bytes, texts at

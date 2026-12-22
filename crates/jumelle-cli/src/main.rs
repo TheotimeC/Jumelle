@@ -44,8 +44,8 @@ struct Cli {
 enum Command {
     /// Sync once and exit: copies creations and edits, applies deletions (into
     /// .jumelle/trash), resolves conflicts by policy. Exit code: 0 in sync (resolved
-    /// conflicts included), 1 unresolved conflicts or skipped paths (including deletions
-    /// held by the mass-deletion guard), 2 error (including a tree identity mismatch).
+    /// conflicts included), 1 unresolved conflicts or skipped paths (including deletions and
+    /// overwrites held by the mass-change guard), 2 error (including a tree identity mismatch).
     Sync(SyncArgs),
     /// Keep syncing in the foreground as files change on either side, until Ctrl+C or
     /// the end of standard input with --stop-on-eof; then a final flush. A daemon's
@@ -102,7 +102,7 @@ enum Command {
     /// src/main.old.rs`.
     Restore(restore::RestoreArgs),
     /// Show what the last or running `sync`/`watch` of this pair reports in its
-    /// status.json: state, last round, conflicts, blocked paths, held deletions. Reads a
+    /// status.json: state, last round, conflicts, blocked paths, held changes. Reads a
     /// file only: takes no lock and starts no peer. A session that stopped, or whose
     /// heartbeat is older than three intervals, is shown as offline. Exit code: 0 synced, 1
     /// syncing, pending, conflict or offline, 2 error or no status.

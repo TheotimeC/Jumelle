@@ -121,8 +121,8 @@ impl FolderPair {
         Ok(session)
     }
 
-    /// What waits for the user on this pair (frozen conflicts, deletions held back by the
-    /// mass-deletion guard), as the last sync or watch round recorded it in
+    /// What waits for the user on this pair (frozen conflicts, changes held back by the
+    /// mass-change guard), as the last sync or watch round recorded it in
     /// [`SyncOptions::state_dir`]. Does not start the peer, takes no lock and writes
     /// nothing, so it works while a `watch` runs. Empty without a state folder.
     pub fn pending_decisions(&self, options: &SyncOptions) -> io::Result<crate::PendingDecisions> {

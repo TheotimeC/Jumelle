@@ -174,7 +174,7 @@ pub(crate) struct Intent {
     /// The round had no agreed state (first sync or reset): replaying this record forgets
     /// the state, and an interrupted first sync starts over (union, nothing deleted).
     pub first: bool,
-    /// The round deletes past the mass-deletion threshold, as approved.
+    /// The round deletes or overwrites past the mass-change threshold, as approved.
     pub mass_approved: bool,
     pub summary: Summary,
     /// The entries the round records if every action succeeds (empty for a first sync).

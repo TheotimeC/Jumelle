@@ -165,7 +165,7 @@ pub enum Request {
         path: String,
         keep: Keep,
     },
-    /// Approve the held lot of the mass-deletion guard (ADR 0017).
+    /// Approve the held lot of the mass-change guard (ADR 0017, ADR 0021).
     Approve {
         #[serde(default)]
         session: Option<String>,

@@ -255,11 +255,16 @@ pub fn human(s: &Status, seen: &Observed, path: &Path) -> String {
         more(&mut out, s.counts.blocked, s.blocked.len());
     }
     for lot in &s.held_lots {
-        let id = lot.id.map(|i| format!(" (lot {i})")).unwrap_or_default();
+        let (id, apply) = match lot.id {
+            Some(i) => (format!(" (lot {i})"), format!("jumelle approve {i}")),
+            None => (String::new(), "jumelle sync --allow-mass-delete".to_owned()),
+        };
         let _ = writeln!(
             out,
-            "held deletions: {} on {}{id}, since {}; apply them with `jumelle sync --allow-mass-delete`",
-            lot.count, lot.side, lot.created
+            "held changes: {} on {}{id}, since {}; apply them with `{apply}`",
+            lot.changes(),
+            lot.side,
+            lot.created
         );
     }
     let _ = writeln!(out, "status file: {}", path.display());

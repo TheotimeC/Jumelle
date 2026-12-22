@@ -27,6 +27,7 @@
     "conflicts": 0,
     "blocked": 0,
     "held_deletions": 0,
+    "held_overwrites": 0,
     "queued_to_windows": 0,
     "queued_to_wsl": 0
   },

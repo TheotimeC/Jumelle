@@ -103,8 +103,9 @@ pub fn run_with(
     // `--reset-state` applies to the first connection that opens: a reconnection must not
     // forget what the rounds since then agreed on, but attempts that failed before (WSL
     // still starting) opened nothing. Both share one lock slot, so a reconnection keeps
-    // the pair locked (ADR 0011).
-    let base = r.options.clone().keep_pair_lock();
+    // the pair locked (ADR 0011). `--allow-mass-delete` covers the first full round that
+    // completes, in whichever connection (ADR 0021): every connection's options share it.
+    let base = r.options.clone().keep_pair_lock().allow_mass_delete_once();
     let reset = base.clone();
     let later = base.reset_state(false);
     let mut first = true;
@@ -138,7 +139,7 @@ mod tests {
     use std::{sync::Mutex, time::Duration};
 
     #[test]
-    fn reset_state_waits_for_the_first_connection_that_opens() {
+    fn reset_state_waits_for_the_first_connection_that_opens_and_mass_approval_for_one_round() {
         let tmp = tempfile::tempdir().unwrap();
         let toml = tmp.path().join("jumelle.toml");
         let windows = tmp.path().join("w");
@@ -157,14 +158,17 @@ linux = '/x'
             ..SyncArgs::default()
         })
         .unwrap();
-        r.options = r.options.clone().reset_state(true);
+        // `--allow-mass-delete` covers one round of a continuous session (ADR 0021).
+        r.options = r.options.clone().reset_state(true).allow_mass_delete(true);
         let mut watch = WatchOptions::default();
         watch.poll_interval = Duration::from_millis(100);
         let control = Control::new(jumelle::Mode::TwoWay);
         let seen = Mutex::new(Vec::new());
         let open = |_: &Resolved, o: jumelle::SyncOptions| -> io::Result<Session> {
             let mut seen = seen.lock().unwrap();
-            seen.push(format!("{o:?}").contains("reset_state: true"));
+            let o = format!("{o:?}");
+            assert!(o.contains("allow_mass_delete: Once(true)"), "{o}");
+            seen.push(o.contains("reset_state: true"));
             if seen.len() == 2 {
                 control.stop();
             }

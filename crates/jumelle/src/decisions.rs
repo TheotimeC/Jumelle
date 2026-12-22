@@ -1,28 +1,33 @@
-//! What waits for the user's decision (ADR 0017): deletions the mass-deletion guard held
-//! back (a *held lot*, approved with `jumelle approve <lot-id>`) and conflicts frozen by
-//! their policy (resolved with `jumelle resolve`). Pure: no I/O, no time;
-//! [`crate::state`] reads and writes the file.
+//! What waits for the user's decision (ADR 0017): changes the mass-change guard held back
+//! (deletions, and overwrites of Windows files, ADR 0021: a *held lot*, approved with
+//! `jumelle approve <lot-id>`) and conflicts frozen by their policy (resolved with
+//! `jumelle resolve`). Pure: no I/O, no time; [`crate::state`] reads and writes the file.
 //!
 //! Kept per folder pair, next to the agreed state, as `<pair>.decisions`, replaced
 //! atomically (temporary file, flush, rename) only when its content changes:
 //!
 //! ```text
-//! "JUMLDC\0" | version u8 (1) | u64 last lot id ever issued for the pair
+//! "JUMLDC\0" | version u8 (2) | u64 last lot id ever issued for the pair
 //! | u8 held lot: 0 none, 1 a lot, 2 a lot `jumelle repair` held
 //!   [ u64 lot id | u64 created (seconds since 1970, controller clock)
-//!   | u64 paths | per path: u8 side (0 Windows, 1 WSL), u32 length, path,
-//!                           state on Windows, state in WSL ]
+//!   | u64 paths | per path: u8 side (0 Windows, 1 WSL),
+//!                           u8 kind (0 deletion, 1 overwrite of a Windows file),
+//!                           u32 length, path, state on Windows, state in WSL ]
 //! | u64 frozen | per conflict: u32 length, path, Windows version (u64 length, hash),
 //!                              WSL version, agreed state, u32 length, rule (UTF-8)
 //! | BLAKE3 of everything above (32)
 //! ```
 //!
 //! States are encoded as in the journal (`0` absent, `1` folder, `2` file + length +
-//! hash). A damaged file reads as "nothing waiting" (approving then fails with "unknown
-//! lot" and the next round holds the deletions again); a newer version is refused.
+//! hash). Version 1 (0.4 builds before ADR 0021) has no kind byte: its held paths are all
+//! deletions; it is read as such and rewritten as version 2 at the next change. A damaged
+//! file reads as "nothing waiting" (approving then fails with "unknown lot" and the next
+//! round holds the changes again); a newer version is refused.
 //!
 //! Nothing here is ever trusted over the trees: approving re-checks every held path
-//! against both scans, and resolving re-checks both versions of the frozen path.
+//! against both scans (an overwrite is approved only while WSL still holds the version
+//! it held, so an edit made after the review is not let through), and resolving re-checks
+//! both versions of the frozen path.
 
 use crate::{
     Direction, Side,
@@ -37,21 +42,32 @@ use std::{
 };
 
 const PREFIX: &[u8; 7] = b"JUMLDC\x00";
-/// The format this build writes, and the newest it reads.
-pub(crate) const VERSION: u8 = 1;
+/// The format this build writes, and the newest it reads (1 is read too).
+pub(crate) const VERSION: u8 = 2;
 /// Longest rule label kept.
 const MAX_RULE: usize = 4096;
 
-/// A deletion the guard held back: the side it would have happened on, and what both
-/// sides held then (`[Windows, WSL]`).
+/// What a change the guard held back would have done (ADR 0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum HeldKind {
+    /// The file would have been deleted (moved to the trash).
+    Deletion,
+    /// The Windows file would have been replaced by WSL's version or by a folder (moved
+    /// to the trash or the conflicts store first).
+    Overwrite,
+}
+
+/// A change the guard held back: the side it would have happened on, what it would have
+/// done, and what both sides held then (`[Windows, WSL]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldPath {
     pub side: Side,
     pub path: String,
+    pub kind: HeldKind,
     pub states: [State; 2],
 }
 
-/// The deletions one round held back. Its id is the journal sequence number of that
+/// The changes one round held back. Its id is the journal sequence number of that
 /// round's intent (ADR 0016's lot id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldLotRecord {
@@ -60,7 +76,7 @@ pub(crate) struct HeldLotRecord {
     pub created: u64,
     /// Sorted by side, then path.
     pub paths: Vec<HeldPath>,
-    /// Held by `jumelle repair`: its deletions wait for approval whatever the threshold of
+    /// Held by `jumelle repair`: its changes wait for approval whatever the threshold of
     /// later rounds (a normal round would apply those below it, unasked).
     pub pinned: bool,
 }
@@ -105,27 +121,41 @@ pub(crate) struct Decisions {
     /// The latest held lot; a newer one supersedes it.
     pub held: Option<HeldLotRecord>,
     pub frozen: BTreeMap<String, FrozenRecord>,
-    /// The highest lot id ever given to held deletions on this pair (0: none). The
+    /// The highest lot id ever given to held changes on this pair (0: none). The
     /// journal never numbers a record at or below it again, even after losing records,
     /// so an id a report showed never names another lot.
     pub last_lot: u64,
 }
 
-/// Deletions the mass-deletion guard held back on one side (SPEC §8.6, ADR 0017), waiting
-/// for approval: `jumelle approve <id>`, or [`Session::approve`](crate::Session::approve).
-/// A round that holds other deletions makes a new lot, which supersedes this one.
+/// Changes the mass-change guard held back on one side (SPEC §8.6, ADR 0017, ADR 0021),
+/// waiting for approval: `jumelle approve <id>`, or
+/// [`Session::approve`](crate::Session::approve). A round that holds other changes makes a
+/// new lot, which supersedes this one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeldLot {
-    /// The lot id: the journal sequence number of the round that held the deletions
-    /// (ADR 0016). A lot holding deletions on both sides is listed once per side.
+    /// The lot id: the journal sequence number of the round that held the changes
+    /// (ADR 0016). A lot holding changes on both sides is listed once per side.
     pub id: u64,
-    /// Where the deletions would happen.
+    /// Where the changes would happen.
     pub side: Side,
-    /// How many files.
+    /// How many files: `deletions + overwrites`.
     pub count: usize,
+    /// Files that would be deleted.
+    pub deletions: usize,
+    /// Windows files that would be replaced by WSL's version or by a folder (always 0 in
+    /// WSL: the guard counts only deletions there).
+    pub overwrites: usize,
     /// When the round that held them ran (controller clock).
     pub created: SystemTime,
+}
+
+impl HeldLot {
+    /// The held changes in words: `3 deletion(s)`, `2 overwrite(s)` or
+    /// `3 deletion(s) and 2 overwrite(s)`.
+    pub fn changes(&self) -> String {
+        describe(self.deletions, self.overwrites)
+    }
 }
 
 /// A conflict left in place by its policy (`freeze`), as the last round that looked at it
@@ -151,13 +181,13 @@ pub struct FrozenConflict {
     pub rule: String,
 }
 
-/// What waits for the user on a folder pair: frozen conflicts and held deletions.
+/// What waits for the user on a folder pair: frozen conflicts and held changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PendingDecisions {
     /// Sorted by path.
     pub frozen: Vec<FrozenConflict>,
-    /// At most one lot, listed once per side that holds deletions (Windows first).
+    /// At most one lot, listed once per side that holds changes (Windows first).
     pub held: Vec<HeldLot>,
     /// Set when read from the saved files
     /// ([`FolderPair::pending_decisions`](crate::FolderPair::pending_decisions)) and one
@@ -190,6 +220,8 @@ impl From<&Decisions> for PendingDecisions {
                         id: lot.id,
                         side,
                         count,
+                        deletions: lot.count_kind(side, HeldKind::Deletion),
+                        overwrites: lot.count_kind(side, HeldKind::Overwrite),
                         created: SystemTime::UNIX_EPOCH
                             .checked_add(Duration::from_secs(lot.created))
                             .unwrap_or(SystemTime::UNIX_EPOCH),
@@ -205,7 +237,7 @@ impl From<&Decisions> for PendingDecisions {
     }
 }
 
-/// Approved deletions, by side and path, with what both sides held when they were held.
+/// Approved changes, by side and path, with what both sides held when they were held.
 pub(crate) type Approved = HashMap<(Side, String), [State; 2]>;
 
 impl HeldPath {
@@ -223,15 +255,40 @@ impl HeldLotRecord {
             .collect()
     }
 
-    /// How many deletions it holds on `side`.
+    /// How many changes it holds on `side`.
     pub(crate) fn count(&self, side: Side) -> usize {
         self.paths.iter().filter(|p| p.side == side).count()
     }
 
-    /// The deletions a round must hold whatever its threshold: those of a lot `jumelle
+    /// How many changes of `kind` it holds on `side`.
+    pub(crate) fn count_kind(&self, side: Side, kind: HeldKind) -> usize {
+        (self.paths.iter())
+            .filter(|p| p.side == side && p.kind == kind)
+            .count()
+    }
+
+    /// Its changes on `side` in words: `3 deletion(s)`, `2 overwrite(s)` or `3
+    /// deletion(s) and 2 overwrite(s)`.
+    pub(crate) fn describe(&self, side: Side) -> String {
+        describe(
+            self.count_kind(side, HeldKind::Deletion),
+            self.count_kind(side, HeldKind::Overwrite),
+        )
+    }
+
+    /// The changes a round must hold whatever its threshold: those of a lot `jumelle
     /// repair` held ([`Inputs::pinned`](crate::reconcile::Inputs::pinned)).
     pub(crate) fn pinned(&self) -> Option<Approved> {
         self.pinned.then(|| self.approved())
+    }
+}
+
+/// `deletions` and `overwrites` in words (see [`HeldLotRecord::describe`]).
+pub(crate) fn describe(deletions: usize, overwrites: usize) -> String {
+    match (deletions, overwrites) {
+        (d, 0) => format!("{d} deletion(s)"),
+        (0, o) => format!("{o} overwrite(s)"),
+        (d, o) => format!("{d} deletion(s) and {o} overwrite(s)"),
     }
 }
 
@@ -378,10 +435,10 @@ pub(crate) fn mode_refuses(lot: &HeldLotRecord, direction: Direction) -> Option<
         .into_iter()
         .find(|&side| !direction.allows(side) && lot.count(side) > 0)?;
     Some(format!(
-        "lot {} holds {} deletion(s) {}, which the current mode does not write: approve it \
-         in a mode that writes there (`jumelle mode two-way`); the lot waits until then",
+        "lot {} holds {} {}, which the current mode does not write: approve it in a mode \
+         that writes there (`jumelle mode two-way`); the lot waits until then",
         lot.id,
-        lot.count(side),
+        lot.describe(side),
         match side {
             Side::Windows => "on Windows",
             Side::Wsl => "in WSL",
@@ -447,13 +504,12 @@ impl Decisions {
                  superseded by a newer sync); {}",
                 match waiting {
                     Some(h) => format!(
-                        "the lot waiting for approval is {} ({} deletion(s) on Windows, {} \
-                         in WSL)",
+                        "the lot waiting for approval is {} ({} on Windows, {} in WSL)",
                         h.id,
-                        h.count(Side::Windows),
-                        h.count(Side::Wsl)
+                        h.describe(Side::Windows),
+                        h.describe(Side::Wsl)
                     ),
-                    None => "no deletions are waiting for approval".to_owned(),
+                    None => "no changes are waiting for approval".to_owned(),
                 }
             )),
         }
@@ -556,9 +612,14 @@ impl Decisions {
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
+        self.encode_version(VERSION)
+    }
+
+    /// The file in format `version` (1 only for tests: it cannot hold an overwrite).
+    fn encode_version(&self, version: u8) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(PREFIX);
-        out.push(VERSION);
+        out.push(version);
         out.extend_from_slice(&self.last_lot.to_le_bytes());
         match &self.held {
             None => out.push(0),
@@ -572,6 +633,12 @@ impl Decisions {
                         Side::Windows => 0,
                         Side::Wsl => 1,
                     });
+                    if version >= 2 {
+                        out.push(match p.kind {
+                            HeldKind::Deletion => 0,
+                            HeldKind::Overwrite => 1,
+                        });
+                    }
                     put_path(&mut out, &p.path);
                     put_state(&mut out, p.states[0]);
                     put_state(&mut out, p.states[1]);
@@ -629,7 +696,11 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
         return None;
     }
     let mut r = Cursor(body);
-    if r.take(7)? != PREFIX || r.u8()? != VERSION {
+    if r.take(7)? != PREFIX {
+        return None;
+    }
+    let version = r.u8()?;
+    if !(1..=VERSION).contains(&version) {
         return None;
     }
     let last_lot = r.u64()?;
@@ -649,17 +720,32 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
                     1 => Side::Wsl,
                     _ => return None,
                 };
+                // Version 1 held deletions only.
+                let kind = match if version >= 2 { r.u8()? } else { 0 } {
+                    0 => HeldKind::Deletion,
+                    1 => HeldKind::Overwrite,
+                    _ => return None,
+                };
                 let path = r.path()?;
                 let states = [r.state()?, r.state()?];
-                // A held deletion is of a file that side holds.
+                // A held change is of a file that side holds; an overwrite is of a Windows
+                // file, by something WSL holds.
                 let held_file = match side {
                     Side::Windows => states[0],
                     Side::Wsl => states[1],
                 };
-                if !matches!(held_file, Some(Entry::File(_))) {
+                let valid = matches!(held_file, Some(Entry::File(_)))
+                    && (kind == HeldKind::Deletion
+                        || (side == Side::Windows && states[1].is_some()));
+                if !valid {
                     return None;
                 }
-                paths.push(HeldPath { side, path, states });
+                paths.push(HeldPath {
+                    side,
+                    path,
+                    kind,
+                    states,
+                });
             }
             // Sorted and without duplicates, as written; numbered like the journal.
             if id == 0 || id > last_lot || paths.windows(2).any(|w| w[0].key() >= w[1].key()) {
@@ -709,6 +795,19 @@ fn decode_known(bytes: &[u8]) -> Option<Decisions> {
     })
 }
 
+/// [`sample`] without its overwrite, in the format of version 1 (0.4 builds before ADR
+/// 0021), without its checksum: for tests and a fuzz seed.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn sample_v1() -> (Decisions, Vec<u8>) {
+    let mut d = sample();
+    if let Some(lot) = &mut d.held {
+        lot.paths.retain(|p| p.kind == HeldKind::Deletion);
+    }
+    let bytes = d.encode_version(1);
+    let body = bytes[..bytes.len() - 32].to_vec();
+    (d, body)
+}
+
 /// A file of every kind of content: for tests and the fuzz seeds.
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn sample() -> Decisions {
@@ -731,12 +830,20 @@ pub(crate) fn sample() -> Decisions {
             paths: vec![
                 HeldPath {
                     side: Side::Windows,
+                    path: "o".into(),
+                    kind: HeldKind::Overwrite,
+                    states: [file(6), file(7)],
+                },
+                HeldPath {
+                    side: Side::Windows,
                     path: "x".into(),
+                    kind: HeldKind::Deletion,
                     states: [file(4), None],
                 },
                 HeldPath {
                     side: Side::Wsl,
                     path: "d/y".into(),
+                    kind: HeldKind::Deletion,
                     states: [Some(Entry::Dir), file(5)],
                 },
             ],
@@ -785,6 +892,53 @@ mod tests {
     }
 
     #[test]
+    fn version_1_is_read_as_deletions_and_rewritten_in_the_current_format() {
+        let (d, body) = sample_v1();
+        assert_eq!(body[7], 1);
+        let file = [&body[..], blake3::hash(&body).as_bytes()].concat();
+        let read = Decisions::decode(&file)
+            .unwrap()
+            .expect("a version 1 file reads");
+        assert_eq!(read, d);
+        let lot = read.held.as_ref().unwrap();
+        assert_eq!(lot.paths.len(), 2);
+        assert!(lot.paths.iter().all(|p| p.kind == HeldKind::Deletion));
+        let again = read.encode();
+        assert_eq!(again[7], VERSION);
+        assert_eq!(Decisions::decode(&again), Ok(Some(d)));
+        for cut in 0..file.len() {
+            assert_eq!(Decisions::decode(&file[..cut]), Ok(None), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_lot_counts_its_deletions_and_overwrites() {
+        let d = sample();
+        let lot = d.held.as_ref().unwrap();
+        assert_eq!(lot.count(Side::Windows), 2);
+        assert_eq!(lot.count_kind(Side::Windows, HeldKind::Overwrite), 1);
+        assert_eq!(
+            lot.describe(Side::Windows),
+            "1 deletion(s) and 1 overwrite(s)"
+        );
+        assert_eq!(lot.describe(Side::Wsl), "1 deletion(s)");
+        assert_eq!(describe(0, 3), "3 overwrite(s)");
+        let pending = PendingDecisions::from(&d);
+        let windows = &pending.held[0];
+        assert_eq!(
+            (
+                windows.side,
+                windows.count,
+                windows.deletions,
+                windows.overwrites
+            ),
+            (Side::Windows, 2, 1, 1)
+        );
+        let wsl = &pending.held[1];
+        assert_eq!((wsl.count, wsl.deletions, wsl.overwrites), (1, 1, 0));
+    }
+
+    #[test]
     fn invalid_contents_behind_a_valid_checksum_are_refused() {
         let seal = |mut body: Vec<u8>| {
             body.truncate(body.len() - 32);
@@ -795,9 +949,30 @@ mod tests {
         // A held "deletion" of a file the side does not hold.
         let mut d = sample();
         if let Some(lot) = &mut d.held {
-            lot.paths[0].states = [None, file(4)];
+            lot.paths[1].states = [None, file(4)];
         }
         assert_eq!(Decisions::decode(&seal(d.encode())), Ok(None));
+        // An overwrite of a WSL file (the guard counts only deletions there), of a file
+        // Windows does not hold, or by nothing.
+        for (side, states) in [
+            (Side::Wsl, [file(6), file(7)]),
+            (Side::Windows, [Some(Entry::Dir), file(7)]),
+            (Side::Windows, [file(6), None]),
+        ] {
+            let mut d = sample();
+            if let Some(lot) = &mut d.held {
+                (lot.paths[0].side, lot.paths[0].states) = (side, states);
+                lot.paths.sort_by(|a, b| a.key().cmp(&b.key()));
+            }
+            assert_eq!(Decisions::decode(&seal(d.encode())), Ok(None), "{side:?}");
+        }
+        // An unknown kind.
+        let bytes = sample().encode();
+        let at = 8 + 8 + 1 + 8 + 8 + 8 + 1;
+        assert_eq!(bytes[at], 1, "the sample's first path is an overwrite");
+        let mut unknown = bytes.clone();
+        unknown[at] = 2;
+        assert_eq!(Decisions::decode(&seal(unknown)), Ok(None));
         // Unsorted paths.
         let mut d = sample();
         if let Some(lot) = &mut d.held {
@@ -872,7 +1047,7 @@ mod tests {
         let lot = d.held.as_ref().unwrap();
         let both = |current, now, full| held_change(current, now, full, Direction::Both, &[]);
         assert_eq!(both(Some(lot), &lot.paths, true), HeldChange::Same);
-        assert_eq!(both(Some(lot), &lot.paths[..1], false), HeldChange::New);
+        assert_eq!(both(Some(lot), &lot.paths[..2], false), HeldChange::New);
         assert_eq!(both(None, &lot.paths, false), HeldChange::New);
         assert_eq!(both(Some(lot), &[], false), HeldChange::Keep);
         assert_eq!(both(Some(lot), &[], true), HeldChange::Clear);
@@ -883,14 +1058,15 @@ mod tests {
     fn a_lot_waits_while_a_restricted_mode_only_queues_its_deletions() {
         let d = sample();
         let lot = d.held.as_ref().unwrap();
-        // The lot: "x" on Windows, "d/y" in WSL.
-        let (windows, wsl) = (&lot.paths[..1], &lot.paths[1..]);
+        // The lot: "o" and "x" on Windows, "d/y" in WSL.
+        let (windows, wsl) = (&lot.paths[..2], &lot.paths[2..]);
         let queued_wsl = [(Side::Wsl, "d/y".to_owned())];
         let queued_both = [
+            (Side::Windows, "o".to_owned()),
             (Side::Windows, "x".to_owned()),
             (Side::Wsl, "d/y".to_owned()),
         ];
-        // Push-only writes Windows: the guard holds "x" again, "d/y" is queued.
+        // Push-only writes Windows: the guard holds "o" and "x" again, "d/y" is queued.
         let push = Direction::ToWindows;
         assert_eq!(
             held_change(Some(lot), windows, true, push, &queued_wsl),
@@ -912,8 +1088,12 @@ mod tests {
             held_change(Some(lot), &[], true, paused, &queued_wsl),
             HeldChange::Clear
         );
-        // Pull-only writes WSL: holding "d/y" only, with "x" queued, is the same lot.
-        let queued_windows = [(Side::Windows, "x".to_owned())];
+        // Pull-only writes WSL: holding "d/y" only, with "o" and "x" queued, is the same
+        // lot.
+        let queued_windows = [
+            (Side::Windows, "o".to_owned()),
+            (Side::Windows, "x".to_owned()),
+        ];
         assert_eq!(
             held_change(Some(lot), wsl, true, Direction::ToWsl, &queued_windows),
             HeldChange::Same
@@ -942,6 +1122,7 @@ mod tests {
         let other = HeldPath {
             side: Side::Windows,
             path: "z".into(),
+            kind: HeldKind::Deletion,
             states: [file(7), None],
         };
         assert!(!lot_pinned(Some(lot), std::slice::from_ref(&other), false));
@@ -959,7 +1140,10 @@ mod tests {
         let why = mode_refuses(lot, Direction::ToWindows).unwrap();
         assert!(why.contains("1 deletion(s) in WSL"), "{why}");
         let why = mode_refuses(lot, Direction::ToWsl).unwrap();
-        assert!(why.contains("on Windows"), "{why}");
+        assert!(
+            why.contains("1 deletion(s) and 1 overwrite(s) on Windows"),
+            "{why}"
+        );
         assert!(mode_refuses(lot, Direction::Neither).is_some());
         let mut windows_only = lot.clone();
         windows_only.paths.retain(|p| p.side == Side::Windows);
@@ -1010,6 +1194,6 @@ mod tests {
         assert!(why.contains(&format!("is {id} (")), "{why}");
         d.held = None;
         let why = d.waiting_lot(id).unwrap_err();
-        assert!(why.contains("no deletions are waiting"), "{why}");
+        assert!(why.contains("no changes are waiting"), "{why}");
     }
 }

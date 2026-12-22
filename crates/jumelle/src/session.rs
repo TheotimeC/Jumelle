@@ -74,11 +74,11 @@ pub struct Session {
     open_lots: Vec<OpenLot>,
     /// Held while `state_file` is set: one owner per folder pair.
     lock: Option<PairLock>,
-    /// What waits for the user: held deletions and frozen conflicts (ADR 0017).
+    /// What waits for the user: held changes and frozen conflicts (ADR 0017).
     decisions: Decisions,
     /// The decisions file does not match `decisions`: rewrite it at the next round.
     decisions_dirty: bool,
-    /// Lot ids of held deletions when there is no journal to number them.
+    /// Lot ids of held changes when there is no journal to number them.
     memory_lots: u64,
     /// Why the last round refused to resolve a path; the session stays usable.
     refused: Option<String>,
@@ -304,7 +304,7 @@ impl Session {
     }
 
     /// What waits for the user on this pair, as the last rounds left it: conflicts frozen
-    /// by their policy, and the lot of deletions the mass-deletion guard holds back.
+    /// by their policy, and the lot of changes the mass-change guard holds back.
     /// Read from the saved state when the session opened (with
     /// [`SyncOptions::state_dir`]), then kept up to date by each round.
     pub fn pending_decisions(&self) -> PendingDecisions {
@@ -330,7 +330,7 @@ impl Session {
         if self.options.direction == crate::Direction::Neither {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the session is paused: nothing is applied, so no deletion can be approved (choose another mode first)",
+                "the session is paused: nothing is applied, so no held change can be approved (choose another mode first)",
             ));
         }
         let held = (self.decisions.waiting_lot(lot).cloned())
@@ -427,7 +427,13 @@ impl Session {
             ));
         }
         self.refused = None;
+        let full = scope.is_none() && special.resolve.is_none();
         let result = self.round(scope, special);
+        if full && result.is_ok() {
+            // `--allow-mass-delete` on `jumelle run` covers one full round (ADR 0021); a
+            // round that fails before applying anything with it leaves it.
+            self.options.mass_round_done();
+        }
         // Cached folder handles would keep the user from renaming or deleting those
         // folders on Windows until the next round.
         self.tree.reset();
@@ -931,7 +937,7 @@ impl Session {
                 count: options.mass_delete_count,
                 fraction: options.mass_delete_fraction,
             },
-            allow_mass_delete: options.allow_mass_delete,
+            allow_mass_delete: options.mass_allowed(scope.is_none() && only.is_none()),
             approved: approved.as_ref(),
             pinned: pinned.as_ref(),
         };
@@ -1027,6 +1033,13 @@ impl Session {
             }),
             _ => None,
         };
+        if inputs.allow_mass_delete && actions.mass_approved {
+            // A one-round `--allow-mass-delete` is used up once a plan that needed it (past
+            // the threshold, or applying a change `jumelle repair` held) starts to apply,
+            // even if the round then fails: a peer that breaks every round must not keep it
+            // for the changes made since (ADR 0021).
+            options.mass_round_done();
+        }
         let done = execute(
             &self.tree,
             &mut self.reader,
@@ -1150,7 +1163,10 @@ impl Session {
             report.held_lot = Some(lot.id);
             let hint = format!("; approve them with `jumelle approve {}`", lot.id);
             for s in &mut report.skipped {
-                if s.reason == SkipReason::MassDeletion {
+                if matches!(
+                    s.reason,
+                    SkipReason::MassDeletion | SkipReason::MassOverwrite
+                ) {
                     s.detail.push_str(&hint);
                 }
             }
@@ -1817,7 +1833,7 @@ pub(crate) fn saved_decisions(
         && matches!(Decisions::decode(&bytes), Ok(None))
     {
         Some(format!(
-            "the decisions file of this pair ({}) is damaged: the held deletions and frozen \
+            "the decisions file of this pair ({}) is damaged: the held changes and frozen \
              conflicts it recorded cannot be listed",
             decisions_file.display()
         ))

@@ -948,6 +948,219 @@ fn the_mass_deletion_guard_holds_deletions_until_approved() -> io::Result<()> {
     Ok(())
 }
 
+/// `--allow-mass-delete` on `jumelle run` and `watch` (ADR 0021): the approval covers the
+/// first full round that completes, in whichever session (every connection's options are
+/// clones); a round that fails first does not use it; later rounds, in the same session or
+/// after a reconnection, hold mass changes for `jumelle approve`.
+#[test]
+fn an_approval_for_one_round_covers_the_first_full_round_that_completes() -> io::Result<()> {
+    let p = Pair::new();
+    let state = p._tmp.path().join("state");
+    let base = SyncOptions::default()
+        .state_dir(Some(state))
+        .mass_delete(2, 0.0);
+    for i in 0..12 {
+        p.write(Side::Windows, &format!("f{i:02}"), b"x");
+    }
+    p.sync(base.clone())?;
+    let once = base.allow_mass_delete(true).allow_mass_delete_once();
+    let rm = |range: std::ops::Range<usize>| {
+        for i in range {
+            fs::remove_file(p.path(Side::Wsl, &format!("f{i:02}"))).unwrap();
+        }
+    };
+    let held = |r: &SyncReport| {
+        r.skipped
+            .iter()
+            .filter(|s| s.reason == SkipReason::MassDeletion)
+            .count()
+    };
+    rm(0..3);
+    // A round that fails before completing (the WSL tree identity is not the agreed one,
+    // I7) does not use the approval.
+    let id = p.path(Side::Wsl, ".jumelle/id");
+    let wsl_id = fs::read(&id)?;
+    fs::copy(p.path(Side::Windows, ".jumelle/id"), &id)?;
+    p.sync(once.clone()).expect_err("another tree identity");
+    fs::write(&id, wsl_id)?;
+    // The next connection's first full round applies the deletions.
+    let mut c = p.connect(once.clone())?;
+    let r = c.sync()?;
+    assert_eq!((r.deleted_windows, held(&r)), (3, 0), "{r:?}");
+    // Later rounds of the same session hold them...
+    rm(3..6);
+    let r = c.sync()?;
+    assert_eq!((r.deleted_windows, held(&r)), (0, 3), "{r:?}");
+    let lot = r.held_lot.expect("a held lot");
+    drop(c);
+    // ... and so does the first round of a later connection.
+    let r = p.sync(once.clone())?;
+    assert_eq!((r.deleted_windows, held(&r)), (0, 3), "{r:?}");
+    assert_eq!(r.held_lot, Some(lot));
+    // A plain approval for every round (one-shot `jumelle sync`) is unchanged.
+    let r = p.sync(once.allow_mass_delete(true))?;
+    assert_eq!((r.deleted_windows, held(&r)), (3, 0), "{r:?}");
+    assert_eq!(listing(&p.local).len(), 6);
+    Ok(())
+}
+
+/// The mass-change guard counts the Windows files a round would replace with WSL's
+/// version together with the deletions (ADR 0021): held as one lot, both sides and the
+/// agreed state untouched; `approve` applies each held item only while both sides still
+/// hold what they held, WSL's new version included.
+#[test]
+fn mass_overwrites_of_windows_files_are_held_then_approved_item_by_item() -> io::Result<()> {
+    let p = Pair::new();
+    let options = SyncOptions::default()
+        .state_dir(Some(p._tmp.path().join("state")))
+        .mass_delete(2, 0.0);
+    let name = |i: usize| format!("f{i}");
+    for i in 0..8 {
+        p.write(Side::Windows, &name(i), b"agreed");
+    }
+    p.sync(options.clone())?;
+    // WSL edits f0 to f4 and deletes f5: six Windows files displaced, limit 2.
+    for i in 0..5 {
+        p.write(Side::Wsl, &name(i), b"wsl edit");
+    }
+    fs::remove_file(p.path(Side::Wsl, "f5"))?;
+    p.write(Side::Wsl, "new", b"still copied");
+    let r = p.sync(options.clone())?;
+    let lot = r.held_lot.expect("a held lot");
+    let mut expected: Vec<_> = (0..5)
+        .map(|i| (name(i), Side::Windows, SkipReason::MassOverwrite))
+        .collect();
+    expected.push((name(5), Side::Windows, SkipReason::MassDeletion));
+    let got: Vec<_> = skipped(&r)
+        .into_iter()
+        .map(|(path, side, why)| (path.to_owned(), side, why))
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!((r.to_windows, r.to_wsl), (1, 0), "only the new file: {r:?}");
+    assert!(!r.is_converged());
+    for i in 0..6 {
+        assert_eq!(p.read(Side::Windows, &name(i)).unwrap(), b"agreed");
+    }
+    assert_eq!(
+        p.read(Side::Wsl, "f0").unwrap(),
+        b"wsl edit",
+        "WSL untouched"
+    );
+    assert!(kept(&p, Side::Windows, "trash").is_empty());
+    // Held again by the next round, under the same lot.
+    assert_eq!(p.sync(options.clone())?.held_lot, Some(lot));
+
+    // Before the approval, WSL edits f0, f1 and f2 again (a version the approval did not
+    // see) and Windows edits f3.
+    for i in 0..3 {
+        p.write(Side::Wsl, &name(i), b"wsl edit 2");
+    }
+    p.write(Side::Windows, "f3", b"windows edit");
+    let mut c = p.connect(options.clone())?;
+    let r = c.session.as_mut().unwrap().approve(lot)?;
+    // Applied: f4 replaced and f5 deleted, the old versions in the Windows trash.
+    assert_eq!(p.read(Side::Windows, "f4").unwrap(), b"wsl edit");
+    assert_eq!(p.read(Side::Windows, "f5"), None);
+    assert_eq!(
+        kept(&p, Side::Windows, "trash"),
+        [
+            ("f4".to_owned(), b"agreed".to_vec()),
+            ("f5".to_owned(), b"agreed".to_vec())
+        ]
+    );
+    // f3 changed on both sides: a conflict for its policy (Windows wins, WSL's edit
+    // kept), not an overwrite of the newer Windows edit.
+    let resolved: Vec<_> = (r.resolved.iter())
+        .map(|x| (x.path.as_str(), x.winner))
+        .collect();
+    assert_eq!(resolved, [("f3", Side::Windows)]);
+    assert_eq!(p.read(Side::Windows, "f3").unwrap(), b"windows edit");
+    assert_eq!(p.read(Side::Wsl, "f3").unwrap(), b"windows edit");
+    assert_eq!(
+        kept(&p, Side::Wsl, "conflicts"),
+        [("f3".to_owned(), b"wsl edit".to_vec())]
+    );
+    // f0 to f2 hold a WSL version the lot did not: three unapproved overwrites, held
+    // again as a new lot.
+    let again = r.held_lot.expect("held again");
+    assert_ne!(again, lot);
+    assert_eq!(
+        skipped(&r),
+        [
+            ("f0", Side::Windows, SkipReason::MassOverwrite),
+            ("f1", Side::Windows, SkipReason::MassOverwrite),
+            ("f2", Side::Windows, SkipReason::MassOverwrite),
+        ]
+    );
+    for i in 0..3 {
+        assert_eq!(p.read(Side::Windows, &name(i)).unwrap(), b"agreed");
+    }
+    let r = c.session.as_mut().unwrap().approve(again)?;
+    assert!(r.is_converged(), "{r:?}");
+    for i in 0..3 {
+        assert_eq!(p.read(Side::Windows, &name(i)).unwrap(), b"wsl edit 2");
+    }
+    drop(c);
+    assert_eq!(listing(&p.local), listing(&p.remote));
+    assert!(p.sync(options)?.is_converged());
+    Ok(())
+}
+
+/// A Windows file WSL replaced with a folder counts as an overwrite; held, the folder's
+/// files wait with it (never half held: no folder appears under the file, ADR 0021).
+#[test]
+fn a_file_replaced_by_a_folder_is_held_whole_then_approved() -> io::Result<()> {
+    let p = Pair::new();
+    let options = SyncOptions::default()
+        .state_dir(Some(p._tmp.path().join("state")))
+        .mass_delete(2, 0.0);
+    for name in ["f0", "f1", "f2", "shape"] {
+        p.write(Side::Windows, name, b"agreed");
+    }
+    p.sync(options.clone())?;
+    fs::remove_file(p.path(Side::Wsl, "f0"))?;
+    fs::remove_file(p.path(Side::Wsl, "f1"))?;
+    fs::remove_file(p.path(Side::Wsl, "shape"))?;
+    p.write(Side::Wsl, "shape/a", b"inside");
+    p.write(Side::Wsl, "shape/b", b"inside");
+    let mut c = p.connect(options.clone())?;
+    let r = c.sync()?;
+    let lot = r.held_lot.expect("a held lot");
+    let held: Vec<_> = (r.skipped.iter())
+        .filter(|s| {
+            matches!(
+                s.reason,
+                SkipReason::MassDeletion | SkipReason::MassOverwrite
+            )
+        })
+        .map(|s| (s.path.as_str(), s.reason))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("f0", SkipReason::MassDeletion),
+            ("f1", SkipReason::MassDeletion),
+            ("shape", SkipReason::MassOverwrite),
+        ]
+    );
+    assert_eq!(r.to_windows, 0, "nothing of the folder copied: {r:?}");
+    assert_eq!(p.read(Side::Windows, "shape").unwrap(), b"agreed");
+    assert_eq!(listing(&p.local), ["f0", "f1", "f2", "shape"]);
+    assert_eq!(listing(&p.remote), ["f2", "shape/a", "shape/b"]);
+    let r = c.session.as_mut().unwrap().approve(lot)?;
+    assert!(r.is_converged(), "{r:?}");
+    assert_eq!(listing(&p.local), ["f2", "shape/a", "shape/b"]);
+    assert_eq!(
+        kept(&p, Side::Windows, "trash"),
+        [
+            ("f0".to_owned(), b"agreed".to_vec()),
+            ("f1".to_owned(), b"agreed".to_vec()),
+            ("shape".to_owned(), b"agreed".to_vec())
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn per_path_rules_freeze_and_resolve_across_sessions() -> io::Result<()> {
     let p = Pair::new();

@@ -872,8 +872,9 @@ pub(crate) fn repair_here(r: Resolved, open: engine::Connect<'_>) -> io::Result<
     crate::print_report(&report, out);
     if let (Some(lot), false) = (report.held_lot, out.json) {
         println!(
-            "repair deleted nothing: the deletions it found are held as lot {lot}, which no \
-             later sync applies unasked; apply them with `jumelle approve {lot}`"
+            "repair deleted and replaced nothing: the deletions and replacements of Windows \
+             files it found are held as lot {lot}, which no later sync applies unasked; apply \
+             them with `jumelle approve {lot}`"
         );
     }
     Ok(if report.is_converged() { 0 } else { 1 })

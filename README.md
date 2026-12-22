@@ -163,7 +163,7 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 
 | Command | What it does |
 |---|---|
-| `jumelle sync [WINDOWS] [LINUX]` | One pass. Exit code `0` in sync, `1` conflicts, skipped paths or deletions held by the mass-deletion guard, `2` error (including a [tree identity](#agreed-state-trash-and-conflicts) mismatch). |
+| `jumelle sync [WINDOWS] [LINUX]` | One pass. Exit code `0` in sync, `1` conflicts, skipped paths or changes held by the mass-change guard, `2` error (including a [tree identity](#agreed-state-trash-and-conflicts) mismatch). |
 | `jumelle run [SESSION]` | Keeps the pair in sync in the foreground (the same engine as `watch` and the daemon) until Ctrl+C, then runs a **final flush**: exit code `0` converged, `1` paths remain unpublished, `2` error. `--stop-on-eof` also stops it when its standard input ends (for a launcher that owns it). Refuses a pair the daemon runs unless `--take-over` ([details](#-run-in-the-background)). |
 | `jumelle watch` | `jumelle run` under its 0.3 name, with the folders as arguments. Follows changes on both sides with native notifications (inotify, `ReadDirectoryChangesExW`), scanning only the folders that changed. A full scan runs at start, after lost events and every 5 minutes. Reconnects with backoff if WSL restarts. Falls back to a full pass every `--interval 2s` if notifications are unavailable (or with `--poll`). Tune with `--debounce 100ms`, `--max-delay 1s`, `--rescan 5m` or a `[watch]` table. |
 | `jumelle init [WINDOWS] [LINUX]` | Writes a commented `jumelle.toml`. |
@@ -171,17 +171,17 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle doctor` | Checks WSL, the peer version (an older protocol fails with the `install-peer` hint), both folders and runs a dry-run sync. |
 | `jumelle restore --list [PATH-PREFIX]` | Lists the versions kept in `.jumelle/trash` and `.jumelle/conflicts` on both sides, newest first, with an ID for each. |
 | `jumelle restore <ID\|PATH> [--to NEW-PATH]` | Puts a kept version back on its side, without replacing anything ([details](#%EF%B8%8F-restore-a-file)). |
-| `jumelle status [--json]` | What the running (or last) `sync`/`watch` of the pair reports: state, last round, conflicts, blocked paths, held deletions. Reads a file only. Exit code `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status ([details](#-status-for-uis-and-scripts)). |
-| `jumelle conflicts` | Lists what waits for a decision, from the last sync: conflicts frozen by their policy (both sizes and hashes, the rule) and deletions held by the mass-deletion guard (lot id). Needs no WSL; works while `watch` runs. Exit code `1` if a conflict is frozen. |
+| `jumelle status [--json]` | What the running (or last) `sync`/`watch` of the pair reports: state, last round, conflicts, blocked paths, held changes. Reads a file only. Exit code `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status ([details](#-status-for-uis-and-scripts)). |
+| `jumelle conflicts` | Lists what waits for a decision, from the last sync: conflicts frozen by their policy (both sizes and hashes, the rule) and changes held by the mass-change guard (lot id, deletions and overwrites). Needs no WSL; works while `watch` runs. Exit code `1` if a conflict is frozen. |
 | `jumelle resolve <PATH> --keep alpha\|beta` | Resolves a frozen conflict: keeps the Windows (`alpha`) or WSL (`beta`) version on both sides; the other one goes to `.jumelle/conflicts/` first. Refused (exit code `2`) if either side changed the file since it was reported. |
-| `jumelle approve <LOT-ID>` | Applies the deletions the mass-deletion guard held, by the lot id the sync printed: only those whose files both sides still hold as they were. Refused while the session's mode does not write a side the lot deletes on (always while `paused`); the lot waits under its id meanwhile. |
+| `jumelle approve <LOT-ID>` | Applies the changes the mass-change guard held, by the lot id the sync printed: only those whose files both sides still hold as they were (for an overwrite, WSL's version included). Refused while the session's mode does not write a side the lot changes (always while `paused`); the lot waits under its id meanwhile. |
 | `jumelle flush [SESSION]` | A full round now in the session's [mode](#modes), and wait (`--timeout`, default 10 min). Exit codes of `sync`; `1` also when no answer came in time. |
 | `jumelle checkpoint [SESSION]` | A full round in both directions now, whatever the mode, and wait. |
 | `jumelle pull-now [SESSION]` | Brings Windows' changes to WSL now and waits at most `--timeout` (default 15 s; without a daemon, starting WSL and the peer is not counted): call it before an agent's turn. |
 | `jumelle mode [MODE] [SESSION]` | Shows the mode, or changes it in a session the daemon runs: `two-way`, `push-only`, `pull-only`, `paused`. |
 | `jumelle session add\|remove\|list` | Names a `jumelle.toml` as a session for the daemon (`add NAME [--config FILE]`). |
 | `jumelle daemon start\|stop\|status` | The per-user background controller ([details](#-run-in-the-background)). |
-| `jumelle repair` | Hashes every file again on both sides and reconciles them in the pair's mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot for `jumelle approve`, and no later sync applies them unasked, whatever the mass-deletion limit. |
+| `jumelle repair` | Hashes every file again on both sides and reconciles them in the pair's mode (refused while `paused`), deleting nothing: deletions it finds, and replacements of Windows files by WSL's version, are held as a lot for `jumelle approve`, and no later sync applies them unasked, whatever the mass-change limit. |
 
 Common flags for `sync`, `run`, `watch`, `repair` and `doctor`. The other commands on a
 pair take only the folder flags, `--config`, `--distro` and `--json`, plus: `--session`,
@@ -194,7 +194,7 @@ pair take only the folder flags, `--config`, `--distro` and `--json`, plus: `--s
 | `--mode two-way\|push-only\|pull-only\|paused` | Which directions apply ([modes](#modes)); `--direction to-wsl\|to-windows\|both` is the older form. |
 | `--session NAME` | The folders of a registered session (`jumelle session add`). |
 | `--conflicts alpha-wins\|beta-wins\|freeze` | Who wins when both sides changed a file: Windows (default), WSL, or nobody (both kept, reported until `jumelle resolve`). The loser is kept in `.jumelle/conflicts/`. Replaces the default policy only: per-path rules still apply. |
-| `--allow-mass-delete` | Apply every deletion the mass-deletion guard would hold, for this run (`jumelle approve` applies one reviewed lot instead). |
+| `--allow-mass-delete` | Apply the deletions and replacements of Windows files the mass-change guard would hold: for every round of `sync` and `repair`, but for the **first full round only** of `run` and `watch` (later rounds hold them for `jumelle approve`, which applies one reviewed lot). |
 | `--reset-state` | Forget the saved agreed state (after a tree identity error, or to start over); the next pass behaves like a first sync. |
 | `-i, --ignore PATTERN` | Extra exclusion, gitignore syntax (repeatable). |
 | `--fast` | Skip power-loss flushes (see [durability](#durability)). |
@@ -226,7 +226,7 @@ idle-timeout = "120s"                 # stop a peer that makes no progress (keep
 ignore-file = ".jumelleignore"        # "" to disable
 hash-cache = true                     # keep Windows file hashes between runs (see below)
 conflicts = "alpha-wins"              # or "beta-wins", "freeze"; or the table below
-mass-delete = { count = 1000, fraction = 0.2 }   # deletions per side held without approval
+mass-delete = { count = 1000, fraction = 0.2 }   # deletions (and, on Windows, replaced files) per side held without approval
 
 ignore = ["node_modules/", "target/", ".venv/", "*.tmp"]
 
@@ -349,17 +349,23 @@ Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gi
 - `.jumelle/trash/<batch>/`: files replaced by an edit or deleted by a sync, at their
   original relative path ([restore one](#%EF%B8%8F-restore-a-file)). The trash is pruned
   after each full sync: entries older than 7 days go, then the oldest until it is under
-  2 GiB.
+  2 GiB, except entries of the last 24 hours, which the size limit never removes (the
+  trash can stay above its size limit for up to a day after a large round).
 - `.jumelle/conflicts/<batch>/`: versions that lost a conflict. Never pruned.
 
-**Mass-deletion guard.** If one sync would delete more files on one side than
+**Mass-change guard.** If one sync would delete more files on one side than
 `max(count, fraction × synced files)` (by default `max(1000, 20%)`), none of those
 deletions are applied: they are reported as skipped (exit code `1`) and stay pending, as a
-lot with an id (`jumelle conflicts` shows it). Check them, then run `jumelle approve
-<LOT-ID>`: it applies exactly those deletions whose files both sides still hold as they
-were; anything changed since is synced as usual. A later sync that holds a different set
-of deletions replaces the lot (its old id is refused). `--allow-mass-delete` approves
-every deletion of one run instead. Copies and edits still go through.
+lot with an id (`jumelle conflicts` shows it). On Windows, files WSL would replace (an
+edit, a folder in place of the file, a conflict WSL wins under `beta-wins`) count with the
+deletions: past the limit they are held in the same lot, and Windows keeps its version
+until you approve. New files and renames are never counted, and a first sync has no
+guard. Check them, then run `jumelle approve <LOT-ID>`: it applies exactly those changes
+whose files both sides still hold as they were (WSL's new version included); anything
+changed since is synced as usual, and counted again. A later sync that holds a different
+set of changes replaces the lot (its old id is refused). `--allow-mass-delete` approves
+them instead: for a whole `jumelle sync`, but only the first full round of `run` or
+`watch`. Copies of new files still go through.
 
 **One sync at a time.** A `sync`, `watch` or `restore` holds a lock on its pair of
 folders (`%LOCALAPPDATA%\jumelle\state\<pair>.lock`) for its whole run; a second one on
@@ -425,10 +431,10 @@ jumelle restore src/lib.rs --to src/lib.old.rs
 While `jumelle sync`, `run`, `watch` or a daemon session runs, it keeps a `status.json` for its pair next to
 the pair's state (`%LOCALAPPDATA%\jumelle\state\<pair>.status.json`): the state
 (`synced`, `syncing`, `pending`, `conflict`, `error`, `offline`), the last and current
-round, conflicts with ids, blocked paths with their reasons, deletions held by the
-mass-deletion guard, and a heartbeat rewritten at least every 5 s. With `--events` (or
+round, conflicts with ids, blocked paths with their reasons, changes held by the
+mass-change guard, and a heartbeat rewritten at least every 5 s. With `--events` (or
 `[status] events = true`) it also appends one JSON line per round, conflict, blocked path,
-held deletion, peer connection or loss and error to `<pair>.events.jsonl`, rotated by size.
+held lot, peer connection or loss and error to `<pair>.events.jsonl`, rotated by size.
 
 ```text
 > jumelle status
@@ -574,8 +580,9 @@ figures, caveats and public sources:
   daemon, use `jumelle flush` or `jumelle run --take-over`. The lock is released automatically when the holder exits or is
   killed, so there is never a stale lock to delete. `jumelle doctor` reports the same
   error in its dry run while a `watch` runs.
-- **"deletion held back by the mass-deletion guard"**: check that the deletions are
-  intended, then run the `jumelle approve <LOT-ID>` the message names.
+- **"deletion held back by the mass-deletion guard"** or **"overwrite of a Windows file
+  held back by the mass-change guard"**: check that the changes are intended (`jumelle
+  conflicts` lists the lot), then run the `jumelle approve <LOT-ID>` the message names.
 - **"changed since it was reported as a frozen conflict"** (`jumelle resolve`): a side
   edited the file after the sync that froze it. Run `jumelle sync` (or look at `jumelle
   conflicts`), then resolve again.

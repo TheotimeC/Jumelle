@@ -31,8 +31,11 @@
 //!   file is never displaced because of WSL ([`SkipReason::Protected`]); when WSL edited
 //!   or deleted a protected file that was agreed, the Windows state is restored in WSL
 //!   (settings come from Windows), reported once with the same reason;
-//! * a round that would delete more files on one side than the [`MassDelete`]
-//!   threshold deletes none of them there ([`SkipReason::MassDeletion`]);
+//! * a round that would displace more files on one side than the [`MassDelete`]
+//!   threshold displaces none of them there (the *mass-change guard*, ADR 0021): on
+//!   Windows it counts deletions and overwrites (a Windows file replaced by WSL's version
+//!   or by a folder, a conflict WSL wins), reported as [`SkipReason::MassDeletion`] and
+//!   [`SkipReason::MassOverwrite`]; in WSL, deletions only;
 //! * a new path is refused below a file that stays ([`SkipReason::TypeConflict`]), and
 //!   when it differs only by letter case from a path that stays or that is created in
 //!   the same round ([`SkipReason::CaseCollision`]); a case-only rename converges because
@@ -47,9 +50,13 @@
 //! The policy of a file conflict comes from the first matching per-path rule, or the
 //! session default ([`Rules`]). A frozen conflict is listed in [`Actions::frozen`] with
 //! both versions, so that `jumelle resolve` can later check that nothing changed since.
-//! Deletions the mass-deletion guard holds back are listed in [`Actions::held`] with what
+//! Changes the mass-change guard holds back are listed in [`Actions::held`] with what
 //! both sides held; approving them later ([`Inputs::approved`]) exempts exactly those
-//! deletions from the guard, and only where both sides still hold what was held.
+//! changes from the guard, and only where both sides still hold what was held (an
+//! overwrite whose WSL version changed since is not approved). A held overwrite leaves
+//! both sides as they are, so the agreed entry stays too. A file/folder replacement is
+//! never half held: when one change at or below a path whose type the round changes on a
+//! side is held, every change the guard counts there below it is held too.
 //!
 //! # Moves (ADR 0012)
 //!
@@ -66,7 +73,7 @@
 //! entry present now (other than the source itself, for a case-only rename), or that
 //! needs a folder whose spelling differs from an existing one, is not paired: the old
 //! spelling must be displaced or removed first, which only the delete-and-copy path
-//! orders correctly. Moves are not deletions for the mass-deletion guard.
+//! orders correctly. Moves are not counted by the mass-change guard.
 //!
 //! Without an agreed state (first sync, reset or damaged state) the round behaves like
 //! 0.2's planner: union of both trees, different contents are
@@ -86,7 +93,7 @@
 use crate::{
     Direction, Side, SkipReason, Skipped,
     conflict_rules::{Rule, Rules},
-    decisions::{Approved, HeldPath},
+    decisions::{Approved, HeldKind, HeldPath},
     plan::{Protection, ancestors, fold, spread_folders},
     scan::Manifest,
     scope::Scope,
@@ -127,7 +134,8 @@ impl Policy {
     }
 }
 
-/// Mass-deletion guard (I6): most files a round may delete on one side unapproved.
+/// Mass-change guard (I6, ADR 0021): most files a round may displace on one side
+/// unapproved (Windows: deletions and overwrites; WSL: deletions).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MassDelete {
     pub count: usize,
@@ -203,10 +211,10 @@ pub(crate) struct Inputs<'a> {
     pub only: Option<&'a str>,
     pub mass: MassDelete,
     pub allow_mass_delete: bool,
-    /// Deletions approved by the user: each one is exempt from the mass-deletion guard
-    /// if both sides still hold exactly what they held when it was held back.
+    /// Changes approved by the user: each one is exempt from the mass-change guard if
+    /// both sides still hold exactly what they held when it was held back.
     pub approved: Option<&'a Approved>,
-    /// Deletions of a lot `jumelle repair` held: each one is held again, whatever the
+    /// Changes of a lot `jumelle repair` held: each one is held again, whatever the
     /// threshold, while both sides hold exactly what they held then, until approved.
     pub pinned: Option<&'a Approved>,
 }
@@ -259,17 +267,18 @@ pub(crate) struct Actions {
     pub decided: Vec<(String, Policy, Rule)>,
     /// Conflicts frozen by their policy, in path order.
     pub frozen: Vec<Frozen>,
-    /// Deletions held back by the mass-deletion guard, sorted by side then path.
+    /// Changes held back by the mass-change guard, sorted by side then path.
     pub held: Vec<HeldPath>,
-    /// Deletions exempt from the guard because they were approved.
+    /// Changes exempt from the guard because they were approved, and applied.
     pub approved: usize,
     /// Decided changes the [`Direction`] kept back: the side that would be written and
     /// the path, sorted by side then path. They stay queued (their agreed entries are
     /// kept), so a later round whose direction allows them applies them.
     pub queued: Vec<(Side, String)>,
-    /// The round deletes more files on one side than the mass-deletion threshold, and
-    /// does so because of an approval (`allow_mass_delete`, or approved deletions without
-    /// which it would have held them).
+    /// The round displaces more files on one side than the mass-change threshold (as the
+    /// guard counts them), or a change `jumelle repair` held, and does so because of an
+    /// approval (`allow_mass_delete`, or approved changes without which it would have held
+    /// them).
     pub mass_approved: bool,
     /// Decided paths that both sides hold in the same state once every action succeeds,
     /// and that state (`None`: absent). Used by [`next_agreed`].
@@ -400,13 +409,20 @@ pub(crate) fn reconcile(inputs: &Inputs) -> Actions {
     // (a move) is known not to be a deletion.
     if !first && inputs.allow_mass_delete {
         let threshold = inputs.mass.threshold(agreed.files.len());
-        out.mass_approved = SIDES
-            .into_iter()
-            .any(|side| deletions(&rows, side).len() > threshold);
+        // Approved by the option: past the threshold, or a change `jumelle repair` held
+        // (pinned), which only an approval applies.
+        let pinned = |side: Side, row: &Row| {
+            (inputs.pinned)
+                .is_some_and(|p| p.get(&(side, row.path.to_owned())) == Some(&row.current))
+        };
+        out.mass_approved = SIDES.into_iter().any(|side| {
+            let counted = guarded(&rows, side);
+            counted.len() > threshold || counted.iter().any(|&i| pinned(side, &rows[i]))
+        });
     } else if !first {
         let threshold = inputs.mass.threshold(agreed.files.len());
         for side in SIDES {
-            hold_mass_deletion(
+            hold_mass_changes(
                 side,
                 threshold,
                 [inputs.approved, inputs.pinned],
@@ -657,17 +673,21 @@ fn check_destination(
     keep_parents(side, false, rows, skipped);
 }
 
-/// Keeps every file a round would delete on `side` if there are more than `threshold`.
-/// A file that is moved (see [`pair_moves`]) is not deleted and does not count; a mass
-/// rename is therefore never held. Keeping files can refuse creations (a kept file is in
-/// the way) and so break a move, whose source is then a deletion too: it is kept as well.
+/// Keeps every change the guard counts on `side` ([`guarded`]) if there are more than
+/// `threshold`. A file that is moved (see [`pair_moves`]) is not counted; a mass rename is
+/// therefore never held. Keeping files can refuse creations (a kept file is in the way)
+/// and so break a move, whose source is then a deletion too: it is kept as well.
 ///
-/// An approved deletion (`approved`, from a held lot) is neither counted nor kept when
-/// both sides hold exactly what they held when it was held back; any other deletion goes
-/// through the guard as usual. A pinned deletion (`pinned`: of a lot `jumelle repair`
-/// held, under the same condition) that is not approved is kept whatever the threshold,
-/// with what it holds in the way. Every kept deletion is listed in [`Actions::held`].
-fn hold_mass_deletion(
+/// An approved change (`approved`, from a held lot) is neither counted nor kept when both
+/// sides hold exactly what they held when it was held back; any other change goes through
+/// the guard as usual. A pinned change (`pinned`: of a lot `jumelle repair` held, under
+/// the same condition) that is not approved is kept whatever the threshold, with what it
+/// holds in the way. A kept overwrite keeps both sides as they are. When a kept change
+/// lies at or below a path whose type the round changes on `side` (a folder becoming a
+/// file, or the reverse), every counted change below that path is kept with it, approved,
+/// pinned or not: a replacement is never half applied. Every kept change is listed in
+/// [`Actions::held`].
+fn hold_mass_changes(
     side: Side,
     threshold: usize,
     [approved, pinned]: [Option<&Approved>; 2],
@@ -676,26 +696,43 @@ fn hold_mass_deletion(
     dir_skips: &mut Vec<Skipped>,
 ) {
     let s = ix(side);
+    let other = match side {
+        Side::Windows => Side::Wsl,
+        Side::Wsl => Side::Windows,
+    };
     let mut detail: Option<String> = None;
     let listed = |set: Option<&Approved>, row: &Row| {
         set.is_some_and(|a| a.get(&(side, row.path.to_owned())) == Some(&row.current))
     };
     let exempt = |row: &Row| listed(approved, row);
-    // Under the threshold, only the pinned deletions are kept, and the deletions keeping
+    // The paths whose type the round changes on this side, as decided before anything is
+    // kept: what is below one of them is applied or kept together.
+    let changes_type: Vec<bool> = (rows.iter())
+        .map(|r| {
+            matches!(
+                (r.current[s], r.target[s]),
+                (Some(Entry::Dir), Some(Entry::File(_))) | (Some(Entry::File(_)), Some(Entry::Dir))
+            )
+        })
+        .collect();
+    let replaced_above = |rows: &[Row], i: usize| -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut at = Some(i);
+        while let Some(j) = at {
+            if changes_type[j] {
+                out.push(j);
+            }
+            at = rows[j].parent;
+        }
+        out
+    };
+    // Under the threshold, only the pinned changes are kept, and the deletions keeping
     // them turns into (a move broken by a kept file): `spared` are the others.
     let mut spared: Option<HashSet<usize>> = None;
-    let mut counted = false;
+    let first = guarded(rows, side);
     loop {
-        let deleting = deletions(rows, side);
-        if !counted {
-            counted = true;
-            let approved = deleting.iter().filter(|&&i| exempt(&rows[i])).count();
-            out.approved += approved;
-            // Without the approval, this side would have been held back.
-            out.mass_approved |= approved > 0 && deleting.len() > threshold;
-        }
-        let mut doomed: Vec<usize> = deleting
-            .into_iter()
+        let counting = guarded(rows, side);
+        let mut doomed: Vec<usize> = (counting.iter().copied())
             .filter(|&i| !exempt(&rows[i]))
             .collect();
         let text = match &detail {
@@ -704,7 +741,7 @@ fn hold_mass_deletion(
                 let (kept, others): (Vec<usize>, Vec<usize>) =
                     doomed.iter().partition(|&&i| listed(pinned, &rows[i]));
                 if kept.is_empty() {
-                    return;
+                    break;
                 }
                 spared = Some(others.into_iter().collect());
                 doomed = kept;
@@ -714,44 +751,94 @@ fn hold_mass_deletion(
                     )
                     .clone()
             }
-            None => detail
-                .insert(format!(
-                    "{} deletions in one sync, more than the limit of {threshold}",
-                    doomed.len()
-                ))
-                .clone(),
+            None => {
+                let overwrites = (doomed.iter())
+                    .filter(|&&i| rows[i].target[s].is_some())
+                    .count();
+                let what = crate::decisions::describe(doomed.len() - overwrites, overwrites);
+                detail
+                    .insert(match side {
+                        Side::Windows => format!(
+                            "{what} of Windows files in one sync, more than the limit of \
+                             {threshold}"
+                        ),
+                        Side::Wsl => {
+                            format!("{what} in one sync, more than the limit of {threshold}")
+                        }
+                    })
+                    .clone()
+            }
         };
         if let Some(spared) = &spared {
             doomed.retain(|i| !spared.contains(i));
         }
-        if doomed.is_empty() {
-            return;
+        // Never half a replacement: what the guard counts below a replaced path that holds
+        // a kept change is kept too.
+        let roots: HashSet<usize> = (doomed.iter())
+            .flat_map(|&i| replaced_above(rows, i))
+            .collect();
+        if !roots.is_empty() {
+            let kept: HashSet<usize> = doomed.iter().copied().collect();
+            for &i in &counting {
+                if !kept.contains(&i) && replaced_above(rows, i).iter().any(|r| roots.contains(r)) {
+                    doomed.push(i);
+                }
+            }
         }
+        if doomed.is_empty() {
+            break;
+        }
+        let mut other_changed = false;
         for i in doomed {
+            let row = &mut rows[i];
+            let (kind, reason) = if row.target[s].is_none() {
+                (HeldKind::Deletion, SkipReason::MassDeletion)
+            } else {
+                (HeldKind::Overwrite, SkipReason::MassOverwrite)
+            };
             out.held.push(HeldPath {
                 side,
-                path: rows[i].path.to_owned(),
-                states: rows[i].current,
+                path: row.path.to_owned(),
+                kind,
+                states: row.current,
             });
-            rows[i].target[s] = rows[i].current[s];
-            out.skipped.push(Skipped::new(
-                rows[i].path,
-                side,
-                SkipReason::MassDeletion,
-                text.clone(),
-            ));
+            row.target[s] = row.current[s];
+            if kind == HeldKind::Overwrite && row.target[ix(other)] != row.current[ix(other)] {
+                // Both sides stay as they are (the other one normally already does).
+                row.target[ix(other)] = row.current[ix(other)];
+                other_changed = true;
+            }
+            out.skipped
+                .push(Skipped::new(row.path, side, reason, text.clone()));
         }
         check_destination(side, rows, &mut out.skipped, dir_skips);
+        if other_changed {
+            check_destination(other, rows, &mut out.skipped, dir_skips);
+        }
     }
+    // Approved changes the round applies; without the approval, this side would have
+    // been held back.
+    let applied = (first.iter())
+        .filter(|&&i| exempt(&rows[i]) && rows[i].target[s] != rows[i].current[s])
+        .count();
+    out.approved += applied;
+    out.mass_approved |= applied > 0 && first.len() > threshold;
 }
 
-/// The rows whose file the round deletes on `side` (a move is not a deletion).
-fn deletions(rows: &[Row], side: Side) -> Vec<usize> {
+/// The rows whose file the guard counts on `side` (a move never counts, ADR 0021): on
+/// Windows every file the round displaces (deleted, replaced by WSL's version or by a
+/// folder, a conflict WSL wins), in WSL its deletions only.
+fn guarded(rows: &[Row], side: Side) -> Vec<usize> {
     let s = ix(side);
     let moved: HashSet<usize> = pair_moves(rows, side).into_iter().map(|m| m.0).collect();
     (0..rows.len())
         .filter(|&i| {
-            rows[i].target[s].is_none() && is_file(rows[i].current[s]) && !moved.contains(&i)
+            let row = &rows[i];
+            let counted = match side {
+                Side::Windows => row.target[s] != row.current[s],
+                Side::Wsl => row.target[s].is_none(),
+            };
+            counted && is_file(row.current[s]) && !moved.contains(&i)
         })
         .collect()
 }
@@ -1054,7 +1141,7 @@ pub(crate) fn released_folders(
 /// added: the next round decides again from what it finds). A decided path that
 /// both sides now hold in the same state gets that state; every other path keeps its
 /// previous entry (or stays absent): failed, frozen, refused, held back by the
-/// mass-deletion guard or by the direction, or outside the scope.
+/// mass-change guard or by the direction, or outside the scope.
 ///
 /// Do not call it after an interrupted round: the previous state, plus the entries the
 /// journal recorded as they became true, is what makes a partial round reconcile
@@ -1878,6 +1965,163 @@ mod tests {
         let a = case.run();
         assert!(a.held.is_empty(), "{:?}", a.held);
         assert_eq!(a.deleted_windows, 3);
+        // `--allow-mass-delete` applies them too, under the threshold: recorded as an
+        // approval (and it uses up a one-round approval, ADR 0021).
+        case.approved = None;
+        case.allow = true;
+        let a = case.run();
+        assert_eq!(a.deleted_windows, 3);
+        assert!(a.mass_approved);
+    }
+
+    fn held_paths(a: &Actions) -> Vec<(Side, &str, HeldKind)> {
+        a.held
+            .iter()
+            .map(|h| (h.side, h.path.as_str(), h.kind))
+            .collect()
+    }
+
+    /// ADR 0021: overwrites of Windows files count with the deletions on Windows; above
+    /// the threshold neither side changes, and the agreed entries stay.
+    #[test]
+    fn mass_overwrites_of_windows_files_are_held_with_the_deletions() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1), ("d", 1), ("e", 1)], &[]);
+        // WSL rewrote a and b, replaced c by a folder, deleted d: 4 changes on Windows.
+        let wsl = tree(&[("a", 2), ("b", 2), ("c/x", 3), ("e", 1)], &["c"]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.mass = MassDelete {
+            count: 3,
+            fraction: 0.0,
+        };
+        let a = case.run();
+        assert!(a.displace_windows.is_empty() && a.pull.is_empty(), "{a:?}");
+        assert!(a.mkdir_windows.is_empty() && a.is_empty(), "{a:?}");
+        assert_eq!(
+            held_paths(&a),
+            [
+                (Side::Windows, "a", HeldKind::Overwrite),
+                (Side::Windows, "b", HeldKind::Overwrite),
+                (Side::Windows, "c", HeldKind::Overwrite),
+                (Side::Windows, "d", HeldKind::Deletion),
+            ]
+        );
+        assert_eq!(
+            a.held[2].states,
+            [Some(Entry::File(v(1))), Some(Entry::Dir)]
+        );
+        let reasons: Vec<(&str, SkipReason)> = a
+            .skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("a", SkipReason::MassOverwrite),
+                ("b", SkipReason::MassOverwrite),
+                ("c", SkipReason::MassOverwrite),
+                // Inside the folder that replaces c: c stays a file on Windows.
+                ("c/x", SkipReason::TypeConflict),
+                ("d", SkipReason::MassDeletion),
+            ]
+        );
+        assert!(
+            a.skipped[0]
+                .detail
+                .contains("1 deletion(s) and 3 overwrite(s) of Windows files"),
+            "{:?}",
+            a.skipped[0]
+        );
+        assert_eq!(case.next(&a), *case.agreed.as_ref().unwrap(), "agreed kept");
+        // At the threshold, everything applies (new files and moves never count).
+        case.mass.count = 4;
+        let a = case.run();
+        assert!(a.held.is_empty(), "{:?}", a.held);
+        assert_eq!(a.displace_windows.len(), 4);
+        // The WSL side counts deletions only: Windows rewriting everything is not held.
+        let windows = tree(&[("a", 5), ("b", 5), ("c", 5), ("d", 5), ("e", 5)], &[]);
+        let mut case = Case::new(Some(&base), windows, base.clone());
+        case.mass.count = 1;
+        let a = case.run();
+        assert!(a.held.is_empty() && a.displace_wsl.len() == 5, "{a:?}");
+    }
+
+    #[test]
+    fn a_conflict_wsl_wins_counts_as_an_overwrite_and_approval_needs_the_held_version() {
+        let base = tree(&[("a", 1), ("b", 1), ("c", 1)], &[]);
+        let windows = tree(&[("a", 2), ("b", 1), ("c", 1)], &[]);
+        let wsl = tree(&[("a", 3), ("b", 3), ("c", 3)], &[]);
+        let mut case = Case::new(Some(&base), windows, wsl);
+        case.policy = Policy::BetaWins;
+        case.mass = MassDelete {
+            count: 2,
+            fraction: 0.0,
+        };
+        let a = case.run();
+        assert_eq!(a.held.len(), 3, "{:?}", a.held);
+        assert!(a.held.iter().all(|h| h.kind == HeldKind::Overwrite));
+        let approved: Approved = (a.held.iter())
+            .map(|h| ((h.side, h.path.clone()), h.states))
+            .collect();
+        // WSL edits b once more before the approval: a and c are applied, b is not
+        // approved (it is counted again, and under the threshold alone it goes through as
+        // any other change would).
+        case.wsl.files.insert("b".into(), v(4));
+        case.approved = Some(approved.clone());
+        let a = case.run();
+        assert_eq!(a.approved, 2);
+        assert!(a.mass_approved, "past the threshold thanks to the approval");
+        // Two edits past the review, over a threshold of 1: b and c changed are held again.
+        case.wsl.files.insert("c".into(), v(5));
+        case.mass.count = 1;
+        let a = case.run();
+        assert_eq!(a.approved, 1);
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["b", "c"]);
+        assert_eq!(displaced(&a.displace_windows), [("a", Store::Conflicts)]);
+    }
+
+    /// A file/folder replacement is never half held: a held change below a path whose type
+    /// changes holds every counted change there.
+    #[test]
+    fn a_replacement_is_never_half_held() {
+        let base = tree(&[("d/a", 1), ("d/b", 1), ("d/c", 1), ("z", 1)], &[]);
+        // `jumelle repair` held the deletion of d/a; then WSL replaced the folder d by a
+        // file: d/b and d/c are deletions the threshold would let through.
+        let wsl = tree(&[("d", 9), ("z", 1)], &[]);
+        let mut case = Case::new(Some(&base), base.clone(), wsl);
+        case.pinned = Some(
+            [(
+                (Side::Windows, "d/a".to_owned()),
+                [Some(Entry::File(v(1))), None],
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let a = case.run();
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["d/a", "d/b", "d/c"], "{a:?}");
+        assert!(a.displace_windows.is_empty() && a.pull.is_empty(), "{a:?}");
+        // Approving only part of it (d/b's approval no longer matches): the rest is held
+        // with what is not approved, over a threshold of 0.
+        case.pinned = None;
+        case.mass = MassDelete {
+            count: 0,
+            fraction: 0.0,
+        };
+        let stale = [Some(Entry::File(v(7))), None];
+        case.approved = Some(
+            [("d/a", [Some(Entry::File(v(1))), None]), ("d/b", stale)]
+                .into_iter()
+                .chain([("d/c", [Some(Entry::File(v(1))), None])])
+                .map(|(p, s)| ((Side::Windows, p.to_owned()), s))
+                .collect(),
+        );
+        let a = case.run();
+        let held: Vec<&str> = a.held.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(held, ["d/a", "d/b", "d/c"], "{a:?}");
+        assert!(a.displace_windows.is_empty(), "{a:?}");
+        assert_eq!(a.approved, 0);
     }
 
     /// Review finding: a targeted (watch) round that held other deletions replaced the lot

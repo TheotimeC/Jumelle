@@ -218,8 +218,11 @@ fn show_pending(p: &PendingDecisions, json: bool) -> (String, u8) {
     }
     for lot in &p.held {
         out.push_str(&format!(
-            "held deletions: lot {}, {} file(s) on {} (approve with `jumelle approve {}`)\n",
-            lot.id, lot.count, lot.side, lot.id
+            "held changes: lot {}, {} on {} (approve with `jumelle approve {}`)\n",
+            lot.id,
+            lot.changes(),
+            lot.side,
+            lot.id
         ));
     }
     (out, code)
@@ -243,6 +246,8 @@ fn pending_json(p: &PendingDecisions) -> serde_json::Value {
                 "id": h.id,
                 "side": h.side,
                 "count": h.count,
+                "deletions": h.deletions,
+                "overwrites": h.overwrites,
                 // RFC 3339, like every timestamp of status.json and events.jsonl.
                 "created": jumelle::status::Timestamp::from(h.created),
             })
@@ -443,7 +448,45 @@ mod tests {
         // Applied: the lot is gone.
         let e = p.with_session(|s| run_approve(s, lot).unwrap_err());
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        assert!(e.to_string().contains("no deletions are waiting"), "{e}");
+        assert!(e.to_string().contains("no changes are waiting"), "{e}");
+    }
+
+    #[test]
+    fn held_overwrites_are_listed_apart_from_deletions() {
+        let p = Pair::new();
+        for name in ["a", "b", "c", "d"] {
+            p.write(Side::Windows, name, name);
+        }
+        p.sync();
+        // WSL edits two files and deletes one: three Windows files displaced, limit 2.
+        p.write(Side::Wsl, "a", "from wsl");
+        p.write(Side::Wsl, "b", "from wsl");
+        fs::remove_file(p.root(Side::Wsl).join("c")).unwrap();
+        let (report, pending) = p.sync();
+        let lot = report.held_lot.expect("held");
+        assert_eq!(p.read(Side::Windows, "a").as_deref(), Some("a"));
+        let h = &pending.held[0];
+        assert_eq!((h.count, h.deletions, h.overwrites), (3, 1, 2));
+        let (text, _) = show_pending(&pending, false);
+        assert!(
+            text.contains(&format!(
+                "held changes: lot {lot}, 1 deletion(s) and 2 overwrite(s) on {}",
+                Side::Windows
+            )),
+            "{text}"
+        );
+        let (text, _) = show_pending(&pending, true);
+        let v = json(&text);
+        assert_eq!(
+            (&v["held"][0]["deletions"], &v["held"][0]["overwrites"]),
+            (&serde_json::json!(1), &serde_json::json!(2))
+        );
+        // Approved: WSL's versions replace Windows' files, which go to the trash.
+        let (report, code) = p.with_session(|s| run_approve(s, lot)).unwrap();
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(p.read(Side::Windows, "a").as_deref(), Some("from wsl"));
+        assert_eq!(p.read(Side::Windows, "b").as_deref(), Some("from wsl"));
+        assert_eq!(p.read(Side::Windows, "c"), None);
     }
 
     #[test]

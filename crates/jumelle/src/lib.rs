@@ -46,8 +46,9 @@
 //!   [`SyncReport::conflicts`]. An edit wins over a deletion.
 //! * Nothing is destroyed: a replaced or deleted file is moved to `.jumelle/trash/` on its
 //!   own side, a conflict loser to `.jumelle/conflicts/` ([`SyncReport::deleted`],
-//!   [`SyncReport::resolved`]). A round deleting many files on one side is held back
-//!   ([`SkipReason::MassDeletion`]), and a root whose tree identity (`.jumelle/id`) does
+//!   [`SyncReport::resolved`]). A round deleting many files on one side, or replacing
+//!   many Windows files, is held back ([`SkipReason::MassDeletion`],
+//!   [`SkipReason::MassOverwrite`]), and a root whose tree identity (`.jumelle/id`) does
 //!   not match the saved state stops the round with an error.
 //! * Without an agreed state (first sync), files present on one side are copied, different
 //!   contents are reported as conflicts and nothing is deleted.
