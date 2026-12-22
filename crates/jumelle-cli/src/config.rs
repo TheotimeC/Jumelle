@@ -487,18 +487,36 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
     };
     // Compared with the registered sessions: this pair's store apart from their folders,
     // their stores apart from this pair's folder. (A registered pair run through its
-    // config file meets its own entry, which `check_store_dir` already passed.)
+    // config file meets its own entry, which `check_store_dir` already passed.) Pairs that
+    // are not registered are never compared: nothing lists them.
     if check_registry {
-        let registry = crate::registry::Registry::load_default()?;
         let except = args.session.as_deref().unwrap_or("");
-        let others = crate::registry::placed(&registry, except);
-        if store_dir.is_some() || others.iter().any(|o| o.store_dir.is_some()) {
-            crate::registry::check_stores(
-                except,
-                store_dir.as_deref(),
-                Some(&pair.windows_root),
-                &others,
-            )?;
+        match &store_dir {
+            Some(store) => {
+                let others = crate::registry::placed(&registry_for_stores()?, except);
+                crate::registry::check_stores(
+                    except,
+                    Some(store),
+                    Some(&pair.windows_root),
+                    &others,
+                )?;
+            }
+            // Without `store-dir`, resolving works as it did before the option: a registry
+            // that cannot be read changes nothing. Read only to keep this pair's folder
+            // apart from another pair's store, which its WSL side could otherwise write.
+            None => {
+                if let Ok(registry) = registry_for_stores() {
+                    let others = crate::registry::placed(&registry, except);
+                    if others.iter().any(|o| o.store_dir.is_some()) {
+                        crate::registry::check_stores(
+                            except,
+                            None,
+                            Some(&pair.windows_root),
+                            &others,
+                        )?;
+                    }
+                }
+            }
         }
     }
     options = options.windows_store(store_dir.clone());
@@ -614,6 +632,30 @@ pub fn local_dir(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
     Some(base.join("jumelle").join(name))
+}
+
+/// The registry [`resolve`] compares `store-dir` with: the user's (none without a folder
+/// for Jumelle's files). In unit tests, the file [`TEST_REGISTRY`] names, or an empty
+/// registry: no test reads the developer's %LOCALAPPDATA%.
+fn registry_for_stores() -> Result<crate::registry::Registry, crate::registry::RegistryError> {
+    #[cfg(not(test))]
+    let loaded = crate::registry::Registry::load_default();
+    #[cfg(test)]
+    let loaded = TEST_REGISTRY.with(|file| match &*file.borrow() {
+        Some(file) => crate::registry::Registry::load(file),
+        None => Ok(crate::registry::Registry::default()),
+    });
+    match loaded {
+        Err(crate::registry::RegistryError::NoFolder) => Ok(crate::registry::Registry::default()),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The registry [`registry_for_stores`] reads in this test thread.
+    pub(crate) static TEST_REGISTRY: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The user profile, for a leading `~` in `store-dir`.
@@ -1123,6 +1165,58 @@ pub(crate) mod tests {
             assert!(e.to_string().contains("network"), "{share}: {e}");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Without `store-dir`, a registry that cannot be read changes nothing (as before the
+    /// option); with it, the comparison it needs fails. A readable registry still keeps
+    /// another pair's store out of a folder without `store-dir`.
+    #[test]
+    fn without_store_dir_the_registry_is_only_best_effort() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_REGISTRY.with(|r| *r.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: String| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let resolved = |config: &Path| {
+            resolve(&SyncArgs {
+                config: Some(config.to_owned()),
+                ..SyncArgs::default()
+            })
+        };
+        let plain = file("plain.toml", "windows = 'w'\nlinux = '~/w'\n".into());
+        let stored = file(
+            "stored.toml",
+            "windows = 'w'\nlinux = '~/w'\nstore-dir = 'stores'\n".into(),
+        );
+        let registry = tmp.path().join("sessions.json");
+        TEST_REGISTRY.with(|r| *r.borrow_mut() = Some(registry.clone()));
+        for damaged in ["{ not json", r#"{"version": 999, "sessions": []}"#] {
+            std::fs::write(&registry, damaged).unwrap();
+            assert!(resolved(&plain).is_ok(), "{damaged}");
+            assert!(resolved(&stored).is_err(), "{damaged}");
+        }
+        // A registered pair whose store is inside this pair's folder.
+        let store = tmp.path().join("w").join("stores");
+        let other = file(
+            "other.toml",
+            format!(
+                "windows = 'o'\nlinux = '~/o'\nstore-dir = {:?}\n",
+                store.display().to_string()
+            ),
+        );
+        let mut sessions = crate::registry::Registry::default();
+        sessions.add("other", other).unwrap();
+        sessions.save(&registry).unwrap();
+        let e = resolved(&plain).err().expect("refused");
+        assert!(e.to_string().contains("other"), "{e}");
     }
 
     #[test]

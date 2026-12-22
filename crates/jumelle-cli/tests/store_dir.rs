@@ -96,3 +96,26 @@ fn a_store_in_a_registered_pair_s_folder_is_refused() {
     assert_ne!(code, 0, "{text}");
     assert!(text.contains("store-dir of session `b`"), "{text}");
 }
+
+#[test]
+fn a_damaged_registry_does_not_break_a_pair_without_store_dir() {
+    let e = Env::new();
+    std::fs::create_dir_all(e.path("appdata/jumelle")).unwrap();
+    std::fs::write(e.path("appdata/jumelle/sessions.json"), "{ damaged").unwrap();
+    std::fs::create_dir_all(e.path("plain")).unwrap();
+    let plain = e.path("plain.toml");
+    let text = format!(
+        "windows = {:?}\nlinux = \"~/plain\"\n",
+        e.path("plain").display().to_string()
+    );
+    std::fs::write(&plain, text).unwrap();
+    let (code, text) = e.run(&["status", "-c", s(&plain)]);
+    // It gets as far as the pair's own files (none yet: nothing ever ran).
+    assert!(!text.contains("sessions.json"), "{text}");
+    assert!(text.contains("no status file"), "{code}: {text}");
+    // With store-dir, the comparison it needs cannot be made: refused.
+    let stored = e.config("stored", "stored-docs", "stores");
+    let (code, text) = e.run(&["status", "-c", s(&stored)]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("sessions.json"), "{text}");
+}
