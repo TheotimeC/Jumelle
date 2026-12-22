@@ -226,6 +226,18 @@ impl Session {
             .map(crate::status::status_file_of)
     }
 
+    /// For a session opened with [`SyncOptions::reset_state`]: a flag that turns true once
+    /// the reset is durable (the fresh state wrote its first-sync intent), readable after
+    /// the session is gone. Until then, a new session for the pair must reset again: this
+    /// one forgot nothing on disk. True from the start when there is nothing to reset (no
+    /// reset asked for, no state folder).
+    pub fn reset_written(&self) -> std::sync::Arc<AtomicBool> {
+        match &self.store {
+            Some(store) if self.options.reset_state => store.written(),
+            _ => std::sync::Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     /// The options used by the next [`sync`](Session::sync).
     pub fn options(&self) -> &SyncOptions {
         &self.options

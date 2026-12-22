@@ -52,6 +52,10 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -472,6 +476,10 @@ pub(crate) struct StateStore<D> {
     /// The journal is compacted into a new snapshot when a commit would make it larger
     /// than this, or than the snapshot.
     pub compact_at: u64,
+    /// Set once this store has written its journal or snapshot: from then on the files
+    /// describe what it started (for [`open_fresh`](Self::open_fresh), the reset is
+    /// durable: an interrupted first round is recovered from them, not reset again).
+    written: Arc<AtomicBool>,
 }
 
 /// Records the controller buffers before writing them in one append.
@@ -529,6 +537,7 @@ impl<D: Disk> StateStore<D> {
             open: Vec::new(),
             keep: None,
             compact_at: 1 << 20,
+            written: Arc::default(),
         };
         let Some(base) = base else {
             if snapshot.is_some() {
@@ -646,7 +655,14 @@ impl<D: Disk> StateStore<D> {
             open: Vec::new(),
             keep: None,
             compact_at: 1 << 20,
+            written: Arc::default(),
         })
+    }
+
+    /// Turns true once this store has written its journal or snapshot (readable after the
+    /// store is gone).
+    pub(crate) fn written(&self) -> Arc<AtomicBool> {
+        self.written.clone()
     }
 
     /// Sequence number of the next record: every lot id seen so far is below it.
@@ -732,6 +748,7 @@ impl<D: Disk> StateStore<D> {
         }
         match self.disk.write_journal(offset, &bytes, sync) {
             Ok(()) => {
+                self.written.store(true, Ordering::SeqCst);
                 self.end = offset + bytes.len() as u64;
                 self.raw_end = self.end;
                 self.next_seq += records.len() as u64;
@@ -864,6 +881,7 @@ impl<D: Disk> StateStore<D> {
             self.rebase = true;
             return Err(e);
         }
+        self.written.store(true, Ordering::SeqCst);
         self.snapshot_len = bytes.len() as u64;
         self.snapshot_id = snapshot_id(Some(&bytes));
         self.rebase = false;

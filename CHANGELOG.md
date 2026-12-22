@@ -153,8 +153,10 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   messages (a broken line continuation in 0.3.0).
 - A missing or mistyped `--distro` shows the message of `wsl.exe` instead of raw bytes
   (`sync`, `run`, `watch`, `doctor`).
-- `--reset-state` is no longer forgotten by `watch` when its first connection attempt
-  fails (WSL still starting).
+- `--reset-state` is no longer forgotten by `run`/`watch` when the first connection
+  fails before the reset was written (WSL still starting, a peer lost before the first
+  round started): it applies until a round has written its first-sync intent, and is not
+  repeated after that, so an interrupted first round is recovered from the journal.
 - A connection that fails after `wsl.exe` started no longer leaks a thread and a process
   handle.
 - A peer can no longer hold a round forever by sending keepalives without answering: a

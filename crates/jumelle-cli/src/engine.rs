@@ -8,7 +8,13 @@ use jumelle::{
     Control, Progress, Session, SyncReport, WatchEvent, WatchOptions,
     status::{Reporter, SessionInfo},
 };
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// A terminal progress display, if any.
 pub type Show = Arc<dyn Fn(&Progress<'_>) + Send + Sync>;
@@ -100,20 +106,28 @@ pub fn run_with(
     if let Some(reporter) = reporter {
         reporter.set_mode(control.mode());
     }
-    // `--reset-state` applies to the first connection that opens: a reconnection must not
-    // forget what the rounds since then agreed on, but attempts that failed before (WSL
-    // still starting) opened nothing. Both share one lock slot, so a reconnection keeps
+    // `--reset-state` applies until a connection made it durable (its fresh state wrote
+    // the first-sync intent): a reconnection must not forget what the rounds since then
+    // agreed on, nor reset again the first round that the journal recovers, but attempts
+    // that failed before (WSL still starting, a peer lost before the first round wrote
+    // anything) forgot nothing on disk. Both share one lock slot, so a reconnection keeps
     // the pair locked (ADR 0011). `--allow-mass-delete` covers the first full round that
     // completes, in whichever connection (ADR 0021): every connection's options share it.
     let base = r.options.clone().keep_pair_lock().allow_mass_delete_once();
     let reset = base.clone();
     let later = base.reset_state(false);
-    let mut first = true;
+    let mut reset_done = false;
+    let mut reset_written: Option<Arc<AtomicBool>> = None;
     let result = jumelle::run(
         || {
-            let o = if first { &reset } else { &later };
+            if let Some(written) = &reset_written {
+                reset_done |= written.load(Ordering::SeqCst);
+            }
+            let o = if reset_done { &later } else { &reset };
             let session = connect(r, options(o, show, reporter), reporter, open)?;
-            first = false;
+            if !reset_done {
+                reset_written = Some(session.reset_written());
+            }
             Ok(session)
         },
         watch,
@@ -136,7 +150,7 @@ pub fn run_with(
 mod tests {
     use super::*;
     use crate::config::{self, SyncArgs};
-    use std::{sync::Mutex, time::Duration};
+    use std::{io::Write, path::PathBuf, sync::Mutex, time::Duration};
 
     #[test]
     fn reset_state_waits_for_the_first_connection_that_opens_and_mass_approval_for_one_round() {
@@ -178,5 +192,138 @@ linux = '/x'
         let result = run_with(&r, &watch, &control, None, None, &open, |_| {});
         assert!(matches!(result, Ok(None)), "{result:?}");
         assert_eq!(*seen.lock().unwrap(), [true, true]);
+    }
+
+    /// A pair whose agreed state holds `f`, then `f` deleted on Windows: a sync that
+    /// reads the old state propagates the deletion, a reset copies `f` back.
+    struct Forgotten {
+        tmp: tempfile::TempDir,
+        r: Resolved,
+    }
+
+    impl Forgotten {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            for dir in ["w", "l", "state"] {
+                std::fs::create_dir(tmp.path().join(dir)).unwrap();
+            }
+            let toml = tmp.path().join("jumelle.toml");
+            let windows = tmp.path().join("w").display().to_string();
+            std::fs::write(&toml, format!("windows = '{windows}'\nlinux = '/x'\n")).unwrap();
+            let mut r = config::resolve(&SyncArgs {
+                config: Some(toml),
+                ..SyncArgs::default()
+            })
+            .unwrap();
+            r.options = r.options.clone().reset_state(true);
+            let pair = Self { tmp, r };
+            std::fs::write(pair.dir("w").join("f"), "kept").unwrap();
+            let options = pair.local(jumelle::SyncOptions::default());
+            pair.peer(options).unwrap().sync().unwrap();
+            assert!(pair.dir("l").join("f").exists());
+            std::fs::remove_file(pair.dir("w").join("f")).unwrap();
+            pair
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            self.tmp.path().join(name)
+        }
+
+        fn local(&self, o: jumelle::SyncOptions) -> jumelle::SyncOptions {
+            o.state_dir(Some(self.dir("state"))).hash_cache_dir(None)
+        }
+
+        /// A session with an in-process peer; `out` wraps what the controller sends.
+        fn peer_with(
+            &self,
+            o: jumelle::SyncOptions,
+            out: impl FnOnce(io::PipeWriter) -> Box<dyn Write + Send>,
+        ) -> io::Result<Session> {
+            let (from_peer, to_controller) = io::pipe()?;
+            let (from_controller, to_peer) = io::pipe()?;
+            let root = self.dir("l");
+            std::thread::spawn(move || jumelle::serve(&root, from_controller, to_controller));
+            Session::from_streams(self.dir("w"), from_peer, out(to_peer), o)
+        }
+
+        fn peer(&self, o: jumelle::SyncOptions) -> io::Result<Session> {
+            self.peer_with(o, |w| Box::new(w))
+        }
+
+        /// Runs the engine: `first` opens the first session, the others get a working
+        /// peer; stops after the first round that completes. Returns whether each
+        /// connection was asked to reset.
+        fn run(&self, first: impl Fn(jumelle::SyncOptions) -> io::Result<Session>) -> Vec<bool> {
+            let mut watch = WatchOptions::default();
+            watch.events = false;
+            watch.poll_interval = Duration::from_millis(100);
+            watch.rescan = None;
+            let control = Control::new(jumelle::Mode::TwoWay);
+            let seen = Mutex::new(Vec::new());
+            let open = |_: &Resolved, o: jumelle::SyncOptions| -> io::Result<Session> {
+                let mut seen = seen.lock().unwrap();
+                seen.push(format!("{o:?}").contains("reset_state: true"));
+                let o = self.local(o);
+                if seen.len() == 1 {
+                    first(o)
+                } else {
+                    self.peer(o)
+                }
+            };
+            let result = run_with(&self.r, &watch, &control, None, None, &open, |event| {
+                if let WatchEvent::Round(_) = event {
+                    control.stop();
+                }
+            });
+            assert!(matches!(result, Ok(None)), "{result:?}");
+            seen.into_inner().unwrap()
+        }
+    }
+
+    /// Lets the first flush through (the round request), then fails: the round stops
+    /// after the controller planned it and wrote its intent.
+    struct AfterRequest(io::PipeWriter, bool);
+
+    impl Write for AfterRequest {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.1 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "cut"));
+            }
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.1 = true;
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn reset_state_survives_a_first_session_that_wrote_nothing() {
+        let pair = Forgotten::new();
+        let seen = pair.run(|o| {
+            // The peer says hello, then goes away: the first round fails before its
+            // intent, and the state on disk is still the old one.
+            let (peer_in, closed) = io::pipe()?;
+            drop(closed);
+            let (from_peer, to_controller) = io::pipe()?;
+            let root = pair.dir("l");
+            std::thread::spawn(move || jumelle::serve(&root, peer_in, to_controller));
+            let (gone, to_peer) = io::pipe()?;
+            drop(gone);
+            Session::from_streams(pair.dir("w"), from_peer, to_peer, o)
+        });
+        assert_eq!(seen, [true, true], "the reset is asked for again");
+        assert!(pair.dir("w").join("f").exists(), "f came back");
+        assert!(pair.dir("l").join("f").exists(), "f was not deleted");
+    }
+
+    #[test]
+    fn reset_state_is_not_repeated_after_a_first_round_that_wrote_its_intent() {
+        let pair = Forgotten::new();
+        let seen = pair.run(|o| pair.peer_with(o, |w| Box::new(AfterRequest(w, false))));
+        // The journal now holds the reset: the next session recovers from it.
+        assert_eq!(seen, [true, false]);
+        assert!(pair.dir("w").join("f").exists(), "f came back");
+        assert!(pair.dir("l").join("f").exists(), "f was not deleted");
     }
 }
