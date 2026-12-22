@@ -317,16 +317,26 @@ fn connect_loopback(port: u16, timeout: Duration) -> io::Result<TcpStream> {
     }
 }
 
-/// Tracks whether a read or write has been blocked, and since when.
+/// Tracks whether a read or write has been blocked, and since when; and the time all
+/// writes spent blocked.
 struct Activity {
     blocked: Mutex<[Option<Instant>; 2]>,
+    /// Time spent in the writes that returned.
+    write_waited: Mutex<Duration>,
 }
 
 impl Activity {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             blocked: Mutex::new([None, None]),
+            write_waited: Mutex::new(Duration::ZERO),
         })
+    }
+
+    /// Time spent in writes so far, the one in progress included: never decreases.
+    fn write_waited(&self) -> Duration {
+        let current = lock(&self.blocked)[1].map_or(Duration::ZERO, |since| since.elapsed());
+        *lock(&self.write_waited) + current
     }
 
     fn stalled_for(&self) -> Option<Duration> {
@@ -354,7 +364,10 @@ impl<T> Watched<T> {
     fn around<R>(&mut self, slot: usize, f: impl FnOnce(&mut T) -> R) -> R {
         lock(&self.activity.blocked)[slot] = Some(Instant::now());
         let r = f(&mut self.inner);
-        lock(&self.activity.blocked)[slot] = None;
+        let since = lock(&self.activity.blocked)[slot].take();
+        if let (1, Some(since)) = (slot, since) {
+            *lock(&self.activity.write_waited) += since.elapsed();
+        }
         r
     }
 }
@@ -400,17 +413,15 @@ pub(crate) struct Breaker {
 }
 
 impl Breaker {
-    /// Time the session has spent waiting for an answer from the peer so far, all waits
-    /// together (keepalives and hints do not end a wait). Never decreases.
+    /// Time the session has spent waiting for the peer so far: for its answers, all waits
+    /// together (keepalives and hints do not end a wait), and in writes it had not read
+    /// yet. Never decreases.
     pub(crate) fn waited(&self) -> Duration {
-        self.waiting.total()
-    }
-
-    /// How long the write in progress has been blocked (the peer does not read), if one
-    /// is.
-    pub(crate) fn write_blocked_for(&self) -> Option<Duration> {
-        let since = lock(&self.activity.as_ref()?.blocked)[1]?;
-        Some(since.elapsed())
+        let writes = self
+            .activity
+            .as_ref()
+            .map_or(Duration::ZERO, |a| a.write_waited());
+        self.waiting.total() + writes
     }
 
     /// Stops the peer process, which closes the connection: the blocked read or write
@@ -649,6 +660,33 @@ pub(crate) fn long_running_child() -> io::Result<Child> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn time_in_writes_a_slow_reader_drains_adds_up() -> io::Result<()> {
+        let (mut reader, writer) = io::pipe()?;
+        let activity = Activity::new();
+        let mut writer = Watched::new(writer, activity.clone());
+        // Each piece is drained within 100 ms: no single write stays blocked long, but
+        // together they keep the writer waiting for well over a second.
+        let drain = std::thread::spawn(move || {
+            let mut buf = [0u8; 16 << 10];
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                if !matches!(reader.read(&mut buf), Ok(1..)) {
+                    return;
+                }
+            }
+        });
+        let piece = [7u8; 16 << 10];
+        for _ in 0..16 {
+            writer.write_all(&piece)?;
+        }
+        drop(writer);
+        let _ = drain.join();
+        let waited = activity.write_waited();
+        assert!(waited >= Duration::from_secs(1), "{waited:?}");
+        Ok(())
+    }
 
     #[test]
     fn a_dropped_link_ends_its_threads_and_its_process() -> io::Result<()> {

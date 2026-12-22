@@ -66,9 +66,9 @@ pub struct WatchOptions {
     pub min_full_gap: Duration,
     /// How long, in total, the round in progress when a stop arrives may keep waiting
     /// for the peer before the connection is cut (default 30 s). Waiting is the time spent
-    /// waiting for the peer's answers, all waits added up however short (keepalives do not
-    /// end a wait: a peer still scanning or hashing before its manifest is waited for
-    /// too), plus writes the peer leaves unread for over a second.
+    /// waiting for the peer's answers and in writes it had not read yet, all waits added
+    /// up however short (keepalives do not end a wait: a peer still scanning or hashing
+    /// before its manifest is waited for too).
     /// The peer process is then stopped and the round fails, to be recovered by the next
     /// one.
     pub stop_grace: Duration,
@@ -258,10 +258,6 @@ struct Armed {
     watched: bool,
 }
 
-/// A write blocked for less than this is ordinary flow (a pipe that was full for a
-/// moment), not a peer keeping the session waiting.
-const STALL_MIN: Duration = Duration::from_secs(1);
-
 /// Disarms the connection it was made for when dropped.
 struct Disarm {
     stop: StopToken,
@@ -347,30 +343,18 @@ impl StopToken {
         let token = self.clone();
         let watcher = move || {
             let tick = Duration::from_millis(100);
-            // Every wait for an answer counts, however short (a peer answering each
-            // request just in time adds them up); a blocked write only past `STALL_MIN`.
-            let mut base = armed.breaker.waited();
-            let (mut writes, mut flushing) = (Duration::ZERO, false);
-            let mut last = Instant::now();
+            // Every wait counts, however short: a peer answering or reading each request
+            // just in time adds them up.
+            let (mut base, mut flushing) = (armed.breaker.waited(), false);
             loop {
                 std::thread::sleep(tick);
                 if token.armed().as_ref().is_none_or(|a| a.id != armed.id) {
                     return; // The connection ended on its own.
                 }
-                let now = Instant::now();
-                let step = now.duration_since(last);
-                last = now;
                 if !flushing && token.0.final_flush.load(Ordering::SeqCst) {
-                    (base, writes, flushing) = (armed.breaker.waited(), Duration::ZERO, true);
+                    (base, flushing) = (armed.breaker.waited(), true);
                 }
-                if armed
-                    .breaker
-                    .write_blocked_for()
-                    .is_some_and(|d| d >= STALL_MIN)
-                {
-                    writes += step;
-                }
-                let waited = armed.breaker.waited().saturating_sub(base) + writes;
+                let waited = armed.breaker.waited().saturating_sub(base);
                 let limit = if flushing { armed.flush } else { armed.grace };
                 if waited >= limit {
                     armed.breaker.cut();

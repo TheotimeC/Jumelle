@@ -293,8 +293,8 @@ Rules:
   to back. A round in progress finishes first, unless the peer keeps the session waiting
   for 30 s in total after the stop; the final flush then has 5 minutes of waiting of its
   own (at most 15 × `idle_timeout`). Waiting is the time spent waiting for the peer's
-  answers, all waits added up however short, plus writes the peer leaves unread for over
-  a second. Keepalives prove the peer alive, not
+  answers and in writes it had not read yet, all waits added up however short (so a
+  large push the peer drains slowly counts too). Keepalives prove the peer alive, not
   that it progresses, so a peer still scanning or hashing before its manifest counts as
   waiting too: past the bound the peer is stopped, the round fails (recovered by the next
   sync from the journal) and the stop reports that the final flush did not run. A second
