@@ -485,17 +485,21 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
         }
         None => None,
     };
-    // A registered session (or a pair with its own store) is compared with the others: its
-    // store outside their folders, their stores outside its folder.
-    if check_registry && (store_dir.is_some() || args.session.is_some()) {
+    // Compared with the registered sessions: this pair's store apart from their folders,
+    // their stores apart from this pair's folder. (A registered pair run through its
+    // config file meets its own entry, which `check_store_dir` already passed.)
+    if check_registry {
         let registry = crate::registry::Registry::load_default()?;
         let except = args.session.as_deref().unwrap_or("");
-        crate::registry::check_stores(
-            except,
-            store_dir.as_deref(),
-            args.session.as_ref().map(|_| pair.windows_root.as_path()),
-            &crate::registry::placed(&registry, except),
-        )?;
+        let others = crate::registry::placed(&registry, except);
+        if store_dir.is_some() || others.iter().any(|o| o.store_dir.is_some()) {
+            crate::registry::check_stores(
+                except,
+                store_dir.as_deref(),
+                Some(&pair.windows_root),
+                &others,
+            )?;
+        }
     }
     options = options.windows_store(store_dir.clone());
     let state_dir = local_dir("state");
@@ -654,7 +658,8 @@ pub(crate) fn check_store_dir(store: &Path, windows_root: &Path) -> io::Result<(
     let shown = |p: &Path| jumelle::printable(&p.display().to_string()).into_owned();
     if crate::registry::on_share(store) {
         return Err(invalid(format!(
-            "store-dir {} is on a network share or a device path: use a folder on the drive              of the Windows folder (for example ~/.jumelle-stores)",
+            "store-dir {} is on a network share or a device path: use a folder on the drive \
+             of the Windows folder (for example ~/.jumelle-stores)",
             shown(store)
         )));
     }

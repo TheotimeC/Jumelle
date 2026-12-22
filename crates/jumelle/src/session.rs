@@ -881,7 +881,13 @@ impl Session {
                 .map(|ids| (meta, ids))
             })
             .and_then(|found| {
-                self.check_not_emptied(saved.as_ref(), scan_cfg.ignore.as_ref())?;
+                self.check_not_emptied(
+                    saved.as_ref(),
+                    &local.files,
+                    !local.skipped.is_empty(),
+                    scope,
+                    scan_cfg.ignore.as_ref(),
+                )?;
                 Ok(found)
             });
         let (meta, ids) = match ids {
@@ -1314,7 +1320,11 @@ impl Session {
             io::ErrorKind::InvalidData,
             match now {
                 None => format!(
-                    "the tree identity and kept versions of the Windows folder are in {}                      (store-dir was {}), but store-dir is not set now. Set store-dir back, or                      move the content of {} into {}, or run again with --reset-state (a first                      sync, which deletes nothing; the kept versions stay in {}). Nothing was                      changed",
+                    "the tree identity and kept versions of the Windows folder are in {} \
+                     (store-dir was {}), but store-dir is not set now. Set store-dir back, or \
+                     move the content of {} into {}, or run again with --reset-state (a first \
+                     sync, which deletes nothing; the kept versions stay in {}). Nothing was \
+                     changed",
                     folder.display(),
                     recorded.display(),
                     folder.display(),
@@ -1322,7 +1332,10 @@ impl Session {
                     folder.display()
                 ),
                 Some(now) => format!(
-                    "store-dir changed from {} to {}: the tree identity and kept versions of                      the Windows folder are in {}. Move that folder to {} (same drive), or set                      store-dir back, or run again with --reset-state (a first sync, which                      deletes nothing; the kept versions stay in {}). Nothing was changed",
+                    "store-dir changed from {} to {}: the tree identity and kept versions of \
+                     the Windows folder are in {}. Move that folder to {} (same drive), or set \
+                     store-dir back, or run again with --reset-state (a first sync, which \
+                     deletes nothing; the kept versions stay in {}). Nothing was changed",
                     recorded.display(),
                     now.display(),
                     folder.display(),
@@ -1335,34 +1348,46 @@ impl Session {
         ))
     }
 
-    /// With `store-dir`, refuses a round whose Windows folder holds nothing synced while
-    /// the agreed state lists entries (ADR 0022): emptying a folder keeps its NTFS identity,
-    /// so the binding alone would read it as "everything was deleted", and the mass-change
-    /// guard does not hold back the deletions of a small tree. (Without `store-dir`, a
-    /// wiped folder loses its `.jumelle/id` and is refused by the identity check.)
+    /// With `store-dir`, refuses a round after which the Windows folder would hold no
+    /// synced file while the agreed state lists files (ADR 0022): emptying a folder keeps
+    /// its NTFS identity, so the binding alone would read it as "everything was deleted",
+    /// and the mass-change guard does not hold back the deletions of a small tree.
+    /// (Without `store-dir`, a wiped folder loses its `.jumelle/id` and the identity
+    /// check refuses it.) The files counted: those the scan found, plus, in a round
+    /// limited to a scope, the agreed files outside it (left as they are); agreed files
+    /// excluded now do not count. Empty folders left behind count as nothing. A scan that
+    /// could not read something proceeds (it holds those paths at their agreed state).
     fn check_not_emptied(
         &self,
         saved: Option<&Saved>,
+        scanned: &Manifest,
+        unreadable: bool,
+        scope: Option<&Scope>,
         ignore: Option<&ignore::gitignore::Gitignore>,
     ) -> io::Result<()> {
         let Some(saved) = saved else {
             return Ok(());
         };
-        if self.external.is_none()
-            || (saved.agreed.files.is_empty() && saved.agreed.dirs.is_empty())
-        {
+        if self.external.is_none() || unreadable || !scanned.is_empty() {
             return Ok(());
         }
-        if root_holds_synced(&self.tree, ignore)? {
+        let synced =
+            |path: &&String| !ignore.is_some_and(|gi| crate::scope::is_ignored(gi, path, false));
+        let outside = |path: &String| scope.is_some_and(|s| !s.covers(path));
+        let (count, kept) = (saved.agreed.files.keys().filter(synced))
+            .fold((0, 0), |(n, k), p| (n + 1, k + usize::from(outside(p))));
+        if count == 0 || kept > 0 {
             return Ok(());
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "the Windows folder {} holds nothing that is synced, but {} file(s) and {}                  folder(s) were in sync at the last sync: an emptied folder is not treated as                  deleting everything, and nothing was changed. If you emptied it on purpose,                  delete the files in WSL instead, or run again with --reset-state (a first                  sync: it copies the WSL files back and deletes nothing)",
+                "the Windows folder {} holds no synced file, but {count} file(s) were in sync \
+                 at the last sync: an emptied folder is not treated as deleting everything, \
+                 and nothing was changed. If you emptied it on purpose, delete the files in \
+                 WSL instead, or run again with --reset-state (a first sync: it copies the WSL \
+                 files back and deletes nothing)",
                 self.root.display(),
-                saved.agreed.files.len(),
-                saved.agreed.dirs.len()
             ),
         ))
     }
@@ -2005,32 +2030,6 @@ fn write_store_record(file: &Path, base: Option<&Path>) -> io::Result<()> {
 /// Two spellings of one absolute folder: equal ignoring ASCII case (Windows paths).
 fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-}
-
-/// True if the root of `tree` holds an entry a scan would look at: anything but protected
-/// names (`.git`, `.jumelle`...) and excluded entries. A name the scan would refuse counts
-/// (something is there). One listing of the root, stopped at the first such entry.
-fn root_holds_synced(
-    tree: &Tree,
-    ignore: Option<&ignore::gitignore::Gitignore>,
-) -> io::Result<bool> {
-    for entry in tree.root().entries()? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            return Ok(true);
-        };
-        match jumelle_path::TreePath::parse(name.as_bytes(), crate::scan::MAX_PATH) {
-            Err(jumelle_path::PathError::Protected) => continue,
-            Err(_) => return Ok(true),
-            Ok(_) => {}
-        }
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        if ignore.is_some_and(|gi| gi.matched(&name, is_dir).is_ignore()) {
-            continue;
-        }
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// What waits for the user on a folder pair, read from its saved state without connecting

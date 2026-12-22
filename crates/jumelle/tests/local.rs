@@ -3179,9 +3179,13 @@ mod external_store {
         fs::remove_dir_all(p.path(Side::Windows, "sub"))?;
         p.write(Side::Windows, "build/out.o", b"o");
         let text = x.error(x.options().ignore(ignore));
-        assert!(text.contains("holds nothing"), "{text}");
+        assert!(text.contains("holds no synced file"), "{text}");
         let dry = x.error(x.options().ignore(ignore).dry_run(true));
-        assert!(dry.contains("holds nothing"), "{dry}");
+        assert!(dry.contains("holds no synced file"), "{dry}");
+        // Every file deleted, empty folders left behind (`del /s`): emptied all the same.
+        fs::create_dir_all(p.path(Side::Windows, "sub/deeper"))?;
+        let text = x.error(x.options().ignore(ignore));
+        assert!(text.contains("holds no synced file"), "{text}");
         assert_eq!(
             listing(&p.remote),
             ["a", "sub/b"],

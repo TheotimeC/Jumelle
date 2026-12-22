@@ -362,11 +362,15 @@ pub fn check_stores(
     use jumelle::printable;
     let shown = |p: &Path| printable(&p.display().to_string()).into_owned();
     for other in others {
+        let apart = |a: &Path, b: &Path| {
+            !crate::config::same_or_inside(a, b) && crate::config::inside_folder(b, a).is_none()
+        };
         if let Some(store) = store
-            && crate::config::same_or_inside(store, &other.windows_root)
+            && !apart(store, &other.windows_root)
         {
             return Err(RegistryError::Exposed(format!(
-                "the store-dir of {} ({}) is inside the Windows folder of session `{}`, where                  its WSL side can write: move it out",
+                "the store-dir of {} ({}) is inside the Windows folder of session `{}`, where \
+                 its WSL side can write: move it out",
                 if name.is_empty() {
                     "this pair".to_owned()
                 } else {
@@ -377,10 +381,11 @@ pub fn check_stores(
             )));
         }
         if let (Some(root), Some(theirs)) = (windows_root, &other.store_dir)
-            && crate::config::same_or_inside(theirs, root)
+            && !apart(theirs, root)
         {
             return Err(RegistryError::Exposed(format!(
-                "the Windows folder of session `{}` holds the store-dir of session `{}` ({}),                  which the WSL side could then write: move that store out first",
+                "the Windows folder of session `{}` holds the store-dir of session `{}` ({}), \
+                 which the WSL side could then write: move that store out first",
                 printable(name),
                 printable(&other.name),
                 shown(theirs)
@@ -607,6 +612,16 @@ mod tests {
         let got = check_stores("a", None, Some(&root.join("a")), &others);
         assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
         assert!(check_stores("a", None, Some(&root.join("c")), &others).is_ok());
+        // A Windows folder inside a store, both ways.
+        let got = check_stores("a", Some(&root), None, &others);
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
+        let got = check_stores(
+            "a",
+            None,
+            Some(&root.join("a").join("b-stores").join("x")),
+            &others,
+        );
+        assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
         // Equal folders count as inside, both ways.
         let got = check_stores("a", Some(&root.join("b")), None, &others);
         assert!(matches!(got, Err(RegistryError::Exposed(_))), "{got:?}");
