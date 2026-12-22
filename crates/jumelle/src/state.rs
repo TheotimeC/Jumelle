@@ -745,6 +745,13 @@ impl<D: Disk> StateStore<D> {
 
     /// Appends `records` (encoded) at the end of the journal, starting it if needed.
     fn append(&mut self, records: &[Record], sync: bool) -> io::Result<u64> {
+        // The journal is urgent work (ADR 0023): never written from a thread in background
+        // mode, where it would hold the store's lock behind every other I/O.
+        #[cfg(all(test, windows))]
+        assert!(
+            !crate::limits::thread_lowered(),
+            "the journal is written from a thread at low priority"
+        );
         let first_seq = self.next_seq;
         // A record numbered past `MAX_SEQ` would read back as damage, and its number could
         // be handed out again. Out of reach in practice (one number per round).

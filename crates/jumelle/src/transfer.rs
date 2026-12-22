@@ -35,16 +35,18 @@ pub(crate) fn parse(path: &str) -> io::Result<TreePath> {
 
 /// How a transfer is paced (ADR 0023). Items before `calm_from` are urgent: they replace
 /// a file moved aside this round, so they never sleep (they were paid before the round's
-/// intent) and keep the normal priority; the others are calm.
+/// intent) and keep the normal priority; the others are calm. `release` drops the
+/// round's cached folder handles before a long sleep (see [`crate::limits`]).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Pacing<'p> {
     pub pacer: Option<&'p Pacer>,
     pub calm_from: usize,
+    pub release: Option<&'p (dyn Fn() + Sync)>,
 }
 
 impl<'p> Pacing<'p> {
     fn worker(&self) -> Worker<'p> {
-        Worker::new(self.pacer, false)
+        Worker::new(self.pacer, false).releasing(self.release)
     }
 }
 

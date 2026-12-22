@@ -261,13 +261,14 @@ heartbeat = "5s"                      # status.json rewritten at least this ofte
 
 # No limits unless this table is present (see "Limit what Jumelle uses").
 # [limits]
-# cpu = "25%"                         # share of all logical processors, per side (1% to 100%)
+# cpu = "25%"                         # share of all logical processors (1% to 100%); in WSL, scan and hashing only
 # max-rate = "50MiB/s"                # content hashed plus copied, per side (at least 1MiB/s)
 # priority = "low"                    # or "normal" (default)
 ```
 
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
-defaults, except `windows`, `linux`, `distro` and `ignore`. `store-dir` has no default:
+defaults, except `windows`, `linux`, `distro`, `ignore` and the commented `[limits]`
+example: by default nothing is limited. `store-dir` has no default:
 without it, the Windows side's `.jumelle` stays in the folder.
 
 ### Exclusions
@@ -398,17 +399,31 @@ max-rate = "100MiB/s"   # content hashed plus copied, per side
   does not slow copies to WSL, but on Windows its I/O also waits behind Defender scanning
   the files Jumelle just wrote: a copy of 10 000 files to Windows took 3.5 times as long.
   Fine for a daemon nobody waits on; leave it out for a big first sync you watch.
-- **`cpu`** is Jumelle's own CPU time, as a share of all logical processors of each side
-  (`25%` of 12 processors is 3 processors' worth). On processors with efficiency cores a
-  capped round can need up to about 1.5 times the CPU time it needs uncapped.
+- Any `[limits]`, `priority = "low"` alone included, also changes the **order of copies**
+  within a round: copies that replace a file first, then the others, smallest first, so
+  small edits land early during a large copy. What is copied stays the same.
+- **`cpu`** is Jumelle's own CPU time, as a share of all logical processors (`25%` of 12
+  processors is 3 processors' worth). On Windows it covers everything Jumelle does. In WSL
+  it covers only the peer's **scanning and hashing**: the CPU the peer spends sending and
+  receiving copies is not counted: copying many small files, the peer can use most of a
+  processor while Windows stays at its share. Use `max-rate` to slow copies in WSL too. On
+  processors with efficiency cores a capped round can need up to about 1.5 times the CPU
+  time it needs uncapped.
 - **`max-rate`** counts the bytes each side reads to hash plus the bytes it copies; with
   `max-rate = "50MiB/s"` a first sync of 1 GiB takes about 40 s (read once to hash, once to
   copy).
 - Limits make rounds longer, never different. Steps that move a file aside and replace it
-  never wait, and a stop (`Ctrl+C`, `jumelle daemon stop`) lifts the limits for the final
+  never wait: the round pays for them beforehand (at most 30 s of each limit) and
+  afterwards (at most 30 s more), so replacing very large files, or much work of that
+  kind, goes over the average. A stop (`Ctrl+C`, `jumelle daemon stop`) lifts the limits for the final
   flush. Each daemon session has its own limits.
+- A sleeping round keeps no Windows folder locked that it is not using: after about a
+  second of sleep it closes the folder handles it had open, so you can rename or delete a
+  folder it is not copying into or from. Still locked until they are done: the folder of a
+  file being copied and those of the few files read ahead (with their parent folders), and
+  the folders a scan is going through until it ends.
 - On the WSL side, `cpu` and `max-rate` slow the peer's scanning and hashing by at most
-  30 s per round; copies both ways are paced from Windows. A peer older than 0.4 ignores
+  30 s per round; copies both ways are paced from Windows, by `max-rate` only. A peer older than 0.4 ignores
   its limits and Jumelle warns once: run `jumelle install-peer`. A modified or hostile
   peer can ignore them too; the Windows-side limits hold whatever the peer does.
 - Not counted: the antivirus scanning the files Jumelle writes (Defender's own process,

@@ -195,10 +195,7 @@ impl FolderPair {
         let mut command = Command::new("wsl.exe");
         if let Some(value) = limits {
             let name = crate::limits::PEER_ENV;
-            let wslenv = match std::env::var("WSLENV") {
-                Ok(list) if !list.is_empty() => format!("{list}:{name}"),
-                _ => name.to_owned(),
-            };
+            let wslenv = with_wslenv(std::env::var_os("WSLENV"), name);
             command.env(name, value).env("WSLENV", wslenv);
         } else {
             // Only the config file sets limits: not a variable this process inherited.
@@ -740,6 +737,18 @@ pub(crate) fn long_running_child() -> io::Result<Child> {
         .spawn()
 }
 
+/// `inherited` (the user's `WSLENV`, kept as it is, Unicode or not) with `name` appended.
+fn with_wslenv(inherited: Option<std::ffi::OsString>, name: &str) -> std::ffi::OsString {
+    match inherited {
+        Some(mut list) if !list.is_empty() => {
+            list.push(":");
+            list.push(name);
+            list
+        }
+        _ => name.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,6 +768,30 @@ mod tests {
             .get_envs()
             .find(|(k, _)| *k == std::ffi::OsStr::new(name))
             .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    /// The variable is appended to the user's own `WSLENV`, kept as it is, even when it
+    /// is not valid Unicode.
+    #[test]
+    fn the_users_wslenv_is_kept() {
+        use std::ffi::OsString;
+        let name = crate::limits::PEER_ENV;
+        assert_eq!(with_wslenv(None, name), OsString::from(name));
+        assert_eq!(with_wslenv(Some("".into()), name), OsString::from(name));
+        assert_eq!(
+            with_wslenv(Some("USERPROFILE/p:GOPATH/l".into()), name),
+            OsString::from(format!("USERPROFILE/p:GOPATH/l:{name}"))
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            // "A" then a lone surrogate: not UTF-8, still the user's.
+            let odd = OsString::from_wide(&[0x41, 0xD800]);
+            let joined = with_wslenv(Some(odd.clone()), name);
+            let mut expected: Vec<u16> = odd.encode_wide().collect();
+            expected.extend(format!(":{name}").encode_utf16());
+            assert_eq!(joined.encode_wide().collect::<Vec<_>>(), expected);
+        }
     }
 
     /// The limits reach the peer in its environment (listed in WSLENV so that WSL passes

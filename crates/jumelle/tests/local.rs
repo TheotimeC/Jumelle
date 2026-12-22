@@ -2033,17 +2033,26 @@ mod unix {
 }
 
 /// Set in the child process of the crash loop: `<windows root>|<wsl root>|<state dir>|
-/// <Windows store dir, or empty>`.
+/// <Windows store dir, or empty>|<1 with limits, else 0>`.
 const CRASH_CHILD: &str = "JUMELLE_CRASH_LOOP_CHILD";
 
 /// The options of every sync of the crash loop: a saved state and hash cache, like the
-/// CLI; deletions are not held back (the guard is not what this tests).
-fn crash_loop_options(state: &Path, store: Option<&Path>) -> SyncOptions {
-    SyncOptions::default()
+/// CLI; deletions are not held back (the guard is not what this tests). `limited` adds
+/// limits low enough for its larger files to sleep (ADR 0023).
+fn crash_loop_options(state: &Path, store: Option<&Path>, limited: bool) -> SyncOptions {
+    let options = SyncOptions::default()
         .state_dir(Some(state.to_path_buf()))
         .hash_cache_dir(Some(state.to_path_buf()))
         .windows_store(store.map(Path::to_path_buf))
-        .allow_mass_delete(true)
+        .allow_mass_delete(true);
+    if !limited {
+        return options;
+    }
+    options.limits(jumelle::Limits {
+        cpu: Some(0.05),
+        max_rate: Some(jumelle::MIN_RATE),
+        priority: jumelle::Priority::Low,
+    })
 }
 
 /// The child of `a_sync_killed_at_random_points_loses_nothing_and_converges`: one sync,
@@ -2055,7 +2064,7 @@ fn crash_loop_child() -> io::Result<()> {
         return Ok(());
     };
     let parts: Vec<&str> = spec.split('|').collect();
-    let [local, remote, state, store] = parts[..] else {
+    let [local, remote, state, store, limited] = parts[..] else {
         panic!("bad {CRASH_CHILD}: {spec}");
     };
     let pair = Pair {
@@ -2064,7 +2073,7 @@ fn crash_loop_child() -> io::Result<()> {
         remote: remote.into(),
     };
     let store = (!store.is_empty()).then(|| Path::new(store));
-    pair.sync(crash_loop_options(Path::new(state), store))?;
+    pair.sync(crash_loop_options(Path::new(state), store, limited == "1"))?;
     Ok(())
 }
 
@@ -2163,7 +2172,7 @@ fn versions_below(root: &Path, out: &mut std::collections::BTreeSet<u64>) {
 /// `JUMELLE_CRASH_LOOP_ITERATIONS` (default 40) and `JUMELLE_CRASH_LOOP_SEED` (default 1).
 #[test]
 fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()> {
-    crash_loop(false)
+    crash_loop(false, false)
 }
 
 /// The crash loop with the Windows side's store outside its folder (`store-dir`,
@@ -2171,10 +2180,20 @@ fn a_sync_killed_at_random_points_loses_nothing_and_converges() -> io::Result<()
 #[cfg(windows)]
 #[test]
 fn a_sync_killed_at_random_points_loses_nothing_with_an_external_windows_store() -> io::Result<()> {
-    crash_loop(true)
+    crash_loop(true, false)
 }
 
-fn crash_loop(external: bool) -> io::Result<()> {
+/// The crash loop with an external Windows store and `[limits]` that make its rounds
+/// sleep (ADR 0023): kills land in paced copies, the pause before the intent and urgent
+/// replacements, and still no version is lost. Shorter by default (12 iterations).
+#[cfg(windows)]
+#[test]
+fn a_paced_sync_killed_at_random_points_loses_nothing_with_an_external_windows_store()
+-> io::Result<()> {
+    crash_loop(true, true)
+}
+
+fn crash_loop(external: bool, limited: bool) -> io::Result<()> {
     use std::{
         collections::BTreeSet,
         process::{Command, Stdio},
@@ -2186,7 +2205,10 @@ fn crash_loop(external: bool) -> io::Result<()> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
     };
-    let iterations = env("JUMELLE_CRASH_LOOP_ITERATIONS", 40);
+    let iterations = env(
+        "JUMELLE_CRASH_LOOP_ITERATIONS",
+        if limited { 12 } else { 40 },
+    );
     let seed = env("JUMELLE_CRASH_LOOP_SEED", 1);
     let mut rng = Lcg(seed);
     let p = Pair::new();
@@ -2202,8 +2224,11 @@ fn crash_loop(external: bool) -> io::Result<()> {
             w.insert(next);
             next
         };
-        // Mostly small files, some large enough for a copy to take a while.
+        // Mostly small files, some large enough for a copy to take a while. With limits,
+        // more and larger ones in WSL, so that rounds go past the one-second burst and
+        // sleep mostly in their copies to Windows (where kills test recovery).
         let size = match rng.below(20) {
+            0..=2 if limited && path.starts_with(&p.remote) => (1 << 20) + rng.below(2 << 20),
             0 => 512 * 1024 + rng.below(1024 * 1024),
             1..=4 => 16 * 1024 + rng.below(128 * 1024),
             _ => rng.below(200),
@@ -2234,20 +2259,24 @@ fn crash_loop(external: bool) -> io::Result<()> {
 
     let exe = std::env::current_exe()?;
     let spec = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         p.local.display(),
         p.remote.display(),
         state.display(),
         store
             .as_deref()
             .map(|s| s.display().to_string())
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        u8::from(limited)
     );
     let mut typical = Duration::from_millis(300);
     let (mut killed, mut finished) = (0, 0);
     // Where the kills landed, from the child's trace: before the plan was sent (scans,
     // intent), during the apply, after it (commit, compaction); and recoveries.
     let (mut before, mut during, mut after, mut recovered) = (0, 0, 0, 0);
+    // Completed syncs whose round slept for its limits (the trace's "paced ... in all").
+    let mut paced = 0;
+    let slept = |trace: &str| trace.contains("paced Some(") && !trace.contains("paced Some(0ns)");
     let mut i = 0;
     let mut last_trace = Vec::new();
     // What the test did to each path on each side (`[Windows, WSL]`) since the last sync
@@ -2356,6 +2385,7 @@ fn crash_loop(external: bool) -> io::Result<()> {
             if trace.contains("interrupted round") {
                 recovered += 1;
             }
+            paced += usize::from(slept(&trace));
             typical = started.elapsed();
             finished += 1;
             completed = true;
@@ -2394,6 +2424,7 @@ fn crash_loop(external: bool) -> io::Result<()> {
             }
             // A sync that ended before the kill must have succeeded.
             if out.status.success() {
+                paced += usize::from(slept(&trace));
                 finished += 1;
                 completed = true;
             } else {
@@ -2475,11 +2506,15 @@ fn crash_loop(external: bool) -> io::Result<()> {
         i += 1;
     }
     eprintln!(
-        "crash loop: {i} iterations (seed {seed}), {killed} killed ({before} before the plan, {during} during the apply, {after} after it), {finished} finished, {recovered} recoveries, {winners_checked} one-sided changes checked"
+        "crash loop: {i} iterations (seed {seed}), {killed} killed ({before} before the plan, {during} during the apply, {after} after it), {finished} finished ({paced} paced), {recovered} recoveries, {winners_checked} one-sided changes checked"
     );
     assert!(
         winners_checked > 0,
         "crash loop (seed {seed}): no winner checked"
+    );
+    assert!(
+        !limited || paced > 0,
+        "crash loop (seed {seed}): no completed round slept for its limits"
     );
     assert!(
         during > 0 && recovered > 0,
@@ -2487,7 +2522,7 @@ fn crash_loop(external: bool) -> io::Result<()> {
     );
 
     // No more kills: two syncs converge, a third does nothing.
-    let options = crash_loop_options(&state, store.as_deref());
+    let options = crash_loop_options(&state, store.as_deref(), limited);
     p.sync(options.clone())?;
     let second = p.sync(options.clone())?;
     assert!(second.skipped.is_empty(), "{:?}", second.skipped);

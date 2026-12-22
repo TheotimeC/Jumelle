@@ -1023,20 +1023,30 @@ workstation.
 
 ### 13.3 Resource limits (ADR 0023)
 
-`[limits]` in `jumelle.toml` (`cpu`, `max-rate`, `priority`) caps what one session uses
-on each side; absent, nothing changes and nothing is paid. Token buckets with a one-second
+`[limits]` in `jumelle.toml` (`cpu`, `max-rate`, `priority`) caps what one session uses:
+everything it does on Windows, and in WSL the peer's scanning and hashing (`cpu` does not
+count the peer's CPU for copies; `max-rate` paces copies for both sides from Windows).
+Absent, nothing changes and nothing is paid. Token buckets with a one-second
 burst are charged by the worker loops (thread CPU time, content bytes hashed or copied);
 **calm** work (scan, hashing, the pause before the intent, copies that create a file)
 sleeps when a bucket is in debt and runs at background priority with `priority = "low"`;
 **urgent** work (displacements and the copies that replace a displaced file, the journal)
 never sleeps, so no crash window grows: its bytes are prepaid before the intent (at most
-30 s of the rate) and anything past that is charged as it arrives. The controller paces
+30 s of the rate) and anything past that is charged as it arrives, as a debt of at most
+30 s of each rate (urgent CPU too) that the next calm work repays; beyond, urgent work
+exceeds the average rather than stall later rounds. The controller paces
 every copy for both sides. The peer receives its limits in `JUMELLE_PEER_LIMITS` (through
 `WSLENV`, no protocol change), acknowledges them on stderr, and paces its scan and
 hashing within a sleep budget of 30 s per round (a 0.3.0 peer ignores them: one warning).
+A sleeping copy keeps no cached folder handle: once the session has slept about a second
+since the last time, the round's cached Windows handles are dropped and every later use
+resolves its folder again (no-follow walk, spelling check), so only the folders of files
+open for a copy (and those a running scan holds) stay locked against renaming.
 A stop lifts the pacing; priority stays. A hostile peer can ignore its limits; the
-Windows side's hold regardless. Memory has no limit: it grows with entries, bounded by
-`max-entries`, and with `workers`.
+Windows side's hold regardless. Any `[limits]`, `priority = "low"` alone included, orders
+a round's copies (replacing copies first, then smallest first). Memory has no limit: it
+grows with entries, bounded by `max-entries`, and barely with `workers` (its in-flight
+buffers).
 
 ---
 

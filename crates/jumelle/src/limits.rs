@@ -12,13 +12,20 @@
 //! aside, the journal) charges what it uses but never sleeps and keeps its priority, so
 //! that no crash window gets longer: the bytes of the urgent copies are paid before the
 //! round's intent ([`Pacer::prepay`]), and the CPU they use is paid by the next calm
-//! work. A stop lifts the pacing at once (sleeps end within [`SLICE`]); the priority
+//! work, at most [`PREPAY_MAX`] of it (past that, urgent work exceeds the average). A
+//! stop lifts the pacing at once (sleeps end within [`SLICE`]); the priority
 //! stays.
 //!
 //! On the WSL side the peer paces only its scan, with at most [`PEER_BUDGET`] of sleep per
 //! round: it cannot be told about a stop without a protocol change, so the controller
 //! adds that budget to the time it gives a stopping round, and its copies are paced by the
 //! controller on its behalf ([`Pacer::transfer`]).
+//!
+//! A sleeping worker must not keep the user's folders locked: on Windows a folder cannot
+//! be renamed while a handle below it is open, and a round caches directory handles
+//! ([`crate::tree::Tree`]). A worker given a *release* drops that cache once the session
+//! has slept about [`RELEASE_AFTER`] since the last drop; every later use re-resolves its
+//! folder with the no-follow walk and the spelling check, as at the start of a round.
 
 mod os;
 #[cfg(test)]
@@ -36,7 +43,7 @@ use std::{
 /// What a session may use on each side, every field optional.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Limits {
-    /// Share of all the logical processors of a side, `0 < cpu <= 1` (`cpu = "25%"`).
+    /// Share of all the logical processors of a side, `0.01 <= cpu <= 1` (`cpu = "25%"`).
     pub cpu: Option<f64>,
     /// Bytes per second of file content each side reads or writes (copies, and reads for
     /// hashing), at least [`MIN_RATE`].
@@ -65,7 +72,9 @@ pub const PEER_BUDGET: Duration = Duration::from_secs(30);
 /// The longest [`Pacer::prepay`] sleeps in one round. The urgent copies' sizes come from
 /// the scans, the WSL ones from an untrusted peer: what a claimed size makes this side
 /// sleep without the bytes ever arriving is bounded by this; bytes past it are charged
-/// as they arrive.
+/// as they arrive. It also bounds the debt urgent work leaves for calm work to pay: past
+/// it, urgent work exceeds the average (it cannot wait, and paying hours later would
+/// stall every later round).
 pub const PREPAY_MAX: Duration = Duration::from_secs(30);
 
 /// The longest one sleep lasts before the stop is looked at again.
@@ -73,6 +82,9 @@ const SLICE: Duration = Duration::from_millis(50);
 
 /// The burst a bucket allows: about one second of its rate.
 const BURST: Duration = Duration::from_secs(1);
+
+/// Sleep after which the cached folder handles are dropped (see the module comment).
+pub(crate) const RELEASE_AFTER: Duration = Duration::from_secs(1);
 
 /// The environment variable that carries the peer's limits (ADR 0023). The controller
 /// sets it on the `wsl.exe` it starts (and lists it in `WSLENV`); nothing else does.
@@ -94,8 +106,10 @@ impl Limits {
 
     /// Checks the ranges; the error names the key.
     pub fn validate(&self) -> Result<(), String> {
+        // At least 1%: a smaller share (which only another peer could send) would make
+        // a sleep longer than any round.
         if let Some(cpu) = self.cpu
-            && !(cpu > 0.0 && cpu <= 1.0)
+            && !(0.01..=1.0).contains(&cpu)
         {
             return Err(format!(
                 "limits.cpu must be between 1% and 100%, not {}%",
@@ -246,6 +260,15 @@ impl Bucket {
         }
     }
 
+    /// Charges urgent work, which never waits: it takes the bucket at most [`PREPAY_MAX`]
+    /// of the rate into debt, and forgives the rest of what it used (never a debt it
+    /// found).
+    fn charge_urgent(&mut self, now: Duration, amount: f64) {
+        self.refill(now);
+        let floor = self.level.min(-self.rate * PREPAY_MAX.as_secs_f64());
+        self.level = (self.level - amount).max(floor);
+    }
+
     /// Forgives any debt (the peer, when its budget could not pay it).
     fn forgive(&mut self, now: Duration) {
         self.refill(now);
@@ -281,6 +304,8 @@ pub(crate) struct Pacer {
     warned: AtomicBool,
     /// Time spent sleeping, for traces and measurements.
     slept: Mutex<Duration>,
+    /// `slept` when the cached folder handles were last released.
+    released: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Pacer {
@@ -340,6 +365,7 @@ impl Pacer {
             credit: Mutex::new((0, 0)),
             warned: AtomicBool::new(false),
             slept: Mutex::new(Duration::ZERO),
+            released: Mutex::new(Duration::ZERO),
         }
     }
 
@@ -381,6 +407,21 @@ impl Pacer {
     /// Total time slept so far.
     pub(crate) fn slept(&self) -> Duration {
         *lock(&self.slept)
+    }
+
+    /// True when a sleep of `wait` brings the time slept since the last release to
+    /// [`RELEASE_AFTER`]: the caller releases now, before sleeping.
+    fn release_due(&self, wait: Duration) -> bool {
+        if wait.is_zero() || self.lifted() {
+            return false;
+        }
+        let slept = self.slept();
+        let mut released = lock(&self.released);
+        if slept.saturating_sub(*released) + wait < RELEASE_AFTER {
+            return false;
+        }
+        *released = slept + wait;
+        true
     }
 
     /// True the first time it is called: the old-peer warning is given once.
@@ -429,7 +470,7 @@ impl Pacer {
             if let Some(b) = bucket
                 && bytes > used
             {
-                lock(b).charge(now, (bytes - used) as f64);
+                lock(b).charge_urgent(now, (bytes - used) as f64);
             }
         }
     }
@@ -483,6 +524,9 @@ fn processors() -> usize {
 /// without a pacer does nothing. Restores the thread's priority when dropped.
 pub(crate) struct Worker<'p> {
     pacer: Option<&'p Pacer>,
+    /// Drops what this worker's side holds open and can resolve again (the round's cached
+    /// folder handles), before a long sleep.
+    release: Option<&'p (dyn Fn() + Sync)>,
     /// The thread's CPU time at the last charge.
     seen: Option<Duration>,
     calm: bool,
@@ -494,6 +538,7 @@ impl<'p> Worker<'p> {
     pub(crate) fn new(pacer: Option<&'p Pacer>, calm: bool) -> Self {
         let mut w = Self {
             pacer,
+            release: None,
             seen: None,
             calm: false,
             lowered: None,
@@ -505,6 +550,24 @@ impl<'p> Worker<'p> {
             w.set_calm(calm);
         }
         w
+    }
+
+    /// Calls `release` before a sleep that brings the session's sleep since the last
+    /// release to [`RELEASE_AFTER`] (see the module comment).
+    pub(crate) fn releasing(mut self, release: Option<&'p (dyn Fn() + Sync)>) -> Self {
+        self.release = release;
+        self
+    }
+
+    /// Sleeps `wait` on the pacer, releasing first when due.
+    fn pause(&self, p: &Pacer, wait: Duration) {
+        if let Some(release) = self.release
+            && p.release_due(wait)
+        {
+            trace!("limits", "releasing cached folder handles before sleeping");
+            release();
+        }
+        p.pause(wait);
     }
 
     /// A worker that does nothing.
@@ -544,10 +607,12 @@ impl<'p> Worker<'p> {
 
     fn charge_cpu(&self, bucket: &Mutex<Bucket>, used: Duration) {
         let Some(p) = self.pacer else { return };
-        let wait = lock(bucket).charge(p.clock.now(), used.as_secs_f64());
-        if self.calm {
-            p.pause(wait);
+        if !self.calm {
+            lock(bucket).charge_urgent(p.clock.now(), used.as_secs_f64());
+            return;
         }
+        let wait = lock(bucket).charge(p.clock.now(), used.as_secs_f64());
+        self.pause(p, wait);
     }
 
     /// Charges `bytes` of content read or written on this side (hashing).
@@ -556,7 +621,7 @@ impl<'p> Worker<'p> {
         let Some(own) = &p.own else { return };
         let wait = lock(own).charge(p.clock.now(), bytes as f64);
         if self.calm {
-            p.pause(wait);
+            self.pause(p, wait);
         }
     }
 
@@ -573,7 +638,7 @@ impl<'p> Worker<'p> {
         for bucket in [&p.own, &p.other].into_iter().flatten() {
             wait = wait.max(lock(bucket).charge(now, bytes as f64));
         }
-        p.pause(wait);
+        self.pause(p, wait);
     }
 
     /// Pays any CPU debt now (a calm point with nothing held).
@@ -585,7 +650,7 @@ impl<'p> Worker<'p> {
         }
         if let Some(cpu) = &p.cpu {
             let wait = lock(cpu).debt(p.clock.now());
-            p.pause(wait);
+            self.pause(p, wait);
         }
     }
 
@@ -761,6 +826,39 @@ mod tests {
     }
 
     #[test]
+    fn cached_handles_are_released_once_per_second_of_sleep_and_never_by_urgent_work() {
+        use std::sync::atomic::AtomicUsize;
+        let (clock, p) = pacer(rate(MIB), 1, None);
+        let released = AtomicUsize::new(0);
+        let release = || {
+            released.fetch_add(1, Ordering::SeqCst);
+        };
+        let count = || released.load(Ordering::SeqCst);
+        // Urgent copies never sleep, so never release.
+        let mut urgent = Worker::new(Some(&p), false).releasing(Some(&release));
+        urgent.transfer(4 * MIB);
+        drop(urgent);
+        assert_eq!(count(), 0);
+        // The burst is spent and 4 MiB of debt are owed: the first calm frame sleeps
+        // past a second, so the cache goes before it.
+        let mut calm = Worker::new(Some(&p), true).releasing(Some(&release));
+        calm.transfer(1);
+        assert_eq!(count(), 1);
+        // Then 256 KiB frames sleep a quarter second each: one release per second slept.
+        let start = clock.now();
+        for _ in 0..16 {
+            calm.transfer(MIB / 4);
+        }
+        assert_eq!(clock.now() - start, Duration::from_secs(4));
+        assert!((3..=5).contains(&count()), "{} releases", count());
+        // A lifted pacer sleeps no more, so releases no more.
+        let before = count();
+        p.lift();
+        calm.transfer(8 * MIB);
+        assert_eq!(count(), before);
+    }
+
+    #[test]
     fn urgent_workers_never_sleep_and_calm_ones_pay_their_debt() {
         let (clock, p) = pacer(rate(MIB), 1, None);
         let mut urgent = p.worker(false);
@@ -816,6 +914,39 @@ mod tests {
             "{:?}",
             clock.now() - before
         );
+    }
+
+    #[test]
+    fn urgent_work_leaves_at_most_the_prepay_bound_of_debt() {
+        // A 2 GiB replacement at 1 MiB/s: about 2 000 s owed, of which calm work pays 30 s.
+        let (clock, p) = pacer(rate(MIB), 1, None);
+        p.prepay(2 * MIB, 2 * MIB);
+        let mut urgent = p.worker(false);
+        urgent.transfer(2 << 30);
+        drop(urgent);
+        let before = clock.now();
+        p.worker(true).transfer(1);
+        let paid = clock.now() - before;
+        assert!(
+            paid >= PREPAY_MAX - Duration::from_secs(1)
+                && paid <= PREPAY_MAX + Duration::from_millis(10),
+            "paid {paid:?}"
+        );
+        // The same for the CPU urgent steps use.
+        let limits = Limits {
+            cpu: Some(0.5),
+            ..Limits::default()
+        };
+        let (clock, p) = pacer(limits, 2, None);
+        p.worker(false).used(Duration::from_secs(3600));
+        let before = clock.now();
+        p.worker(true).settle();
+        let paid = clock.now() - before;
+        assert!(
+            paid <= PREPAY_MAX + Duration::from_millis(10),
+            "paid {paid:?}"
+        );
+        assert!(paid >= PREPAY_MAX - Duration::from_secs(1), "paid {paid:?}");
     }
 
     #[test]
@@ -914,6 +1045,10 @@ mod tests {
             "v2;cpu=0.5",
             "v1;cpu=2",
             "v1;cpu=0",
+            "v1;cpu=1e-300",
+            "v1;cpu=0.009",
+            "v1;cpu=NaN",
+            "v1;cpu=inf",
             "v1;rate=10",
             "v1;nice=5",
             "v1;priority=high",
