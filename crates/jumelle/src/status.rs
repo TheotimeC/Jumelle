@@ -32,7 +32,10 @@ pub use alive::process_alive;
 pub use clock::Timestamp;
 pub use eventlog::{EventLogOptions, MAX_EVENT_LINE, MAX_EVENTS_READ, read_events};
 
-use crate::{Progress, Side, SkipReason, Skipped, SyncReport, WatchEvent, trace::trace};
+use crate::{
+    Progress, Side, SkipReason, Skipped, SyncReport, WatchEvent, state::rename_retrying,
+    trace::trace,
+};
 use eventlog::EventLog;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -872,18 +875,9 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     temp.push(format!(".tmp-{}", std::process::id()));
     let temp = PathBuf::from(temp);
     let written = std::fs::write(&temp, bytes).and_then(|()| {
-        let mut attempt = 0;
-        loop {
-            // A reader that opened the file without sharing deletion (most Windows
-            // programs) blocks the rename for the moment of its read.
-            match std::fs::rename(&temp, path) {
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 20 => {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                r => return r,
-            }
-        }
+        // A reader that opened the file without sharing deletion (most Windows programs)
+        // blocks the rename for the moment of its read.
+        rename_retrying(&temp, path)
     });
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);

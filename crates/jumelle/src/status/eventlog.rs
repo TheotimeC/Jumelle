@@ -11,12 +11,11 @@
 //! Windows programs do) loses nothing: the lines go on to the current file, older files
 //! stay as they are, and the next batch tries again.
 
-use crate::trace::trace;
+use crate::{state::rename_retrying, trace::trace};
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 /// Size and number of the rotated files.
@@ -145,29 +144,6 @@ impl EventLog {
         }
         rename_retrying(&aside, &rotated(&self.path, 1))
     }
-}
-
-/// A reader that opened the file without sharing deletion (most Windows programs) blocks
-/// a rename for the moment of its read, or for as long as it keeps the file open.
-fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
-    let mut attempt = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(e) if blocked(&e) && attempt < 20 => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            r => return r,
-        }
-    }
-}
-
-/// Access denied, or a sharing violation (`ERROR_SHARING_VIOLATION`, which the standard
-/// library does not categorize).
-fn blocked(e: &io::Error) -> bool {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    e.kind() == io::ErrorKind::PermissionDenied
-        || (cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {

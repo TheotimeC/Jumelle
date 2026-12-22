@@ -880,19 +880,28 @@ impl<D: Disk> StateStore<D> {
     }
 }
 
-/// Renames `from` over `to`. On Windows a rename over a file that another process has
-/// open (an antivirus scanning the state just written) fails for a moment: retry briefly.
-fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+/// Renames `from` over `to`. On Windows a rename of or over a file that another process
+/// has open without sharing deletion (an antivirus scanning the state just written, most
+/// readers) fails until it is closed: retry for half a second.
+pub(crate) fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
     let mut attempt = 0;
     loop {
         match std::fs::rename(from, to) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 20 => {
+            Err(e) if held_open(&e) && attempt < 20 => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(25));
             }
             r => return r,
         }
     }
+}
+
+/// Access denied, or a sharing violation (`ERROR_SHARING_VIOLATION`, which the standard
+/// library does not categorize).
+fn held_open(e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    e.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
 /// An in-memory [`Disk`] for tests and the simulation, with crash injection: after
@@ -1014,6 +1023,36 @@ mod tests {
     use super::*;
     use crate::journal::{Summary, VERSION};
     use crate::reconcile::Entry;
+
+    /// Both ends: a program may hold the file being replaced (`status.json`) or the new
+    /// one (an antivirus).
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_waits_for_a_reader_that_does_not_share_deletion() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("new"), dir.path().join("file"));
+        for held in [&from, &to] {
+            std::fs::write(&from, "new").unwrap();
+            std::fs::write(&to, "old").unwrap();
+            let reader = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ_WRITE)
+                .open(held)
+                .unwrap();
+            let e = std::fs::rename(&from, &to).unwrap_err();
+            assert!(held_open(&e), "{held:?}: {e:?}");
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(60));
+                    drop(reader);
+                });
+                rename_retrying(&from, &to).unwrap();
+            });
+            assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        }
+    }
 
     fn v(n: u8) -> Version {
         Version {
