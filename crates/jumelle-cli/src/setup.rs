@@ -197,9 +197,21 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// Groups whose members can become root (`sudo`, `wheel`, `admin`) or drive Docker
-/// (`docker`, root-equivalent).
-const PRIVILEGED_GROUPS: [&str; 4] = ["docker", "sudo", "wheel", "admin"];
+/// Groups whose members can become root (`sudo`, `wheel`, `admin`), are root's group
+/// (`root`), or hold a root-equivalent right: a container or VM manager (`docker`, `lxd`,
+/// `incus`, `incus-admin`, `libvirt`) or raw access to disks (`disk`).
+const PRIVILEGED_GROUPS: [&str; 10] = [
+    "root",
+    "sudo",
+    "wheel",
+    "admin",
+    "docker",
+    "lxd",
+    "incus",
+    "incus-admin",
+    "libvirt",
+    "disk",
+];
 
 /// Why the distribution's default user can mount Windows drives whatever `/etc/wsl.conf`
 /// says (as root, through `drvfs`) or reach them through Docker Desktop; empty when it
@@ -501,9 +513,11 @@ fn check_wsl_isolation(c: &mut Checks, distro: &str, label: &str) {
              sudo, Docker)"
         )),
         Some(why) if why.is_empty() => c.ok(&format!(
-            "the default user of {label} is not root, is in none of the docker, sudo, wheel \
-             and admin groups, and cannot write to Docker's socket: it cannot mount Windows \
-             drives on its own (an agent running as another user is not checked)"
+            "no known way for the default user of {label} to mount Windows drives: it is not \
+             root, in no group that can become root or drive containers ({}), and cannot \
+             write to Docker's socket. Not checked: sudo rules naming the user, setuid \
+             programs, and an agent running as another user",
+            PRIVILEGED_GROUPS.join(", ")
         )),
         Some(why) => c.warn(&format!(
             "the default user of {label} {}: it can mount your Windows drives (drvfs) \
@@ -726,15 +740,22 @@ mod tests {
         };
         let plain = "uid=1000\ngroups=me adm dialout cdrom plugdev\n";
         assert_eq!(judge(plain), Some(vec![]));
+        for group in ["lxd", "incus", "incus-admin", "libvirt", "disk", "root"] {
+            let user = format!("uid=1000\ngroups=me {group}\n");
+            assert_eq!(judge(&user).map(|w| w.len()), Some(1), "{group}");
+        }
         assert_eq!(
             judge("uid=0\ngroups=root\n"),
-            Some(vec!["is root (uid 0)".to_owned()])
+            Some(vec![
+                "is root (uid 0)".to_owned(),
+                "is in the `root` group".to_owned()
+            ])
         );
         assert_eq!(
             judge("uid=1000\ngroups=me sudo docker\nsocket=/var/run/docker.sock\n"),
             Some(vec![
-                "is in the `docker` group".to_owned(),
                 "is in the `sudo` group".to_owned(),
+                "is in the `docker` group".to_owned(),
                 "can write to /var/run/docker.sock".to_owned(),
             ])
         );

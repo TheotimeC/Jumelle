@@ -190,7 +190,8 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   the README say to turn both off where an untrusted agent runs: `[interop]` and
   `[automount]` in `/etc/wsl.conf`, and no Windows drive in `/etc/fstab`. Since root can
   mount a drive whatever `wsl.conf` says, it also warns when the default WSL user is root,
-  in the `sudo`, `wheel`, `admin` or `docker` group, or can write to Docker's socket
+  in a group that can become root or drive containers (`sudo`, `wheel`, `admin`, `root`,
+  `docker`, `lxd`, `incus`, `incus-admin`, `libvirt`, `disk`), or can write to Docker's socket
   (root-equivalent, and able to reach the drives through Docker Desktop); its "no drive
   mounted" line states that condition.
 - `read_events` skips lines over 1 MiB and reads at most 256 MiB of a file.
