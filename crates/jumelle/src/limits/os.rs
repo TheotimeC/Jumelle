@@ -22,10 +22,8 @@ mod imp {
     use windows_sys::Win32::{
         Foundation::FILETIME,
         System::Threading::{
-            GetCurrentThread, GetThreadTimes, SetThreadInformation, SetThreadPriority,
-            THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
-            THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+            GetCurrentThread, GetThreadTimes, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            THREAD_MODE_BACKGROUND_END,
         },
     };
 
@@ -56,47 +54,22 @@ mod imp {
         ))
     }
 
-    /// Background mode: low CPU, I/O and memory priority for this thread, and EcoQoS
-    /// (efficiency cores, lower clocks) where Windows offers it.
+    /// Background mode: low CPU, I/O and memory priority for this thread. Not EcoQoS
+    /// (`ThreadPowerThrottling`): it moves the thread to efficiency cores and lower clocks
+    /// even when nothing competes, which made rounds 2 to 3 times slower on an idle
+    /// machine (ADR 0023, measurements of 2026-12-22); `cpu` is the way to use less.
     pub(super) fn lower() -> io::Result<Saved> {
         // SAFETY: plain values on this thread's pseudo-handle.
         if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        power_throttling(true);
         Ok(Saved {})
     }
 
     pub(super) fn restore(_: Saved) {
-        power_throttling(false);
         // SAFETY: plain values on this thread's pseudo-handle. Fails only if the thread
         // was not in background mode, which leaves nothing to restore.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
-    }
-
-    /// EcoQoS on, or back to "let the system decide" (the state of a thread nobody set).
-    /// Best effort: older Windows versions refuse the information class.
-    fn power_throttling(on: bool) {
-        let mask = if on {
-            THREAD_POWER_THROTTLING_EXECUTION_SPEED
-        } else {
-            0
-        };
-        let state = THREAD_POWER_THROTTLING_STATE {
-            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: mask,
-            StateMask: mask,
-        };
-        // SAFETY: `state` is a live THREAD_POWER_THROTTLING_STATE and the size passed is
-        // its size; the handle is this thread's pseudo-handle.
-        unsafe {
-            SetThreadInformation(
-                GetCurrentThread(),
-                ThreadPowerThrottling,
-                (&raw const state).cast(),
-                size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-            )
-        };
     }
 }
 

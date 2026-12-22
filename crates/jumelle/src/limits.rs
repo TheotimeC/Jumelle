@@ -51,8 +51,8 @@ pub enum Priority {
     /// As any program.
     #[default]
     Normal,
-    /// Other programs go first: background mode and EcoQoS on Windows, nice 10 and the
-    /// idle I/O class on Linux.
+    /// Other programs go first: background mode on Windows, nice 10 and the idle I/O
+    /// class on Linux.
     Low,
 }
 
