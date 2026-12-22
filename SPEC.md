@@ -1,17 +1,18 @@
 # Jumelle — Specification v0.1
 
-> Jumelle ships a Rust library and the `jumelle` command (ADRs 0003 and 0006). Commands in
+> Jumelle ships the `jumelle` command (ADR 0006); its Rust crates are internal (§17.1 #5).
+> Commands in
 > the target CLI and config examples of §12 that do not exist yet (`jumelle peer` as a
 > subcommand, the `[session]` and `[transport]` tables) describe the design, not the
 > current command line; the "as built" notes say what exists.
 
 Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
-detection of ADR 0012 and the `restore` command of ADR 0013; unreleased: the journal and
+detection of ADR 0012 and the `restore` command of ADR 0013; 0.4, unreleased: the journal and
 intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` and
 `approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
 the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and
 `jumelle repair` of ADR 0020).
-Implemented: the `jumelle` CLI and the library; one-shot and repeated sessions over both
+Implemented: the `jumelle` CLI; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
 ways, a rename or move on one side being a rename on the other (§8.4 step 4); conflict policies `alpha-wins` (default), `beta-wins` and `freeze` (§4.3), with
@@ -31,7 +32,8 @@ events (§12.3, ADR 0018): `status.json` per pair with a heartbeat, optional rot
 `events.jsonl`, and `jumelle status [--json]`. Controller (§5.4, ADR 0020): `jumelle run` in
 the foreground with a final flush, the per-user daemon hosting registered sessions over the
 named pipe of ADR 0019, direction modes and triggers (§4.1) decided in the core, and the
-same commands with and without the daemon. Not yet implemented: autostart at logon
+same commands through the daemon or, when nothing owns the pair, run alone (a foreground
+`jumelle run` cannot be steered). Not yet implemented: autostart at logon
 (documented manual options). The remaining guarantees and milestones below are design
 targets. This
 document is the source of truth for scope, guarantees and architecture. When code and
@@ -235,8 +237,9 @@ fuzz/                  cargo-fuzz targets (protocol decoder, path parser, state 
 docs/                  this spec, ADRs (docs/adr/NNNN-title.md), measurements
 ```
 
-The public crate is `jumelle`. Its native Linux helper is `jumelle-peer`.
-The original prototype crates remain internal.
+The engine crate is `jumelle` (it also builds the native Linux helper `jumelle-peer`), the
+CLI crate `jumelle-cli`. Every crate is internal (`publish = false`, §17.1 #5), the
+prototype crates included.
 
 ### 5.2 Sans-I/O core
 
@@ -295,8 +298,9 @@ Rules:
 > `--stop-on-eof` (a launcher's pipe); exit 0 converged, 1 unpublished or not flushed, 2
 > error. The peer runs in a hidden console of its own, so Ctrl+C reaches only the
 > controller. `--take-over` sends `take-over`: the daemon stops the session with a final
-> flush and takes it back once the run ends (10 s hold-off, then it waits while another
-> live process's `status.json` holds the pair). Sessions are names for `jumelle.toml`
+> flush, waits until the foreground run owns the pair (its `status.json` names a live
+> process) and then until it ends, and takes it back; a run that does not show up within
+> 2 minutes gives the pair back at once. Sessions are names for `jumelle.toml`
 > files in `%LOCALAPPDATA%\jumelle\sessions.json` (`version` 1, atomic writes, typed errors
 > on damage). `jumelle daemon start` spawns `jumelle daemon serve` detached (no console,
 > own process group, outside the caller's job when allowed) and waits for a `ping`; each
@@ -306,7 +310,10 @@ Rules:
 > 1 MiB). `daemon stop` flushes every session in parallel (exit 1 if one stays
 > unpublished). `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve`
 > and `session` go through the daemon when it runs the pair (by name or by its
-> `status.json` path), else run locally with the same output and exit codes. Idle cost
+> `status.json` path), with the output and exit codes they have locally; else they run
+> locally, the round of a trigger, `resolve` or `approve` taking the pair lock, so a
+> foreground `jumelle run` (which holds it) refuses them (exit 2) and `mode` cannot change
+> its mode. Idle cost
 > measured at 0.10 % of one core with one session.
 
 > IPC (as built, ADR 0019, `jumelle::ipc`).
@@ -803,8 +810,8 @@ compression = "auto"
 > connection and failure, and at least every heartbeat (default and maximum 5 s,
 > `[status] heartbeat`). The written `state` is derived from engine facts alone, first
 > rule first: round running → `syncing`; lost connection → `offline`; other failure →
-> `error`; unresolved conflicts → `conflict`; blocked paths (held deletions included) →
-> `pending`; else `synced`. Readers add liveness: `running: false`, a process that no
+> `error`; unresolved conflicts → `conflict`; blocked paths (held deletions included), or
+> changes the mode keeps queued → `pending`; else `synced`. Readers add liveness: `running: false`, a process that no
 > longer exists, or a heartbeat older than 3 intervals reads as `offline`, the written
 > state kept as `recorded_state`. Blocked paths carry the ADR 0004 reasons; conflicts a
 > stable id (hash of the full path); `held_lots` the journal lot id (ADR 0016) of the
@@ -919,7 +926,7 @@ All layers are required before a release.
 | 1 | Default conflict policy | `alpha-wins` (simplest: automatic, loser kept); per-path rules, `beta-wins` and `freeze` available | §4.3 |
 | 2 | Background process or foreground only | **Both**: `jumelle run` (foreground) and a per-user daemon, same engine, one owner per session | §5.4 |
 | 3 | Exclusion syntax | **gitignore**, full semantics, `.jumelleignore` + config; project `.gitignore` opt-in | §7.3 |
-| 5 | Library API | **Public Rust library**. Callers select WSL stdio or authenticated loopback TCP per sync of a folder pair. | ADR 0003 |
+| 5 | Library API | **None: CLI only.** Every crate is internal (`publish = false`); there is no Rust API to keep stable. The stable interfaces are the `jumelle` CLI (exit codes, `--json`), `jumelle.toml`, `status.json` and `events.jsonl`; changing one needs an ADR. (Supersedes the public library of ADR 0003; the transports it chose, WSL stdio and authenticated loopback TCP, stay as `--transport`.) | AGENTS.md, ADR 0003 |
 
 ### 17.2 Open
 

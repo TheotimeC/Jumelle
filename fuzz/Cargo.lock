@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "jumelle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "cap-fs-ext",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "jumelle-path"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "jumelle-proto"

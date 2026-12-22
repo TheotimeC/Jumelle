@@ -55,8 +55,13 @@ of deletions on Windows in `pull-only`); the lot keeps waiting under its id whil
 mode only queues its deletions, for an approval once the mode writes there. Exit code of `resolve`: 0 once the conflict is resolved (whatever
 else the round left), 1 no answer in time, 2 refused or failed.
 
-Reference turn-based integration: run `push-only` while an agent works in WSL; call
-`jumelle pull-now` before each turn; `jumelle flush` after it.
+Reference turn-based integration: register the pair as a session, let the daemon run it
+`push-only` while an agent works in WSL, call `jumelle pull-now` before each turn and
+`jumelle flush` after it. This needs the daemon to own the session. With nothing running
+the pair, each trigger is a round of its own (WSL and the peer started each time). A
+foreground `jumelle run` (or `watch`, or a run after `--take-over`) holds the pair lock:
+the triggers, `resolve` and `approve` are then refused (exit code 2), and `jumelle mode
+MODE` has no running mode to change. A foreground run cannot be steered.
 
 ## `jumelle run`
 
@@ -144,9 +149,13 @@ Measured idle cost (one session of 200 files, change events on, Windows side onl
 
 `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve` and `session
 add|remove|list` go through the daemon when it runs and runs the pair (matched by name,
-or by the pair's `status.json` path); otherwise they run here, taking the pair lock, with
-the same output and exit codes. A session the daemon has released to a foreground run
-(`host: "waiting ..."`) counts as not run by it. `repair` and `sync` always run here, and
+or by the pair's `status.json` path), with the output and exit codes they have when run
+here. Otherwise they run here: `status` reads `status.json`; `flush`, `checkpoint`,
+`pull-now`, `resolve` and `approve` run one round of their own and take the pair lock, so
+they are refused (exit code 2) while another process owns the pair, a foreground
+`jumelle run` or `watch` included; `mode MODE` is refused (no running mode to change). A
+session the daemon has released to a foreground run (`host: "waiting ..."`) counts as not
+run by it. `repair` and `sync` always run here, and
 refuse a pair the daemon runs (the lock would refuse them anyway).
 
 ## Reply bodies
@@ -159,7 +168,7 @@ request:
 | `status` | `{"sessions": [{"name", "config", "status_file", "status"}]}`: `status` is the `status.json` document as it would be written now (`null` before the config could be read). |
 | `flush`, `checkpoint`, `pull-now`, `resolve`, `approve` | `{"session", "mode", "report"}`: `report` is the round's report as `jumelle sync --json` prints it. No body when `kind` is `timeout` (`exit` 1) or the request failed. |
 | `set-mode` | `{"session", "mode", "previous"}` |
-| `session-list` | `{"sessions": [{"name", "config", "mode", "status_file", "state", "host"}]}`: `state` as in `status.json` (or `null`), `host` one of `starting`, `connecting`, `running`, `reconnecting: ...`, `waiting ...`, `restarting: ...`, `error: ...`, `stopped`. |
+| `session-list` | `{"sessions": [{"name", "config", "mode", "status_file", "state", "host"}]}`: `state` as in `status.json` (or `null`), `host` one of `starting`, `connecting`, `running`, `reconnecting: ...`, `waiting ...`, `restarting: ...`, `error: ...`, `stopped`. Without a daemon, `jumelle session list` builds the same entries itself, with `host` `not running (no daemon)`, or `error: ...` when the config cannot be read. |
 | `session-add` | `{"session": {"name", "config"}}` |
 | `session-remove`, `take-over`, `stop` | `{"sessions": [{"name", "exit", "message", "report"}]}`: each final flush, `exit` 0 converged, 1 paths may remain unpublished (or no flush ran), 2 the flush failed; `report` as above or `null`. The reply's own `exit` is at most 1: the removal, release or stop itself succeeded. |
 
@@ -170,9 +179,9 @@ A request with no `session` names the only session; with several, it is refused
 
 | Command | Output |
 |---|---|
-| `daemon start` | `{"running": true, "started", "pid", "log"}` |
+| `daemon start` | `{"running": true, "started": true, "pid", "log"}` when it started one; `{"running": true, "started": false, "pid"}` (no `log`) when one already runs |
 | `daemon stop` | `{"exit", "kind", "message", "body"}` (the `stop` reply), or `{"running": false}` |
-| `daemon status` | `{"running", "pid", "version", "compatible", "sessions"}` (`sessions` as in `session-list`), or `{"running": false}` |
+| `daemon status` | `{"running": true, "pid", "version", "compatible": true, "sessions"}` (`sessions` as in `session-list`); `{"running": true, "pid", "version", "compatible": false}` (no `sessions`) when a daemon of another version runs; or `{"running": false}` |
 | `session add` | `{"name", "config", "hosted"}` |
 | `session remove` | `{"name", "removed": true, "final_flush"}` (`final_flush` as in `stop`, or `null`) |
 | `session list` | `{"daemon", "sessions"}` |

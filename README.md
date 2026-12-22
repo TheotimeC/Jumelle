@@ -5,7 +5,7 @@
 # Jumelle
 
 [![CI](https://img.shields.io/github/actions/workflow/status/TheotimeC/Jumelle/ci.yml?branch=main&label=CI)](https://github.com/TheotimeC/Jumelle/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%E2%87%84%20WSL%202-0078D4)](#-quick-start)
@@ -92,7 +92,7 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 - 🔁 **Keeps going.** A locked file, a hostile name or a file being edited mid-sync is
   reported and skipped; the rest of the tree still syncs.
 - ⚙️ **Configurable.** A `jumelle.toml`, gitignore-style exclusions, one-way modes,
-  durability, size and entry limits, worker count, JSON output, and a Rust library API.
+  durability, size and entry limits, worker count, and JSON output for scripts.
 - 📡 **Observable.** Each pair has a `status.json` (state, conflicts, blocked paths, a
   heartbeat) and an optional `events.jsonl` for UIs and scripts; `jumelle status` reads it.
 
@@ -105,7 +105,6 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 - [Restore a file](#%EF%B8%8F-restore-a-file)
 - [Status for UIs and scripts](#-status-for-uis-and-scripts)
 - [Run in the background](#-run-in-the-background)
-- [Use it as a library](#-use-it-as-a-library)
 - [Performance](#-performance)
 - [Troubleshooting](#-troubleshooting)
 - [Development](#%EF%B8%8F-development)
@@ -137,6 +136,11 @@ pass the same `--distro Ubuntu` to `install-peer` and `watch`.
 
 A config file is optional. Run `jumelle init` if you want to save the folder pair or
 customize sync settings. For Git checkouts, add `.jumelle/` to `.gitignore`.
+
+**Upgrading from 0.3:** stop anything running Jumelle, replace `jumelle.exe`; the peer can
+stay (same protocol). `sync --json` now writes sides as `"windows"`/`"wsl"`: update
+scripts that matched `"Windows"`/`"Wsl"`. Details in the
+[changelog](CHANGELOG.md#upgrading-from-03).
 
 **Upgrading from 0.2:** run `jumelle install-peer` again (the protocol changed). The first
 sync after the upgrade behaves like 0.2 once (copies only, deletes nothing); from the
@@ -175,9 +179,10 @@ cargo peer                                   # Linux peer, cross-compiled (no C 
 | `jumelle daemon start\|stop\|status` | The per-user background controller ([details](#-run-in-the-background)). |
 | `jumelle repair` | Hashes every file again on both sides and reconciles them in the pair's mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot for `jumelle approve`, and no later sync applies them unasked, whatever the mass-deletion limit. |
 
-Common flags for `sync`, `run`, `watch`, `repair` and `doctor` (`restore`, `conflicts`,
-`resolve`, `approve`, `status`, `flush`, `checkpoint`, `pull-now` and `mode` take the
-folder, `--config`, `--session`, `--distro`, `--peer`, `--transport` and `--json` ones):
+Common flags for `sync`, `run`, `watch`, `repair` and `doctor`. The other commands on a
+pair take only the folder flags, `--config`, `--distro` and `--json`, plus: `--session`,
+`--peer` and `--transport` (`conflicts`, `resolve`, `approve`, `flush`, `checkpoint`,
+`pull-now`, `mode`); `--peer` and `--transport` (`restore`); `--session` (`status`).
 
 | Flag | Meaning |
 |---|---|
@@ -457,7 +462,12 @@ jumelle daemon stop                             # final flush of each session; e
 - One daemon per Windows user, no admin. It talks to the CLI over a named pipe only your
   user (at your integrity level) can open.
 - `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve` and `session`
-  give the same output and exit codes with or without it.
+  go through the daemon when it runs the pair, with the output and exit codes they have
+  without it. Without the daemon, `flush`, `checkpoint`, `pull-now`, `resolve` and
+  `approve` run their own round and need the pair free: while a foreground `jumelle run`
+  or `watch` owns it (after `--take-over` too), they are refused (exit code `2`), and
+  `jumelle mode MODE` cannot change its mode. A foreground run cannot be steered; only
+  `status` and `conflicts` work beside it.
 - `jumelle run` on a pair the daemon runs is refused; `jumelle run --take-over` asks the
   daemon to hand it over (after its final flush) and the daemon takes it back after the
   run ends.
@@ -478,45 +488,14 @@ jumelle daemon stop                             # final flush of each session; e
 
 Changes are still detected; a queued change applies as soon as the mode allows it.
 `jumelle status` shows the mode and how many changes wait. For an agent working in WSL:
-run the session `push-only`, call `jumelle pull-now` before each turn and `jumelle flush`
-after it, so files never change under the agent mid-turn.
+register the pair as a session in `push-only` mode and let the daemon run it, then call
+`jumelle pull-now` before each turn and `jumelle flush` after it, so files never change
+under the agent mid-turn. This needs the daemon to own the session (or nothing at all
+running the pair, each trigger then being one round of its own); it does not work beside
+a foreground `jumelle run`, which holds the pair.
 
 Details, JSON outputs and the daemon's replies:
 [docs/daemon-ipc.md](docs/daemon-ipc.md).
-
-## 📦 Use it as a library
-
-```rust
-use jumelle::{Direction, FolderPair, SyncOptions, Transport};
-
-fn main() -> std::io::Result<()> {
-    let pair = FolderPair {
-        windows_root: r"C:\work\app".into(),
-        distribution: String::new(), // WSL default
-        linux_root: "~/app".into(),
-        peer: "~/.local/bin/jumelle-peer".into(),
-    };
-    let options = SyncOptions::default()
-        .ignore(["node_modules/", "target/"])
-        .direction(Direction::Both)
-        .on_progress(|event| eprintln!("{event:?}"));
-
-    // A session keeps one peer and warm caches across passes.
-    let mut session = pair.connect(Transport::WslStdio, options)?;
-    let report = session.sync()?;
-    println!("{report}");
-    for skipped in &report.skipped {
-        eprintln!("skipped {skipped}");
-    }
-    Ok(())
-}
-```
-
-`SyncReport` lists copied files, deleted files (`Deleted`), conflicts resolved by the
-policy (`Resolved`), conflicts left in place and skipped paths with typed reasons
-(`SkipReason`). To keep the agreed state between processes, set
-`SyncOptions::state_dir`; without it the state lives only as long as the session. `jumelle::serve` runs a peer over any pair of streams, which is how the
-test suite runs both sides in one process.
 
 ## 📊 Performance
 
@@ -625,10 +604,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo peer                                   # cross-compiled Linux peer
 ```
 
+Jumelle is a command-line tool: its stable interfaces are the `jumelle` command (exit
+codes, `--json`), `jumelle.toml`, `status.json` and `events.jsonl`. The Rust crates are
+internal (`publish = false`) and have no API kept stable between releases.
+
 Design: [SPEC.md](SPEC.md). Project layout:
 
 ```text
-crates/jumelle/        library: scan, plan, transfer, protocol, peer, transports
+crates/jumelle/        the engine (internal): scan, plan, transfer, protocol, peer, transports
 crates/jumelle-path/   the one place where names and paths are parsed
 crates/jumelle-cli/    the `jumelle` command
 crates/jumelle-bench/  benchmark harness (Windows + WSL)

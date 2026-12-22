@@ -3,133 +3,127 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
-## [Unreleased]
+## [0.4.0] - Unreleased
+
+### Upgrading from 0.3
+
+- **BREAKING: sides in the `--json` reports.** `sync --json`, and the per-round reports
+  of `watch --json` (and `run`), write sides as `"windows"` and `"wsl"`, like every other
+  JSON output of Jumelle; 0.3.0 wrote `"Windows"` and `"Wsl"`. The fields are
+  `copied[].to`, `deleted[].side`, `moved[].side`, `skipped[].side` and
+  `resolved[].winner`. A filter such as `jq '.copied[] | select(.to == "Wsl")'` now
+  silently matches nothing: compare with `"wsl"` (or accept both spellings if a script
+  must read either release). This change is why the release is 0.4.0.
+- **Stop Jumelle before replacing `jumelle.exe`**: Windows does not let a running
+  program's file be replaced. From 0.3, stop every `jumelle watch` (0.3 has no daemon).
+  From 0.4 on, also run `jumelle daemon stop` before an upgrade and `jumelle daemon start`
+  after it: a daemon of another version answers only `ping` and `stop`, and
+  `jumelle daemon status` exits `2` asking to restart it.
+- **The peer can stay.** The wire protocol is unchanged (`JUMELLE4`, protocol 4), so the
+  0.3.0 peer works; `jumelle doctor` warns that it comes from another release until
+  `jumelle install-peer` replaces it.
+- **The agreed state is migrated**: the 0.3 `<pair>.state` is read as it is and rewritten
+  as format 3 plus a `<pair>.journal` at the first write. No `--reset-state`; nothing is
+  copied again.
+- **Downgrading to 0.3 drops the agreed state**: the next 0.3 sync is a first sync (it
+  copies what each side lacks, reports different contents as conflicts, deletes
+  nothing). Upgrading again afterwards is safe: the journal 0.4 left behind is not
+  replayed on the state 0.3 rewrote.
+- **`jumelle watch` ends with a final flush.** In 0.3, Ctrl+C ended `watch` at once
+  (Windows ended the process; Jumelle set no exit code). Now the first Ctrl+C runs a final
+  flush and `watch` exits `0` converged, `1` paths remain unpublished, `2` error; a second
+  Ctrl+C stops at once with exit code `130`.
+- Everything else in `--json`, `jumelle.toml` and the CLI is added, not changed: readers
+  that ignore unknown fields need no change.
 
 ### Added
 
 - `jumelle run [SESSION]` (ADR 0020): keeps a pair in sync in the foreground until Ctrl+C
   (or the end of its input with `--stop-on-eof`), then runs a final flush; exit code `0`
-  converged, `1` paths remain unpublished, `2` error. It refuses a pair the daemon runs
-  unless `--take-over`, which asks the daemon to hand it over.
+  converged, `1` paths remain unpublished (or the peer was not reachable for the flush),
+  `2` error (a final round that failed included). It refuses a pair the daemon runs
+  unless `--take-over`, which asks the daemon to hand it over: the daemon waits until the
+  foreground run owns the pair and then until it ends (at most 2 minutes if it never
+  takes the pair) before taking it back. `jumelle run NAME` reports a damaged session
+  registry instead of taking NAME for a folder.
 - The per-user daemon: `jumelle daemon start|stop|status`. It runs every registered
   session in the background, each with its own peer, restarts a crashed session and
   reconnects a lost peer with backoff, logs to `%LOCALAPPDATA%\jumelle\daemon`, and
-  flushes every session when stopped (exit code `1` if paths stay unpublished). No
-  autostart is installed; the README lists per-user ways to start it at logon.
+  flushes every session when stopped (`daemon stop` exits with the worst final flush: `1`
+  if paths stay unpublished or a session ran no final flush, `2` if one failed).
+  `daemon start` does not keep its caller's output pipe open. A pair whose `status.json`
+  heartbeat stopped is not taken as owned by another process; a command the daemon could
+  not start before its caller stopped waiting is dropped (answered as timed out), never
+  run later. No autostart is installed; the README lists per-user ways to start it at
+  logon.
 - Sessions: `jumelle session add|remove|list` name `jumelle.toml` files in
   `%LOCALAPPDATA%\jumelle\sessions.json`; `--session NAME` (or a positional session)
-  selects one wherever the folders are taken.
+  selects one wherever the folders are taken. `session remove` exits with the session's
+  final flush (`1` unpublished, `2` failed). A session name is never hosted twice.
 - Direction modes `two-way`, `push-only`, `pull-only` and `paused` (`mode` in
   `jumelle.toml`, `--mode`, `jumelle mode` for a daemon session): changes are still
   detected and queued until the mode allows them. Triggers `jumelle flush`,
-  `jumelle checkpoint` and `jumelle pull-now [--timeout]`.
+  `jumelle checkpoint` and `jumelle pull-now [--timeout]`; without a daemon, the timeout
+  counts from the moment WSL and the peer are up (starting them is bounded at 2 minutes on
+  its own). `pull-now` or `checkpoint` in a session whose mode is narrower than the
+  trigger's round is followed by a full round in the mode, so changes noticed meanwhile
+  do not wait for the next event.
 - `status`, `flush`, `checkpoint`, `pull-now`, `mode`, `resolve`, `approve` and `session`
-  go through the daemon when it runs the pair, with the same output and exit codes as
-  without it. The daemon's replies and the new `--json` outputs are documented in
-  [docs/daemon-ipc.md](docs/daemon-ipc.md).
-- `jumelle repair`: re-hashes every file on both sides and reconciles them in both
-  directions, deleting nothing (deletions found are held as a lot for `jumelle approve`).
-- `status.json`: `mode`, `counts.queued_to_windows`, `counts.queued_to_wsl` (queued
-  changes make the state `pending`); round causes `mode`, `flush`, `checkpoint`,
-  `pull-now`, `resolve`, `approve`, `final-flush`; event `mode-changed`. `--json` reports
-  list `queued`.
-
+  go through the daemon when it runs the pair, with the output and exit codes they have
+  without it. Without the daemon, the triggers, `resolve` and `approve` run a round of
+  their own and take the pair lock: a foreground `jumelle run` refuses them, and cannot
+  have its mode changed. The daemon's replies and the new `--json` outputs are documented
+  in [docs/daemon-ipc.md](docs/daemon-ipc.md).
+- `jumelle repair`: re-hashes every file on both sides and reconciles them in the pair's
+  mode (refused while `paused`), deleting nothing: deletions it finds are held as a lot
+  for `jumelle approve`, and later syncs keep them held whatever their mass-deletion
+  limit.
 - `status.json` per folder pair (SPEC §12.3, ADR 0018), next to its state in
   `%LOCALAPPDATA%\jumelle\state`: state (`synced`, `syncing`, `pending`, `conflict`,
-  `error`, `offline`), counts, the last and current round, conflicts with ids, blocked
-  paths with their reasons, deletions held by the mass-deletion guard, and a heartbeat.
-  `sync` and `watch` rewrite it atomically after each round and at least every 5 s.
-  Schema 1 is a stable interface: [docs/status-and-events.md](docs/status-and-events.md).
+  `error`, `offline`), mode, counts (`queued_to_windows` and `queued_to_wsl`: queued
+  changes make the state `pending`), the last and current round, conflicts with ids,
+  blocked paths with their reasons, deletions held by the mass-deletion guard, and a
+  heartbeat. `sync`, `run`, `watch`, daemon sessions and local triggers rewrite it
+  atomically after each round and at least every 5 s. Schema 1 is a stable interface:
+  [docs/status-and-events.md](docs/status-and-events.md).
 - `jumelle status [--json]`: reads that file (no lock, no peer); a stopped session, a
   process that is gone or a heartbeat older than three intervals is `offline`. Exit code
   `0` synced, `1` syncing, pending, conflict or offline, `2` error or no status.
 - `events.jsonl` (off by default): one JSON object per round, conflict, blocked path,
-  held mass deletion, peer connection or loss, and error, rotated by size. Turn it on
-  with `--events` or a new `[status]` table in `jumelle.toml` (`events`,
+  held mass deletion, peer connection or loss, mode change and error, rotated by size.
+  Turn it on with `--events` or a new `[status]` table in `jumelle.toml` (`events`,
   `events-max-size`, `events-keep`, `heartbeat`).
 - Per-path conflict rules (ADR 0017): `conflicts` in `jumelle.toml` can be a table with a
   `default` policy and ordered `rules = [{ pattern, policy }]` (gitignore patterns, first
   match wins). `conflicts = "..."` keeps working; `--conflicts` replaces the default only.
 - `jumelle conflicts [--json]`: lists conflicts frozen by their policy (id, both sizes and
   hashes, the deciding rule) and deletions held by the mass-deletion guard (lot id,
-  side, count), from the saved state, without WSL; exit code 1 if a conflict is frozen.
-  A conflict has one id everywhere: `conflicts --json`, `status.json` and `events.jsonl`.
+  side, count), from the saved state as a session would load it, without WSL; exit code
+  1 if a conflict is frozen. A conflict has one id everywhere: `conflicts --json`,
+  `status.json` and `events.jsonl`. A frozen conflict is kept through a round that cannot
+  read its path (too large, locked, unreadable in WSL) and decided again once it can.
 - `jumelle resolve <path> --keep alpha|beta`: resolves a frozen conflict in a round
   limited to that file; the other version goes to `.jumelle/conflicts/` first. Refused
-  (exit code 2) if either side changed the file since it was reported.
+  (exit code 2) if either side changed the file since it was reported; through the
+  daemon, exit code 1 when no answer came in time.
 - `jumelle approve <lot-id>`: applies the deletions the mass-deletion guard held, only
   where both sides still hold what they held; an id that is not the waiting lot is
-  refused (exit code 2). Held deletions now say which lot to approve, and the report's
-  JSON has `held_lot`.
+  refused (exit code 2), and so is a lot that deletes on a side the session's mode does
+  not write (the lot keeps waiting under its id). Held deletions say which lot to
+  approve, and the report's JSON has `held_lot`. Lot ids are never reused. `resolve` and
+  `approve` update `status.json`.
 - New files in the state folder: `<pair>.decisions` (held lot and frozen conflicts) and
-  `<pair>.conflicts.jsonl` (one line per conflict decided by a policy, with the rule).
-- Fuzz target `decisions_decode`.
+  `<pair>.conflicts.jsonl` (one line per conflict decided by a policy, with the rule;
+  rotated above 4 MiB, `<pair>.conflicts.1.jsonl` to `.3` kept).
+- `--json` reports list `queued`; round causes `mode`, `flush`, `checkpoint`, `pull-now`,
+  `resolve`, `approve`, `final-flush`; event `mode-changed`.
+- Fuzz targets `decisions_decode`, `journal_decode` (the journal of the agreed state,
+  replayed and recovered) and `ipc_decode` (the daemon's named-pipe frames).
 
 ### Fixed
 
-- `jumelle resolve` and `jumelle approve` now update `status.json`: the conflict or held
-  lot no longer stays listed until the next round.
-- `jumelle daemon start` no longer keeps its caller's output pipe open while the daemon
-  runs.
-- A frozen conflict is no longer forgotten by a round that could not read its path (a
-  file too large, locked, or reported unreadable by the peer); it is decided again once
-  the path can be read.
-- `jumelle conflicts` lists what a session would load: after a damaged snapshot or an
-  interrupted `--reset-state`, nothing held or frozen (as a session sees it).
-- Held lot ids issued without a state folder no longer restart below an id issued before
-  the folder was dropped.
-- `<pair>.conflicts.jsonl` is written in time linear in the number of conflicts (it was
-  quadratic: tens of thousands of conflicts decided in one round took minutes), and is
-  rotated by size like `events.jsonl` (above 4 MiB, `<pair>.conflicts.1.jsonl` to `.3`
-  kept).
-- The snapshot and the decisions file of a pair are written through temporary files of
-  their own (`<key>.state.tmp-<pid>`, `<key>.decisions.tmp-<pid>`).
-- `jumelle doctor` and IPC messages no longer contain a run of spaces left by a broken
-  line continuation.
-- `jumelle pull-now` (or `checkpoint`) in a session whose mode is narrower than the
-  trigger's round is followed by a full round in the mode, so changes noticed meanwhile
-  no longer wait for the next event.
-- A `status.json` whose heartbeat stopped (its writer died; its pid may belong to another
-  program now) no longer makes the daemon leave a pair alone as owned by another process.
-- A command the daemon could not start before its caller stopped waiting is dropped
-  (answered as timed out) instead of running later; timed-out requests no longer pile up.
-- After `jumelle run --take-over`, the daemon waits until the foreground run owns the
-  pair and then until it ends (at most 2 minutes if it never takes the pair), instead of
-  trying again after 10 s and taking the pair from a run whose WSL was still starting.
-  A take-over racing `session remove` no longer leaves the removed session hosted, and a
-  session name is never hosted twice.
-- Exit codes match docs/daemon-ipc.md: a final round that failed exits 2 (a peer that
-  could not be reached still exits 1); `daemon stop` and `session remove` exit with the
-  worst final flush (2 if one failed), a session that ran no final flush counting as 1;
-  `jumelle resolve` through the daemon exits 1 when no answer came in time (it exited 0).
-- `jumelle approve` is refused while the session's mode does not write a side the lot
-  deletes on (it applied none of those deletions and looked like success), and a round
-  in such a mode keeps the lot under its id while it only queues those deletions.
-- `jumelle repair` runs in the pair's mode (refused while `paused`), and the deletions it
-  holds stay held by later syncs, whatever their mass-deletion limit, until approved (a
-  normal sync applied those under the limit unasked).
-- `jumelle run NAME` reports a damaged session registry instead of taking NAME for a
-  folder.
-- Without a daemon, the `--timeout` of `pull-now`, `flush` and `checkpoint` counts from
-  the moment WSL and the peer are up (starting them is bounded at 2 minutes on its own).
-
-- Lot ids (journal sequence numbers) are never reused, even after a damaged journal record,
-  a gap or an interrupted first sync; numbers above 2^62 read as damage instead of
-  risking an overflow.
-- The journal names the snapshot it follows (by its checksum): a journal left behind by
-  a downgrade to 0.3 and an upgrade is no longer replayed on the snapshot 0.3 rewrote. The
-  state files of earlier unreleased builds are still read, then rewritten.
-- Rounds left open by a crash stay open through compactions until a full round recovers
-  them; a full round that could not read a path keeps open the rounds that changed it,
-  instead of closing them unrecovered.
-- Copies to Windows are journaled at least every 100 ms as well as every 512 files, so a
-  crash during a slow copy loses less progress (no extra flush, no per-file cost).
-- A session moved to another state folder refuses a state written by a newer Jumelle
-  instead of overwriting it.
-- The journal refuses to write a record numbered past 2^62 instead of writing one that
-  would read back as damage.
-- The intent records `mass_approved` only when deletions past the threshold were applied
-  because of an approval, not whenever `--allow-mass-delete` was given.
+- `jumelle doctor` no longer prints a run of spaces in the middle of its peer-version
+  messages (a broken line continuation in 0.3.0).
 
 ### Security
 
@@ -161,38 +155,41 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 
 ### Changed
 
+- **BREAKING** (see "Upgrading from 0.3"): sides are written `"windows"` and `"wsl"` in
+  every JSON output (`status.json`, `events.jsonl`, `--json` reports, `conflicts --json`),
+  as `conflicts.jsonl` and `restore --json` already did; Jumelle still reads the earlier
+  `"Windows"`/`"Wsl"`. `conflicts --json` and `sync --json` escape control and
+  bidirectional characters as `status.json` does.
 - `jumelle watch` is now `jumelle run` under its old name: Ctrl+C runs a final flush before
   it exits (a second Ctrl+C stops at once), and its exit code says whether the pair
   converged.
-- Sides are written `"windows"` and `"wsl"` in every JSON output (`status.json`,
-  `events.jsonl`, `--json` reports, `conflicts --json`), as `conflicts.jsonl` and
-  `restore --json` already did; the earlier `"Windows"`/`"Wsl"` are still read.
-  `conflicts --json` and `sync --json` escape control and bidirectional characters as
-  `status.json` does.
 - `wsl.exe` (the peer) runs in a hidden console of its own: Ctrl+C reaches only Jumelle,
   which can still flush over it, and no console window opens for a background session.
 - `direction` in `jumelle.toml` is now the older name of `mode`; setting both is an error.
-
 - The agreed state is now a snapshot plus a journal (ADR 0016): `<pair>.state` (format 3)
-  and a new `<pair>.journal` (format 2) in the state folder. Each sync writes and flushes an intent
-  before it changes either side, records changes as they land and ends with a commit, so
-  a sync killed part-way (or after a power cut) is recovered by the next one, which
-  re-checks both folders instead of forgetting what was done: changes made after the
-  interruption are no longer mistaken for conflicts. A round that changes nothing no
-  longer rewrites the state, and a round that changes a few files writes a few records
-  instead of the whole state.
-- The 0.3 state is migrated automatically: it is read as it is and rewritten in format 3
-  at the first write; no `--reset-state` needed. Going back to 0.3 afterwards makes
-  the next 0.3 sync a first sync (nothing deleted).
+  and a new `<pair>.journal` (format 2) in the state folder. Each sync writes and flushes
+  an intent before it changes either side, records changes as they land (copies to
+  Windows at least every 100 ms and every 512 files) and ends with a commit, so a sync
+  killed part-way (or after a power cut) is recovered by the next one, which re-checks
+  both folders instead of forgetting what was done: changes made after the interruption
+  are no longer mistaken for conflicts. Rounds left open by a crash stay open until a full
+  round recovers them. A round that changes nothing no longer rewrites the state, and a
+  round that changes a few files writes a few records instead of the whole state. The
+  snapshot and the decisions file are written through temporary files of their own.
+- The 0.3 state is migrated automatically (see "Upgrading from 0.3").
 - A state written by a newer Jumelle is refused with an error (exit code 2) naming the
   file, instead of being read as "no state"; `--reset-state` starts over.
 - If the intent cannot be written (disk full, permissions), the sync stops before
   changing anything (exit code 2).
+- The shipped crates share one version (`[workspace.package]`) and are not published:
+  Jumelle is a command-line tool, with no Rust API kept stable between releases.
 - Dependencies: cap-std and cap-fs-ext 4.0.3 (the confinement layer: no change in how paths
   are resolved or links refused), getrandom 0.4, windows-sys 0.101. MSRV stays 1.88.
 - CI actions: checkout 7, upload-artifact 7, download-artifact 8, action-gh-release 3.
-- A nightly job runs the real Windows ↔ WSL suite on a hosted Windows runner, without its two
-  heavy cases (`.github/workflows/wsl.yml`).
+  The release workflow checks the tag against the versions of both `jumelle-cli` and
+  `jumelle`.
+- A nightly job runs the real Windows ↔ WSL suite on a hosted Windows runner, without its
+  two heavy cases (`.github/workflows/wsl.yml`).
 
 ## [0.3.0] - 2026-12-18
 
@@ -419,7 +416,7 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
 - The hash cache lives in memory: each `jumelle sync` re-hashes both trees. A no-op
   check of 100 000 files took 3 s to 66 s in our runs, depending on whether Defender had
   already scanned the files. `jumelle watch` keeps the cache between passes. (The Windows
-  cache is kept between runs since Unreleased.)
+  cache is kept between runs since 0.3.0.)
 
 ## [0.1.0]
 
