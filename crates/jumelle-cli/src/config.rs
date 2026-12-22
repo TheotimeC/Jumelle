@@ -1217,7 +1217,9 @@ pub(crate) mod tests {
         let mut sessions = crate::registry::Registry::default();
         sessions.add("other", other).unwrap();
         sessions.save(&registry).unwrap();
-        let e = resolved(&plain).err().expect("refused");
+        let Err(e) = resolved(&plain) else {
+            panic!("refused")
+        };
         assert!(e.to_string().contains("other"), "{e}");
     }
 

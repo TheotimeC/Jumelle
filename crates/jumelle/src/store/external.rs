@@ -740,9 +740,9 @@ mod tests {
         let shown = Path::new(r"X:\stores");
         for names in [vec![], vec!["stores".to_owned()]] {
             let start = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
-            let e = walk(start, PathBuf::from(r"X:\"), &names, Some(binding), shown)
-                .err()
-                .expect("refused");
+            let Err(e) = walk(start, PathBuf::from(r"X:\"), &names, Some(binding), shown) else {
+                panic!("refused");
+            };
             assert!(
                 e.to_string().contains("inside the synced Windows folder"),
                 "{e}"
