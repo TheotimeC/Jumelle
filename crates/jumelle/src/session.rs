@@ -330,7 +330,7 @@ impl Session {
         if self.options.direction == crate::Direction::Neither {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "the session is paused: nothing is applied, so no deletion can be approved (choose another mode first)",
+                "the session is paused: nothing is applied, so no held change can be approved (choose another mode first)",
             ));
         }
         let held = (self.decisions.waiting_lot(lot).cloned())
