@@ -147,8 +147,6 @@ impl Session {
         pair: Option<(&str, &str)>,
     ) -> io::Result<Self> {
         let (root, state_key) = folder_key(local_root, pair)?;
-        // A one-round `--allow-mass-delete` lasts 10 minutes from the first connection.
-        options.mass_connection_opened(Instant::now());
         let tree = Tree::open(&root)?;
         let cache_file = options
             .hash_cache_dir

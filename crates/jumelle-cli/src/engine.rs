@@ -104,8 +104,8 @@ pub fn run_with(
     // forget what the rounds since then agreed on, but attempts that failed before (WSL
     // still starting) opened nothing. Both share one lock slot, so a reconnection keeps
     // the pair locked (ADR 0011). `--allow-mass-delete` covers the first full round that
-    // completes, in whichever connection, within 10 minutes of the first one (ADR 0021):
-    // every connection's options share it.
+    // completes, in whichever connection, if within 10 minutes of now (ADR 0021): every
+    // connection's options share it.
     let base = r.options.clone().keep_pair_lock().allow_mass_delete_once();
     let reset = base.clone();
     let later = base.reset_state(false);
