@@ -1077,7 +1077,9 @@ exceeds the average rather than stall later rounds. The controller paces
 every copy for both sides. The peer receives its limits in `JUMELLE_PEER_LIMITS` (through
 `WSLENV`, no protocol change), acknowledges them on stderr, and paces its scan and
 hashing within a sleep budget of 30 s per round (a 0.3.0 peer ignores them: one warning).
-A sleeping copy keeps no cached folder handle: before a sleep, about once a second,
+No round keeps a cached folder handle while it waits for the peer (its scan, the end of its
+copies) or flushes the intent: Windows refuses to rename or delete an open folder.
+A sleeping copy keeps no cached folder handle either: before a sleep, about once a second,
 the round's cached Windows handles are dropped and every later use
 resolves its folder again (no-follow walk, spelling check), so only the folders of files
 open for a copy (and those a running scan holds) stay locked against renaming.

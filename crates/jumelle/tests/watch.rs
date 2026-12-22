@@ -5,6 +5,7 @@
 use jumelle::{Session, StopToken, SyncOptions, WatchEvent, WatchMode, WatchOptions, serve, watch};
 use std::{
     fs, io,
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -116,6 +117,25 @@ fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Deletes a folder like a user would. On Windows CI the "WSL" folder is on NTFS too,
+/// where a round reading a folder makes its deletion fail for a moment. A real one is on
+/// ext4, where an open folder can be deleted.
+fn remove_folder(path: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::remove_dir_all(path) {
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5 | 32 | 145))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[test]
 fn watch_propagates_edits_deletions_and_folder_deletions() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -174,7 +194,7 @@ fn watch_propagates_edits_deletions_and_folder_deletions() -> io::Result<()> {
                 !remote.join("notes.txt").exists()
             });
             // A folder deleted in WSL disappears from Windows, content and all.
-            fs::remove_dir_all(remote.join("project"))?;
+            remove_folder(&remote.join("project"))?;
             eventually("the folder deletion on Windows", || {
                 !local.join("project").exists()
             });
