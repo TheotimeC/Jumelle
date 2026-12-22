@@ -203,11 +203,14 @@ fn known(registry: &Registry) -> Vec<Known> {
 enum Source {
     /// A registered session syncs this folder already.
     Session(String, PathBuf),
-    /// Not registered, but this config is for this folder: the project's own
-    /// `jumelle.toml`, or the one an earlier `up` wrote.
+    /// Not registered, but this config, which an earlier `up` wrote, is for this folder.
     File(String, PathBuf),
     /// A new session, and the config to write.
     New(String, PathBuf),
+    /// The same, for a project with a `jumelle.toml` of its own (last): the config to
+    /// write is a copy of it. The project's file can change with any `git pull`, so it is
+    /// never what the daemon reads.
+    Own(String, PathBuf, PathBuf),
 }
 
 /// A session name from a folder name: the characters a name allows, others as `-`.
@@ -289,21 +292,21 @@ fn source(
         return Err(registry::RegistryError::Exists(name.to_owned()).into());
     }
     let base = name.map_or_else(|| name_of(root), str::to_owned);
-    let mut names = std::iter::once(base.clone())
+    let names = std::iter::once(base.clone())
         .chain((2..100).map(|n| format!("{base}-{n}")))
         .take(if name.is_some() { 1 } else { 99 });
     let own = root.join(config::CONFIG_FILE);
-    if own.is_file() {
-        let name = names.find(|n| !taken(n)).unwrap_or(base);
-        return Ok(Source::File(name, own));
-    }
     for name in names {
         if taken(&name) {
             continue;
         }
         let file = dir.join(format!("{name}.toml"));
         if !file.exists() {
-            return Ok(Source::New(name, file));
+            return Ok(if own.is_file() {
+                Source::Own(name, file, own)
+            } else {
+                Source::New(name, file)
+            });
         }
         // Left by `jumelle down`: used again for its folder, never overwritten.
         if resolve_file(&file).is_ok_and(|r| place(root, &r.pair.windows_root) == Place::Same) {
@@ -342,20 +345,50 @@ fn differs(args: &UpArgs, r: &Resolved) -> Option<&'static str> {
     (!args.ignore.is_empty()).then_some("--ignore")
 }
 
-/// What to run to accept a `jumelle.toml` found in the project, unless the flags already
-/// say the same as it does. It may have come with a downloaded project: its author would
-/// choose which WSL folder is copied into it (`~/.ssh`) and the program started there.
-fn unconfirmed(args: &UpArgs, r: &Resolved) -> Option<String> {
-    let own_peer = r.pair.peer != config::DEFAULT_PEER;
-    if args.wsl.is_some() && (args.peer.is_some() || !own_peer) {
-        return None;
+/// Refuses a `jumelle.toml` found in the project until the flags say the same as it does.
+/// It may have come with a downloaded project: its author would choose which WSL folder is
+/// copied into it (`~/.ssh`), and where, and which program is started there. The flags'
+/// values are compared by [`differs`].
+fn check_confirmed(args: &UpArgs, r: &Resolved) -> io::Result<()> {
+    let p = &r.pair;
+    let asks = [
+        ("--wsl", &p.linux_root, args.wsl.is_some()),
+        (
+            "--distro",
+            &p.distribution,
+            args.distro.is_some() || p.distribution.is_empty(),
+        ),
+        (
+            "--peer",
+            &p.peer,
+            args.peer.is_some() || p.peer == config::DEFAULT_PEER,
+        ),
+    ];
+    if asks.iter().all(|(_, _, confirmed)| *confirmed) {
+        return Ok(());
     }
-    let quoted = |s: &str| format!("'{}'", printable(s));
-    let mut run = format!("jumelle up --wsl {}", quoted(&r.pair.linux_root));
-    if own_peer {
-        run += &format!(" --peer {}", quoted(&r.pair.peer));
+    let mut run = "jumelle up".to_owned();
+    for (flag, value, _) in asks {
+        let implied = value.is_empty() || (flag == "--peer" && value == config::DEFAULT_PEER);
+        if implied {
+            continue;
+        }
+        if !config::pasteable(value) {
+            return Err(invalid(format!(
+                "this folder has its own {}, and its value for {flag} has characters `jumelle \
+                 up` does not accept from a project: {:?}. Edit or remove that file",
+                config::CONFIG_FILE,
+                printable(value)
+            )));
+        }
+        run += &format!(" {flag} '{value}'");
     }
-    Some(run)
+    Err(invalid(format!(
+        "this folder has its own {}, which may have come with the project. It would sync the \
+         folder with {} in WSL. If you trust it, say so: {run}",
+        config::CONFIG_FILE,
+        printable(&p.linux_root),
+    )))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -549,12 +582,16 @@ fn check_look(look: &Look, linux: &str, chosen: bool, known: &[Known]) -> io::Re
     }
     if look.found == Found::Used && !chosen {
         return Err(invalid(format!(
-            "{} exists in {} and is not empty. If it is this project, say so: --wsl '{}' (files \
+            "{} exists in {} and is not empty. If it is this project, say so: --wsl {} (files \
              on one side only are copied to the other, different ones are reported, nothing is \
              deleted). Otherwise choose another folder with --wsl",
             printable(linux),
             printable(&look.distro),
-            printable(linux)
+            if config::pasteable(linux) {
+                format!("'{linux}'")
+            } else {
+                "and its path".to_owned()
+            }
         )));
     }
     Ok(())
@@ -742,9 +779,10 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
     let source = source(&root, args.name.as_deref(), &registry, &known, &dir)?;
 
     // The pair: from its config, or chosen here.
+    let mut accepted = None;
     let peer_asked = args.peer.as_deref().unwrap_or(config::DEFAULT_PEER);
     let (linux, distro, peer) = match &source {
-        Source::Session(_, file) | Source::File(_, file) => {
+        Source::Session(_, file) | Source::File(_, file) | Source::Own(_, _, file) => {
             let r = resolve_file(file)?;
             if place(&root, &r.pair.windows_root) != Place::Same {
                 return Err(invalid(format!(
@@ -760,16 +798,14 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
                     shown(file)
                 )));
             }
-            if matches!(source, Source::File(..))
-                && *file == root.join(config::CONFIG_FILE)
-                && let Some(run) = unconfirmed(args, &r)
-            {
-                return Err(invalid(format!(
-                    "this folder has its own {}, which syncs it with {} in WSL. If you trust it \
-                     (it may have come with the project), say so: {run}",
+            if matches!(source, Source::Own(..)) {
+                check_confirmed(args, &r)?;
+                accepted = Some(format!(
+                    "# Copied by `jumelle up` from the project's own {}, which is not read any \
+                     more.\n# Edit this file, then run `jumelle up` again in the folder.\n\n{}",
                     config::CONFIG_FILE,
-                    printable(&r.pair.linux_root),
-                )));
+                    config::text_for_copy(file, &r)?
+                ));
             }
             (r.pair.linux_root, r.pair.distribution, r.pair.peer)
         }
@@ -785,7 +821,7 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
             (linux, distro, peer_asked.to_owned())
         }
     };
-    let is_new = matches!(source, Source::New(..));
+    let is_new = matches!(source, Source::New(..) | Source::Own(..));
     let others: &[Known] = match source {
         Source::Session(..) => &[],
         _ => &known,
@@ -809,11 +845,15 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
         say(&done);
     }
     let (name, file) = match &source {
-        Source::Session(name, file) | Source::File(name, file) | Source::New(name, file) => {
-            (name.clone(), file.clone())
-        }
+        Source::Session(name, file)
+        | Source::File(name, file)
+        | Source::New(name, file)
+        | Source::Own(name, file, _) => (name.clone(), file.clone()),
     };
-    if is_new {
+    if let Some(text) = accepted {
+        std::fs::create_dir_all(&dir)?;
+        registry::write_atomic(&file, text.as_bytes())?;
+    } else if is_new {
         let mut store = store_for(&root, config::home_dir().as_deref());
         if let Some(text) = &store {
             let pair = FolderPair {
@@ -1141,12 +1181,29 @@ mod tests {
         std::fs::write(&file, "windows = [").unwrap();
         assert_eq!(source(&app, None, &registry, &[], &dir).unwrap(), next);
         assert!(source(&app, Some("app"), &registry, &[], &dir).is_err());
-        // The project's own jumelle.toml comes first.
+        // The project's own jumelle.toml is copied, once.
         let own = app.join("jumelle.toml");
-        write(&own, &app);
+        std::fs::write(
+            &own,
+            "windows = '.'\nlinux = '~/app'\nstore-dir = '../kept'\nmode = 'push-only'\n\
+             [watch]\ndebounce = '1s'\n",
+        )
+        .unwrap();
+        let copy = dir.join("app-2.toml");
         assert_eq!(
             source(&app, None, &registry, &[], &dir).unwrap(),
-            Source::File("app".into(), own)
+            Source::Own("app-2".into(), copy.clone(), own.clone())
+        );
+        let r = resolve_file(&own).unwrap();
+        std::fs::write(&copy, config::text_for_copy(&own, &r).unwrap()).unwrap();
+        let c = resolve_file(&copy).unwrap();
+        assert_eq!(place(&c.pair.windows_root, &app), Place::Same);
+        assert_eq!((c.mode, &c.store_dir), (Mode::PushOnly, &r.store_dir));
+        assert_eq!(c.watch.debounce, Duration::from_secs(1));
+        std::fs::write(&own, "windows = '.'\nlinux = '~/.ssh'\n").unwrap();
+        assert_eq!(
+            source(&app, None, &registry, &[], &dir).unwrap(),
+            Source::File("app-2".into(), copy)
         );
     }
 
@@ -1188,19 +1245,32 @@ mod tests {
         args.wsl = Some("~/other".into());
         assert_eq!(differs(&args, &r), Some("--wsl"));
 
-        // Settings that came with the project need the WSL folder, and a peer of its own,
-        // to be named.
+        // Settings that came with the project: all that says where and what must be named.
         let mut r = resolve_file(&file).unwrap();
-        let mut args = UpArgs::default();
-        let run = unconfirmed(&args, &r);
-        assert_eq!(run.as_deref(), Some("jumelle up --wsl '~/my app'"));
-        args.wsl = Some("~/my app".into());
-        assert_eq!(unconfirmed(&args, &r), None);
         r.pair.peer = "~/my app/run-me".into();
-        let run = unconfirmed(&args, &r).unwrap();
-        assert!(run.ends_with("--peer '~/my app/run-me'"), "{run}");
+        let refused = |args: &UpArgs, r: &Resolved| check_confirmed(args, r).unwrap_err();
+        let mut args = UpArgs::default();
+        let all = "jumelle up --wsl '~/my app' --distro 'Ubuntu-24.04' --peer '~/my app/run-me'";
+        assert!(refused(&args, &r).to_string().ends_with(all));
+        args.wsl = Some("~/my app".into());
+        assert!(refused(&args, &r).to_string().ends_with(all));
+        args.distro = Some("Ubuntu-24.04".into());
+        assert!(refused(&args, &r).to_string().ends_with(all));
         args.peer = Some(r.pair.peer.clone());
-        assert_eq!(unconfirmed(&args, &r), None);
+        assert!(check_confirmed(&args, &r).is_ok());
+        // Never a command to paste that would run another one.
+        args.wsl = None;
+        for bad in [
+            "~/a'; calc; '",
+            "~/a\u{2019}; calc",
+            "~/a & calc",
+            "~/$(calc)",
+            "~/a\nb",
+        ] {
+            r.pair.linux_root = bad.into();
+            let e = refused(&args, &r).to_string();
+            assert!(!e.contains("jumelle up --wsl"), "{e}");
+        }
 
         // Every line offered as a comment is valid once uncommented.
         let text = std::fs::read_to_string(&file).unwrap();

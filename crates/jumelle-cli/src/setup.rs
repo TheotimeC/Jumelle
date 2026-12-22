@@ -112,13 +112,8 @@ pub(crate) fn ensure_peer(distro: &str, peer: &str) -> io::Result<Option<String>
             io::ErrorKind::AlreadyExists,
             format!(
                 "{} exists in WSL and does not answer as a jumelle-peer: it was not replaced. If \
-                 it is a damaged peer, run `jumelle install-peer{} --to '{}'`",
-                printable(peer),
-                if distro.is_empty() {
-                    String::new()
-                } else {
-                    format!(" --distro {}", printable(distro))
-                },
+                 it is a damaged peer, install it again with `jumelle install-peer` (--to, \
+                 --distro)",
                 printable(peer)
             ),
         ));

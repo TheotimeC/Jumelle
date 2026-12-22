@@ -300,6 +300,25 @@ fn up_edits_down_against_real_wsl() {
     let out = env.run_in(&second, &args).expect(2);
     assert!(out.stderr.contains("overlaps"), "{}", out.stderr);
 
+    // A project's own settings, once accepted, are followed as they were then.
+    let own = second.join("jumelle.toml");
+    let theirs = format!("{base}/second");
+    let text = |linux: &str| {
+        format!("windows = '.'\nlinux = '{linux}'\ndistro = '{distro}'\npeer = '{peer}'\n")
+    };
+    std::fs::write(&own, text(&theirs)).unwrap();
+    let accept = [
+        "up", "--wsl", &theirs, "--distro", &distro, "--peer", &peer, "--json",
+    ];
+    env.run_in(&second, &["up"]).expect(2);
+    let v = env.run_in(&second, &accept).expect(0).json();
+    let copy = env.sessions().join("second.toml");
+    assert_eq!(Path::new(v["config"].as_str().unwrap()), copy);
+    std::fs::write(&own, text("~/.ssh")).unwrap();
+    let v = env.run_in(&second, &["up", "--json"]).expect(0).json();
+    assert_eq!(v["linux"].as_str(), Some(theirs.as_str()));
+    env.run_in(&second, &["down"]).expect(0);
+
     // Edited settings apply with a second `up`, which is otherwise a no-op.
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text.replace("\"two-way\"", "\"pull-only\"")).unwrap();

@@ -422,6 +422,38 @@ fn load(path: &Path) -> io::Result<Config> {
     })
 }
 
+/// Whether `value`, between single quotes, is one plain argument in a command shown for
+/// the user to paste, in PowerShell and in cmd: a quote or an `&` from a downloaded
+/// project would end the argument and start a command of its own.
+pub(crate) fn pasteable(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c.is_alphanumeric() || " ._-/~+@".contains(c))
+}
+
+/// The text of the config at `path` for a copy of it elsewhere: `r`, what it resolves to,
+/// gives the paths that were relative to the file, and the pair as it was checked, should
+/// the file have changed since.
+pub(crate) fn text_for_copy(path: &Path, r: &Resolved) -> io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    let mut table: toml::Table =
+        toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let store = r.store_dir.as_ref().map(|s| s.display().to_string());
+    for (key, value) in [
+        ("windows", Some(r.pair.windows_root.display().to_string())),
+        ("linux", Some(r.pair.linux_root.clone())),
+        ("distro", Some(r.pair.distribution.clone())),
+        ("peer", Some(r.pair.peer.clone())),
+        ("store-dir", store),
+    ] {
+        match value.filter(|v| !v.is_empty()) {
+            Some(v) => table.insert(key.into(), v.into()),
+            None => table.remove(key),
+        };
+    }
+    toml::to_string(&table).map_err(io::Error::other)
+}
+
 pub fn resolve(args: &SyncArgs) -> io::Result<Resolved> {
     resolve_with(args, true)
 }

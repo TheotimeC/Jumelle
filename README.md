@@ -319,10 +319,9 @@ places:
 
 - **With `jumelle up`**: `%LOCALAPPDATA%\jumelle\sessions\<name>.toml`, applied by the next
   `jumelle up` ([what people change most](#change-the-settings)). If the project has its own
-  `jumelle.toml`, `up` uses that one, once you confirm the WSL folder it names (it prints
-  the command). Read such a file first when the project is not yours: it chooses which WSL
-  folder is copied into the project and which program is started there, now and whenever
-  it changes.
+  `jumelle.toml`, `up` asks you to confirm the WSL folder it names (it prints the command),
+  then works from a copy in that place: later changes of the project's file are not
+  followed. Read such a file first when the project is not yours.
 - **By hand** (`sync`, `watch`, `run`...): `jumelle.toml` in the current folder, or
   `--config FILE`; `jumelle init` writes a commented one. Command-line flags win. Relative
   paths are relative to the file.
