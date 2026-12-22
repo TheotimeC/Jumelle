@@ -661,6 +661,11 @@ impl Session {
         if let Some(p) = &prefix {
             parse(p)?;
         }
+        if side != Some(Side::Wsl) {
+            // Kept versions left in a store this run no longer uses: say where, as a
+            // round does (nothing was sent, the session stays usable).
+            self.check_store_record()?;
+        }
         self.guarded(|s| {
             let limit = s.options.max_entries;
             let mut all = Vec::new();
@@ -732,6 +737,9 @@ impl Session {
         parse(&to)?;
         if store::parse_batch_name(&id.batch).is_none() {
             return Err(invalid(format!("{:?} is not a batch name", id.batch)));
+        }
+        if side == Side::Windows {
+            self.check_store_record()?;
         }
         self.guarded(|s| {
             let reply = match side {
@@ -1312,8 +1320,8 @@ impl Session {
             return Ok(());
         }
         let old = External::new(recorded.clone(), &self.state_key);
-        if !old.folder().is_dir() {
-            // Moved or deleted since: nothing to point at.
+        if !external::holds_anything(&old.folder()) {
+            // Moved or deleted since, or emptied (its content moved): nothing to point at.
             return Ok(());
         }
         let folder = old.folder();
@@ -1323,9 +1331,9 @@ impl Session {
                 None => format!(
                     "the tree identity and kept versions of the Windows folder are in {} \
                      (store-dir was {}), but store-dir is not set now. Set store-dir back, or \
-                     move the content of {} into {}, or run again with --reset-state (a first \
-                     sync, which deletes nothing; the kept versions stay in {}). Nothing was \
-                     changed",
+                     move the folder {} itself to {} (a rename, on the same drive), or run \
+                     again with --reset-state (a first sync, which deletes nothing; the kept \
+                     versions stay in {}). Nothing was changed",
                     folder.display(),
                     recorded.display(),
                     folder.display(),
@@ -2036,9 +2044,22 @@ fn write_store_record(file: &Path, base: Option<&Path>) -> io::Result<()> {
     }
 }
 
-/// Two spellings of one absolute folder: equal ignoring ASCII case (Windows paths).
+/// Two spellings of one absolute folder (Windows paths): the same real path when both
+/// exist (8.3 names, `\\?\`, letter case and trailing separators resolved), otherwise
+/// the same text once `\\?\` and trailing separators are dropped, ignoring case.
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return plain_path(&a) == plain_path(&b);
+    }
+    plain_path(a) == plain_path(b)
+}
+
+/// `path` as comparable text: no `\\?\` prefix, `\` separators, no trailing one,
+/// lower case.
+fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.trim_end_matches('\\').to_lowercase()
 }
 
 /// What waits for the user on a folder pair, read from its saved state without connecting

@@ -318,6 +318,16 @@ fn is_empty_shell(dir: &Dir) -> io::Result<bool> {
     Ok(true)
 }
 
+/// True if the store folder at `path` exists and holds something worth keeping (see
+/// [`is_empty_shell`]): what a run with another `store-dir` must not lose sight of. A
+/// folder that exists but cannot be read counts as holding something.
+pub(crate) fn holds_anything(path: &Path) -> bool {
+    match Dir::open_ambient_dir(path, ambient_authority()) {
+        Ok(dir) => !is_empty_shell(&dir).unwrap_or(false),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 /// The legacy `<root>\.jumelle`, if there is one worth keeping.
 fn legacy(tree: &Tree) -> io::Result<Option<Dir>> {
     match open_dir_checked(tree.root(), META_DIR) {

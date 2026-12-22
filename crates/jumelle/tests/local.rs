@@ -2871,6 +2871,16 @@ mod external_store {
             out
         }
 
+        /// The restore ID of the one version kept in the store's trash.
+        fn kept_id(&self) -> String {
+            let trash = self.store().join("trash");
+            let batches = names(&trash);
+            assert_eq!(batches.len(), 1, "{batches:?}");
+            let files = listing(&trash.join(&batches[0]));
+            assert_eq!(files.len(), 1, "{files:?}");
+            format!("trash/{}/{}", batches[0], files[0])
+        }
+
         fn error(&self, options: SyncOptions) -> String {
             match self.p.connect(options).and_then(|mut c| c.sync()) {
                 Ok(r) => panic!("the sync should have been refused: {r:?}"),
@@ -3060,6 +3070,135 @@ mod external_store {
         assert!(p.path(Side::Windows, ".jumelle/id").is_file());
         // From then on the folder store is the one (the record is gone).
         assert!(p.sync(x.in_root())?.is_converged());
+        Ok(())
+    }
+
+    /// A pair switched on with a kept version in its store; returns the store.
+    fn switched_on(x: &Ext) -> io::Result<PathBuf> {
+        let p = &x.p;
+        p.write(Side::Windows, "a", b"a1");
+        p.write(Side::Windows, "b", b"b1");
+        x.sync()?;
+        fs::remove_file(p.path(Side::Wsl, "a"))?;
+        x.sync()?;
+        assert_eq!(x.kept("trash").len(), 1);
+        Ok(x.store())
+    }
+
+    /// The step the refusal of a switched-off store-dir names, followed literally.
+    #[test]
+    fn switching_off_as_told_brings_the_store_back_into_the_folder() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        let store = switched_on(&x)?;
+        let id = fs::read(store.join("id"))?;
+        let text = x.error(x.in_root());
+        let meta = p.local.join(".jumelle");
+        let step = format!(
+            "move the folder {} itself to {}",
+            store.display(),
+            meta.display()
+        );
+        assert!(text.contains(&step), "{text}");
+        user_rename(&store, &meta)?;
+        let r = p.sync(x.in_root())?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert_eq!(fs::read(meta.join("id"))?, id);
+        assert_eq!(kept(p, Side::Windows, "trash").len(), 1);
+        fs::remove_file(p.path(Side::Wsl, "b"))?;
+        assert_eq!(p.sync(x.in_root())?.deleted_windows, 1);
+        Ok(())
+    }
+
+    /// Moving the content instead and leaving the emptied store folder works too: an
+    /// empty folder holds nothing to lose sight of.
+    #[test]
+    fn an_emptied_old_store_folder_counts_as_moved() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        let store = switched_on(&x)?;
+        let meta = p.local.join(".jumelle");
+        fs::create_dir(&meta)?;
+        for name in names(&store) {
+            user_rename(store.join(&name), meta.join(&name))?;
+        }
+        let r = p.sync(x.in_root())?;
+        assert!(r.is_converged() && r.deleted.is_empty(), "{r:?}");
+        assert_eq!(kept(p, Side::Windows, "trash").len(), 1);
+        Ok(())
+    }
+
+    /// Other spellings of the same store-dir are no change.
+    #[test]
+    fn another_spelling_of_the_same_store_dir_is_no_change() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        switched_on(&x)?;
+        let shown = x.stores.display().to_string();
+        let mut spellings = vec![
+            format!("{shown}\\"),
+            shown.to_uppercase(),
+            format!(r"\\?\{shown}"),
+        ];
+        if let Some(short) = short_name(&x.stores) {
+            eprintln!("8.3 spelling: {short}");
+            spellings.push(short);
+        }
+        for spelling in spellings {
+            let r = p.sync(x.options().windows_store(Some(PathBuf::from(&spelling))));
+            let r = r.map_err(|e| io::Error::other(format!("{spelling}: {e}")))?;
+            assert!(r.is_converged(), "{spelling}: {r:?}");
+        }
+        assert_eq!(x.kept("trash").len(), 1);
+        Ok(())
+    }
+
+    /// The 8.3 name of `path`, if the volume gives one that differs.
+    fn short_name(path: &Path) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c for %I in (\"{}\") do @echo %~sI",
+                path.display()
+            ))
+            .output()
+            .ok()?;
+        let short = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        if short.contains('"') || !Path::new(&short).is_dir() {
+            return None;
+        }
+        (!short.is_empty() && !short.eq_ignore_ascii_case(&path.display().to_string()))
+            .then_some(short)
+    }
+
+    /// `restore` with store-dir switched off or changed says where the kept versions are,
+    /// as rounds do, instead of listing nothing.
+    #[test]
+    fn restore_with_the_store_switched_off_or_moved_names_the_store() -> io::Result<()> {
+        let x = Ext::new();
+        let p = &x.p;
+        let store = switched_on(&x)?;
+        let elsewhere = p._tmp.path().join("elsewhere");
+        for options in [
+            x.in_root(),
+            x.options().windows_store(Some(elsewhere.clone())),
+        ] {
+            let mut connected = p.connect(options)?;
+            let c = connected.session.as_mut().unwrap();
+            let e = c.preserved(None, None).unwrap_err().to_string();
+            assert!(e.contains(&store.display().to_string()), "{e}");
+            let e = c
+                .preserved(Some(Side::Windows), None)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&store.display().to_string()), "{e}");
+            // WSL's own versions do not depend on it.
+            c.preserved(Some(Side::Wsl), None)?;
+            let id = PreservedId::parse(&x.kept_id()).expect("an id");
+            let e = c.restore(Side::Windows, &id, Some("x")).unwrap_err();
+            assert!(e.to_string().contains(&store.display().to_string()), "{e}");
+        }
+        assert!(!p.path(Side::Windows, "x").exists());
         Ok(())
     }
 
