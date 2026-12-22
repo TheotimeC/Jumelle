@@ -186,7 +186,11 @@ versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `-
   there can start Windows programs as the user, outside every guard. It also warns while
   Windows drives are mounted there (by default `C:` at `/mnt/c`, writable). SPEC §9.1 and
   the README say to turn both off where an untrusted agent runs: `[interop]` and
-  `[automount]` in `/etc/wsl.conf`, and no Windows drive in `/etc/fstab`.
+  `[automount]` in `/etc/wsl.conf`, and no Windows drive in `/etc/fstab`. Since root can
+  mount a drive whatever `wsl.conf` says, it also warns when the default WSL user is root,
+  in the `sudo`, `wheel`, `admin` or `docker` group, or can write to Docker's socket
+  (root-equivalent, and able to reach the drives through Docker Desktop); its "no drive
+  mounted" line states that condition.
 - `read_events` skips lines over 1 MiB and reads at most 256 MiB of a file.
 - Dependency audit in CI: `cargo deny check` (`deny.toml`) fails on any RustSec
   vulnerability or unsound advisory, a yanked crate, a licence that is not compatible with

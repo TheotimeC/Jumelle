@@ -656,12 +656,20 @@ is not applied; it is reported and needs `jumelle approve <lot-id>`. Both direct
   When the Linux side is hostile, in that distribution's `/etc/wsl.conf` set `[interop]`
   `enabled=false` and `[automount]` `enabled=false`, mount no Windows drive from
   `/etc/fstab` (or set `[automount]` `mountFsTab=false`), then `wsl --terminate <distro>`;
-  keep the agent from root there (root can edit `wsl.conf` and mount), or run the agent in
-  a container with neither interop nor Windows mounts. `jumelle doctor` reads
-  `/etc/wsl.conf`, the `WSLInterop` registration, `/proc/mounts` and `/etc/fstab` inside
-  the distribution (system files only, nothing from the tree runs) and warns while interop
-  is on or a Windows drive is mounted (or comes back at the next start). The distribution
-  reports its own state, so the check is advice: an agent with root there can lie to it.
+  keep the agent from root there, or run the agent in a container with neither interop
+  nor Windows mounts. `wsl.conf` binds nobody who can become root: root can edit it, or
+  mount a drive with `drvfs` whatever it says. So can a member of `sudo`, `wheel` or
+  `admin`, and Docker's socket is root-equivalent (with Docker Desktop it can also mount
+  the Windows drives into a container): the agent's user must be none of these.
+  `jumelle doctor` reads `/etc/wsl.conf`, the `WSLInterop` registration, `/proc/mounts`,
+  `/etc/fstab`, the default user's `id` and whether it may write to
+  `/var/run/docker.sock` inside the distribution (system files and a permission test
+  only: nothing from the tree runs, no sudo, no mount). It warns while interop is on, a
+  Windows drive is mounted (or comes back at the next start), or that user is root, in
+  one of those groups or can use the socket; its "no drive mounted" line says that this
+  holds only for programs that cannot mount one. An agent running as another user is not
+  checked. The distribution reports its own state, so the check is advice: an agent with
+  root there can lie to it.
 
 ### 9.2 Alpha side (trusted tree, untrusted names coming from beta)
 

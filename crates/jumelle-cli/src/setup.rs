@@ -168,9 +168,11 @@ impl Checks {
 const PROBE_MARK: &str = "@@jumelle-probe@@";
 
 /// Reads, inside the distribution, `/etc/wsl.conf`, the first line of each `WSLInterop`
-/// registration (`enabled` or `disabled`), `/proc/mounts` and `/etc/fstab`, separated by
-/// [`PROBE_MARK`]. Only `cat` and `head` on system files: nothing from the synced tree runs.
-const SECURITY_PROBE: &str = r#"cat /etc/wsl.conf 2>/dev/null; echo; echo '@@jumelle-probe@@'; for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ -r "$f" ] && head -n 1 "$f"; done; echo '@@jumelle-probe@@'; cat /proc/mounts 2>/dev/null; echo '@@jumelle-probe@@'; cat /etc/fstab 2>/dev/null; true"#;
+/// registration (`enabled` or `disabled`), `/proc/mounts`, `/etc/fstab`, and the default
+/// user's id and groups and whether it may write to Docker's socket, separated by
+/// [`PROBE_MARK`]. Only `cat`, `head`, `id` and a permission test (`[ -w ]`, which writes
+/// nothing) on system files: nothing from the synced tree runs, no sudo, no mount.
+const SECURITY_PROBE: &str = r#"cat /etc/wsl.conf 2>/dev/null; echo; echo '@@jumelle-probe@@'; for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ -r "$f" ] && head -n 1 "$f"; done; echo '@@jumelle-probe@@'; cat /proc/mounts 2>/dev/null; echo '@@jumelle-probe@@'; cat /etc/fstab 2>/dev/null; echo '@@jumelle-probe@@'; echo "uid=$(id -u 2>/dev/null)"; echo "groups=$(id -Gn 2>/dev/null)"; for s in /var/run/docker.sock /run/docker.sock; do [ -w "$s" ] && echo "socket=$s"; done; true"#;
 
 /// What [`SECURITY_PROBE`] printed, split by file.
 struct Probe<'a> {
@@ -178,19 +180,57 @@ struct Probe<'a> {
     binfmt: &'a str,
     mounts: &'a str,
     fstab: &'a str,
+    user: &'a str,
 }
 
 impl<'a> Probe<'a> {
     fn split(out: &'a str) -> Probe<'a> {
-        let mut parts = out.splitn(4, PROBE_MARK);
+        let mut parts = out.splitn(5, PROBE_MARK);
         let mut next = || parts.next().unwrap_or("");
         Probe {
             wsl_conf: next(),
             binfmt: next(),
             mounts: next(),
             fstab: next(),
+            user: next(),
         }
     }
+}
+
+/// Groups whose members can become root (`sudo`, `wheel`, `admin`) or drive Docker
+/// (`docker`, root-equivalent).
+const PRIVILEGED_GROUPS: [&str; 4] = ["docker", "sudo", "wheel", "admin"];
+
+/// Why the distribution's default user can mount Windows drives whatever `/etc/wsl.conf`
+/// says (as root, through `drvfs`) or reach them through Docker Desktop; empty when it
+/// cannot. `None` when the probe did not say (advice, like [`interop`]: root in the
+/// distribution can lie).
+fn privileges(probe: &Probe) -> Option<Vec<String>> {
+    let mut uid = None;
+    let mut groups = Vec::new();
+    let mut sockets = Vec::new();
+    for line in probe.user.lines().map(str::trim) {
+        if let Some(v) = line.strip_prefix("uid=") {
+            uid = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("groups=") {
+            groups.extend(v.split_whitespace().map(str::to_owned));
+        } else if let Some(v) = line.strip_prefix("socket=") {
+            sockets.push(v.trim().to_owned());
+        }
+    }
+    let mut why = Vec::new();
+    if uid? == 0 {
+        why.push("is root (uid 0)".to_owned());
+    }
+    for group in PRIVILEGED_GROUPS {
+        if groups.iter().any(|g| g == group) {
+            why.push(format!("is in the `{group}` group"));
+        }
+    }
+    if let Some(socket) = sockets.first() {
+        why.push(format!("can write to {}", printable(socket)));
+    }
+    Some(why)
 }
 
 /// Whether processes in the distribution can start Windows programs (WSL interop).
@@ -424,8 +464,9 @@ fn check_wsl_isolation(c: &mut Checks, distro: &str, label: &str) {
     }
     match drive_mounts(&probe) {
         DriveMounts::None => c.ok(&format!(
-            "no Windows drive is mounted in {label}: programs in WSL cannot reach your Windows \
-             files"
+            "no Windows drive is mounted in {label}, and /etc/wsl.conf and /etc/fstab mount \
+             none at the next start: programs in WSL cannot reach your Windows files unless \
+             they can mount a drive themselves (root, sudo, Docker: see the next line)"
         )),
         DriveMounts::Mounted {
             mounts,
@@ -452,6 +493,25 @@ fn check_wsl_isolation(c: &mut Checks, distro: &str, label: &str) {
             "no Windows drive is mounted in {label} for now, but /etc/wsl.conf does not \
              prevent it: the drives come back when the distribution restarts; set \
              `[automount]` `enabled=false` there and mount no Windows drive from /etc/fstab"
+        )),
+    }
+    match privileges(&probe) {
+        None => c.warn(&format!(
+            "cannot tell whether the default user of {label} can mount Windows drives (root, \
+             sudo, Docker)"
+        )),
+        Some(why) if why.is_empty() => c.ok(&format!(
+            "the default user of {label} is not root, is in none of the docker, sudo, wheel \
+             and admin groups, and cannot write to Docker's socket: it cannot mount Windows \
+             drives on its own (an agent running as another user is not checked)"
+        )),
+        Some(why) => c.warn(&format!(
+            "the default user of {label} {}: it can mount your Windows drives (drvfs) \
+             whatever /etc/wsl.conf says, or reach them through Docker Desktop. If an \
+             untrusted agent writes in WSL, run it as a user that is not root, in none of \
+             these groups and without access to Docker's socket (or in a container without \
+             it); see the README's security note",
+            why.join(", ")
         )),
     }
 }
@@ -659,6 +719,38 @@ mod tests {
     }
 
     #[test]
+    fn privileges_that_can_mount_windows_drives_are_found() {
+        let judge = |user: &str| {
+            let out = format!("{}{PROBE_MARK}\n{user}", probe_output("", "", "", ""));
+            privileges(&Probe::split(&out))
+        };
+        let plain = "uid=1000\ngroups=me adm dialout cdrom plugdev\n";
+        assert_eq!(judge(plain), Some(vec![]));
+        assert_eq!(
+            judge("uid=0\ngroups=root\n"),
+            Some(vec!["is root (uid 0)".to_owned()])
+        );
+        assert_eq!(
+            judge("uid=1000\ngroups=me sudo docker\nsocket=/var/run/docker.sock\n"),
+            Some(vec![
+                "is in the `docker` group".to_owned(),
+                "is in the `sudo` group".to_owned(),
+                "can write to /var/run/docker.sock".to_owned(),
+            ])
+        );
+        assert_eq!(
+            judge("uid=1000\ngroups=wheel admin\n").map(|w| w.len()),
+            Some(2)
+        );
+        // Partial names are not the groups.
+        assert_eq!(judge("uid=1000\ngroups=sudoers dockerd\n"), Some(vec![]));
+        // Nothing said (an older probe, a broken `id`): no reassurance.
+        assert_eq!(judge(""), None);
+        assert_eq!(judge("uid=\ngroups=\n"), None);
+        assert_eq!(privileges(&Probe::split("garbage")), None);
+    }
+
+    #[test]
     fn interop_is_judged_from_the_config_and_the_registration() {
         let judge = |conf: &str, binfmt: &str| {
             let out = probe_output(conf, binfmt, "", "");
@@ -682,7 +774,7 @@ mod tests {
         assert_eq!(judge("", ""), Interop::Temporarily);
         // `enabled` inside wsl.conf is not a registration.
         assert_eq!(judge("enabled", ""), Interop::Temporarily);
-        assert_eq!(SECURITY_PROBE.matches(PROBE_MARK).count(), 3);
+        assert_eq!(SECURITY_PROBE.matches(PROBE_MARK).count(), 4);
     }
 
     /// Lines of a real WSL 2 `/proc/mounts` (Ubuntu, default settings, Docker Desktop

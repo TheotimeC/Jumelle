@@ -63,9 +63,12 @@ C:\work\app  ⇄  jumelle  ⇄  ~/app (ext4 inside WSL, where the agent works)
 > Windows files through `/mnt/c` (including Jumelle's own state in `%LOCALAPPDATA%` and
 > your Startup folder), which goes around everything Jumelle checks. In that distribution
 > set `[interop]` `enabled=false` and `[automount]` `enabled=false` in `/etc/wsl.conf`,
-> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`; do not
-> give the agent root there (or run it in a container with no Windows mounts).
-> `jumelle doctor` warns while interop is on or a Windows drive is mounted
+> mount no Windows drive from `/etc/fstab`, and run `wsl --terminate <distro>`. Run the
+> agent as a user that is not root, in none of the `sudo`, `wheel`, `admin` and `docker`
+> groups and without access to `/var/run/docker.sock` (or in a container with no Windows
+> mounts): root mounts a drive whatever `wsl.conf` says, and Docker can reach them too.
+> `jumelle doctor` warns while interop is on, a Windows drive is mounted, or the default
+> WSL user has one of these rights
 > ([SPEC §9.1](SPEC.md#91-beta-side-untrusted-tree-trusted-peer-binary)).
 
 <div align="center">
