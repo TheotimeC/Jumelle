@@ -104,7 +104,8 @@ pub fn run_with(
     // forget what the rounds since then agreed on, but attempts that failed before (WSL
     // still starting) opened nothing. Both share one lock slot, so a reconnection keeps
     // the pair locked (ADR 0011). `--allow-mass-delete` covers the first full round that
-    // completes, in whichever connection (ADR 0021): every connection's options share it.
+    // completes, in whichever connection, within 10 minutes of the first one (ADR 0021):
+    // every connection's options share it.
     let base = r.options.clone().keep_pair_lock().allow_mass_delete_once();
     let reset = base.clone();
     let later = base.reset_state(false);
@@ -167,7 +168,10 @@ linux = '/x'
         let open = |_: &Resolved, o: jumelle::SyncOptions| -> io::Result<Session> {
             let mut seen = seen.lock().unwrap();
             let o = format!("{o:?}");
-            assert!(o.contains("allow_mass_delete: Once(true)"), "{o}");
+            assert!(
+                o.contains("allow_mass_delete: Once(OnceApproval { left: true"),
+                "{o}"
+            );
             seen.push(o.contains("reset_state: true"));
             if seen.len() == 2 {
                 control.stop();

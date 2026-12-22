@@ -147,6 +147,8 @@ impl Session {
         pair: Option<(&str, &str)>,
     ) -> io::Result<Self> {
         let (root, state_key) = folder_key(local_root, pair)?;
+        // A one-round `--allow-mass-delete` lasts 10 minutes from the first connection.
+        options.mass_connection_opened(Instant::now());
         let tree = Tree::open(&root)?;
         let cache_file = options
             .hash_cache_dir
@@ -938,7 +940,8 @@ impl Session {
                 count: options.mass_delete_count,
                 fraction: options.mass_delete_fraction,
             },
-            allow_mass_delete: options.mass_allowed(scope.is_none() && only.is_none()),
+            allow_mass_delete: options
+                .mass_allowed_at(scope.is_none() && only.is_none(), Instant::now()),
             approved: approved.as_ref(),
             waiting: waiting.as_ref(),
         };

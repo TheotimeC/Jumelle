@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// One side of a folder pair. In every JSON output (`--json`, status.json,
@@ -285,9 +285,24 @@ pub(crate) enum MassApproval {
     /// Every round run with these options (`jumelle sync`, the library's default).
     Always,
     /// The first full round that completes with these options or a clone of them, then
-    /// none (`jumelle run` and `watch`, ADR 0021). Shared by every clone, so a session
-    /// opened again after a lost connection sees that it was used.
-    Once(Arc<AtomicBool>),
+    /// none (`jumelle run` and `watch`, ADR 0021), and none past [`MASS_APPROVAL_WINDOW`]
+    /// after the first connection opened. Shared by every clone, so a session opened
+    /// again after a lost connection sees that it was used.
+    Once(Arc<OnceApproval>),
+}
+
+/// How long a one-round `--allow-mass-delete` lasts after the first connection of the
+/// session opens, used or not (ADR 0021): a peer that breaks every round before it
+/// completes cannot keep it alive.
+pub(crate) const MASS_APPROVAL_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// A one-round approval ([`MassApproval::Once`]).
+#[derive(Debug)]
+pub(crate) struct OnceApproval {
+    /// Not used yet.
+    left: AtomicBool,
+    /// When the first connection opened (monotonic).
+    opened: OnceLock<Instant>,
 }
 
 /// Name of the optional exclusion file read at the root of the Windows folder.
@@ -527,31 +542,48 @@ impl SyncOptions {
     /// it hold mass changes for [`Session::approve`](crate::Session::approve). A round or a
     /// connection that fails before completing does not use it, unless the round had
     /// started to apply changes past the threshold with it (a peer that breaks every
-    /// round must not keep the approval for the changes made since). What `jumelle run` and
+    /// round must not keep the approval for the changes made since). It also ends 10
+    /// minutes after the first connection opened, used or not. What `jumelle run` and
     /// `jumelle watch` do with `--allow-mass-delete` (ADR 0021). Without an approval,
     /// nothing changes.
     pub fn allow_mass_delete_once(mut self) -> Self {
         if matches!(self.allow_mass_delete, MassApproval::Always) {
-            self.allow_mass_delete = MassApproval::Once(Arc::new(AtomicBool::new(true)));
+            self.allow_mass_delete = MassApproval::Once(Arc::new(OnceApproval {
+                left: AtomicBool::new(true),
+                opened: OnceLock::new(),
+            }));
         }
         self
     }
 
-    /// Whether a round may go past the mass-change guard: a `full` round (the whole
-    /// tree, not a resolve) for an approval limited to one round.
-    pub(crate) fn mass_allowed(&self, full: bool) -> bool {
+    /// Whether a round starting at `now` may go past the mass-change guard: for an
+    /// approval limited to one round, a `full` round (the whole tree, not a resolve)
+    /// within [`MASS_APPROVAL_WINDOW`] of the first connection.
+    pub(crate) fn mass_allowed_at(&self, full: bool, now: Instant) -> bool {
         match &self.allow_mass_delete {
             MassApproval::No => false,
             MassApproval::Always => true,
-            MassApproval::Once(left) => full && left.load(Ordering::Acquire),
+            MassApproval::Once(once) => {
+                full && once.left.load(Ordering::Acquire)
+                    && (once.opened.get())
+                        .is_none_or(|t| now.saturating_duration_since(*t) < MASS_APPROVAL_WINDOW)
+            }
+        }
+    }
+
+    /// A connection opens at `now`: the first one starts the window of a one-round
+    /// approval, for every clone of these options.
+    pub(crate) fn mass_connection_opened(&self, now: Instant) {
+        if let MassApproval::Once(once) = &self.allow_mass_delete {
+            once.opened.get_or_init(|| now);
         }
     }
 
     /// A full round completed: an approval limited to one round is used up, for every
     /// clone of these options.
     pub(crate) fn mass_round_done(&self) {
-        if let MassApproval::Once(left) = &self.allow_mass_delete {
-            left.store(false, Ordering::Release);
+        if let MassApproval::Once(once) = &self.allow_mass_delete {
+            once.left.store(false, Ordering::Release);
         }
     }
 
@@ -629,21 +661,45 @@ mod tests {
 
     #[test]
     fn an_approval_for_one_round_is_shared_by_clones_and_spent_by_a_full_round() {
-        assert!(!SyncOptions::default().mass_allowed(true));
+        let now = Instant::now();
+        assert!(!SyncOptions::default().mass_allowed_at(true, now));
         let always = SyncOptions::default().allow_mass_delete(true);
         always.mass_round_done();
-        assert!(always.mass_allowed(true) && always.mass_allowed(false));
+        always.mass_connection_opened(now);
+        let later = now + MASS_APPROVAL_WINDOW * 2;
+        assert!(always.mass_allowed_at(true, later) && always.mass_allowed_at(false, later));
         assert!(
             !SyncOptions::default()
                 .allow_mass_delete_once()
-                .mass_allowed(true)
+                .mass_allowed_at(true, now)
         );
         let once = always.allow_mass_delete_once();
         let clone = once.clone().on_progress(|_| {});
-        assert!(once.mass_allowed(true));
-        assert!(!once.mass_allowed(false), "never for a targeted round");
+        assert!(once.mass_allowed_at(true, now));
+        assert!(
+            !once.mass_allowed_at(false, now),
+            "never for a targeted round"
+        );
         clone.mass_round_done();
-        assert!(!once.mass_allowed(true), "spent for every clone");
-        assert!(format!("{once:?}").contains("allow_mass_delete: Once(false)"));
+        assert!(!once.mass_allowed_at(true, now), "spent for every clone");
+        assert!(format!("{once:?}").contains("left: false"));
+    }
+
+    #[test]
+    fn an_approval_for_one_round_ends_ten_minutes_after_the_first_connection() {
+        let opened = Instant::now();
+        let once = SyncOptions::default()
+            .allow_mass_delete(true)
+            .allow_mass_delete_once();
+        // Before any connection, and within the window: allowed.
+        assert!(once.mass_allowed_at(true, opened));
+        once.clone().mass_connection_opened(opened);
+        // A later connection (after a broken one) does not restart the window.
+        once.mass_connection_opened(opened + MASS_APPROVAL_WINDOW / 2);
+        let edge = opened + MASS_APPROVAL_WINDOW;
+        assert!(once.mass_allowed_at(true, edge - Duration::from_millis(1)));
+        assert!(!once.mass_allowed_at(true, edge), "unused, but expired");
+        // A clock read before the opening (another thread) counts as within it.
+        assert!(once.mass_allowed_at(true, opened));
     }
 }
