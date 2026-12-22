@@ -3447,10 +3447,12 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: usize) {
 /// any round, which used to let the next lot id fall back below a held one (general).
 #[test]
 fn reconcile_sim_regressions() {
-    for seed in [1_026_484] {
+    const GENERAL: &[u64] = &[1_026_484];
+    const MODES: &[u64] = &[2_017_233];
+    for &seed in GENERAL {
         run_seeds(seed..seed + 1, 50);
     }
-    for seed in [2_017_233] {
+    for &seed in MODES {
         run_mode_seeds(seed..seed + 1, 40);
     }
 }
