@@ -28,13 +28,33 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The suite drives the Linux side with python3 and checks that the home folder is
-      # on ext4 (findmnt).
-      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
-        with:
-          distribution: Ubuntu-24.04
-          wsl-version: 2
-          additional-packages: python3 util-linux
+      # With WSL's own installer: no third-party action, which the repository would have to
+      # allow (a refused action stops the workflow before its first step). The suite drives
+      # the Linux side with python3 and checks that the home folder is on ext4 (findmnt).
+      - name: Install WSL 2 and the distribution
+        shell: pwsh
+        timeout-minutes: 15
+        env:
+          WSL_UTF8: 1
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          wsl.exe --version
+          if ($LASTEXITCODE -ne 0) { wsl.exe --update --web-download }
+          wsl.exe --set-default-version 2
+          # The download fails now and then.
+          foreach ($try in 1..3) {
+            wsl.exe --install --distribution $env:DISTRO --web-download --no-launch
+            wsl.exe -d $env:DISTRO -u root --exec true
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 10
+          }
+          wsl.exe --list --verbose
+          # One line each: this file's line ends would reach sh as CRLF.
+          wsl.exe -d $env:DISTRO --exec sh -c 'command -v python3 && command -v findmnt'
+          if ($LASTEXITCODE -ne 0) {
+            wsl.exe -d $env:DISTRO -u root --exec sh -c 'apt-get update -q && apt-get install -qy python3 util-linux'
+            if ($LASTEXITCODE -ne 0) { throw "python3 and findmnt cannot be installed" }
+          }
       - name: Build and install the Linux peer
         shell: pwsh
         run: |
