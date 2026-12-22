@@ -310,25 +310,39 @@ profile; a relative path is relative to the config file. The WSL side keeps its 
 
 - The store must be on the **same drive** as the Windows folder, on a **local NTFS or
   ReFS** drive (not FAT32/exFAT, not a network share): a replaced file is moved there by
-  a rename, never copied. It must not be the folder, inside it or contain it, nor be
-  inside (or around) another registered session's folder or store. Links, junctions and
-  mount points on its path are refused. All of this is checked before anything changes;
-  `jumelle doctor` shows the store and whether it is bound to the folder.
+  a rename, never copied. It must not be the folder, inside it or contain it (also
+  through a drive letter mapped with `subst`), nor be inside (or around) another
+  registered session's folder or store. Links, junctions and mount points on its path
+  are refused. All of this is checked before anything changes; `jumelle doctor` shows
+  the store and whether it is bound to the folder. Pairs that are not registered
+  (`jumelle session add`) are not compared with each other: register them all. Without
+  `store-dir`, a pair still refuses a folder that holds a registered session's store,
+  but a registry it cannot read changes nothing.
 - **Switching it on** for a folder that has a `.jumelle\` moves it there (one rename, at
   the next sync that changes something; a dry run moves nothing). If both exist, the sync
   stops and says which one to keep.
-- **Switching it off or changing it** is refused while the old store exists: the message
-  says what to move where. `--reset-state` starts over instead (a first sync, which
-  deletes nothing; the old store stays where it is, but `restore` no longer lists it).
+- **Switching it off or changing it** is refused while the old store exists (and holds
+  something), and so are `restore` and `restore --list` for Windows: the message says
+  what to move where (switched off: rename the store folder itself to `.jumelle` in the
+  Windows folder). Other spellings of the same folder (letter case, a trailing `\`,
+  `\\?\`, an 8.3 name) are no change. `--reset-state` starts over instead (a first sync,
+  which deletes nothing; the old store stays where it is, but `restore` no longer lists
+  it).
 - The store remembers the folder's NTFS identity. A folder deleted and re-created,
   restored from a backup or copied from another drive is refused like a changed tree
   identity (`--reset-state` binds the store to it again, keeping the trash and conflicts).
   A folder **renamed or moved** on the same drive is a new pair: the first sync names
-  the old store folder to rename so its identity and kept versions follow.
+  the old store folder to rename so its identity and kept versions follow. A **second
+  pair** of the same Windows folder (another WSL folder) with the same `store-dir` is
+  told to run its first sync with `--reset-state` to get a store of its own (or, if it
+  replaces the first pair, to rename that pair's store).
 - An **emptied folder** is refused: if a full sync finds no file at all in the Windows
-  folder while files were in sync, nothing is deleted in WSL (empty folders left behind do
-  not count). Delete in WSL instead, or run `--reset-state` to copy the WSL files back.
-  This also refuses deleting the very last file of the folder on Windows.
+  folder while files were in sync and WSL still holds some of them, nothing is deleted in
+  WSL (empty folders left behind do not count). Delete those files in WSL instead (the
+  next sync then records that both sides are empty), or run `--reset-state` to copy the
+  WSL files back; for a session the daemon runs, `jumelle run <session> --take-over
+  --reset-state`. This also refuses deleting the very last file of the folder on
+  Windows: delete it in WSL.
 - Reports then give kept Windows versions as absolute paths in the store
   (`C:\Users\me\.jumelle-stores\5924...\trash\20261222T103354Z-e88c\src\main.rs`);
   WSL ones, and every value without `store-dir`, stay `.jumelle/trash/...`.
@@ -660,12 +674,14 @@ figures, caveats and public sources:
   restored or copied, or the store was deleted or moved. Check the folder, then run
   `jumelle sync --reset-state` once (it deletes nothing).
 - **"the Windows folder ... holds no synced file"** (`store-dir`): the folder was emptied.
-  Nothing was deleted in WSL. To delete everything, delete in WSL; to get the files back,
-  run `jumelle sync --reset-state`.
+  Nothing was deleted in WSL. To delete everything, delete those files in WSL too; to get
+  them back, run `jumelle sync --reset-state` (a session the daemon runs:
+  `jumelle run <session> --take-over --reset-state`).
 - **"store-dir changed from ... to ..."**, **"... but store-dir is not set now"**, **"both
   ... and ... exist"**, **"... holds the tree identity and kept versions of the Windows
-  folder ... under another pair"**: the message names the folder to move or rename.
-  Nothing was changed.
+  folder ... under another pair"**, **"... is the store of another pair that syncs this
+  same Windows folder"**: the message names the folder to move or rename, or says to use
+  `--reset-state`. Nothing was changed.
 - **"another jumelle (...) is already running for this pair of folders"**: only one
   process (the daemon, a `run` or `watch`, or a command such as `sync`) may own a pair of
   folders at a time (exit code `2`). The message names the lock file and the process

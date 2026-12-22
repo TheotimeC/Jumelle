@@ -108,7 +108,7 @@ violate one of them is a bug, whatever its performance benefit.
 | **I4 Confinement** | No write ever happens outside the alpha root or the beta root, nor inside a protected path (`.git` by default), whatever the names the beta side contains. |
 | **I5 Visibility** | Every path that is not converged appears in status with a machine-readable reason. |
 | **I6 Bounded deletion** | No lot deletes more than the configured threshold (count and fraction of the tree) without explicit approval. On the Windows side, existing files a lot would replace with the Linux side's content count with its deletions (ADR 0021). |
-| **I7 Identity** | No reconciliation happens if either root's tree identity differs from the state's. An emptied or re-created root is never read as "everything was deleted". With the Windows store outside the folder (`store-dir`, ADR 0022), the identity is bound to the folder's NTFS identity and a full scan that finds no synced file is refused. |
+| **I7 Identity** | No reconciliation happens if either root's tree identity differs from the state's. An emptied or re-created root is never read as "everything was deleted". With the Windows store outside the folder (`store-dir`, ADR 0022), the identity is bound to the folder's NTFS identity, and a full scan that finds no synced file while WSL still holds agreed files is refused. |
 | **I8 Crash safety** | Killing any process at any instant, then restarting, preserves I1 and reaches I2. |
 
 ---
@@ -578,13 +578,17 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 > whole metadata folder (identity, trash, conflicts) to `<store-dir>\<pair>\`, `<pair>`
 > being the stem of the pair's state files: the placement above, outside the root. It
 > must be a local NTFS or ReFS folder on the root's volume, checked through handles, and
-> it must be neither the root, inside it nor containing it, nor inside or around another
-> registered pair's Windows folder or store. It is created one component at a time
+> it must be neither the root, inside it nor containing it (the first folder opened, a
+> drive root that `subst` may map to the root, included), nor inside or around another
+> registered pair's Windows folder or store (pairs that are not registered are not
+> compared; without `store-dir` the registry is read best effort, so one that cannot be
+> read never stops a pair). It is created one component at a time
 > without following reparse points. There is no fallback to copy + delete: a
 > displacement stays one rename by handle. Switching the option on moves an existing
 > `<root>\.jumelle` there by the same kind of rename, under the pair lock and never in a
-> dry run, restartable at each step. Switching it off or changing the path is refused
-> (unless `--reset-state`) while the old store exists. Pruning, the 24 h rule,
+> dry run, restartable at each step. Switching it off or changing the path (compared as
+> real paths) is refused (unless `--reset-state`) while the old store exists and holds
+> something, and so is `restore` on the Windows side. Pruning, the 24 h rule,
 > `restore`, `doctor` and the daemon work on the store. Kept Windows versions are then
 > reported by absolute Windows path (§12.3). `.jumelle` stays excluded and protected at
 > the root in every mode.
@@ -794,11 +798,16 @@ The path guard, used for every write, rename, trash and conflict placement:
 > next to `root`, the binding to the root's NTFS identity (`"{volume:016x} {file:032x}\n"`:
 > volume serial and 128-bit `FILE_ID_INFO`). A binding that differs or cannot be read is
 > refused like a different identity; `--reset-state` writes it again and keeps the id. The
-> controller records the store-dir a pair uses in `<pair>.store` (`jumelle-store 1`, then
-> the absolute path), so that a run with another store-dir, or none, while the old store
-> exists is refused instead of starting a first sync. A round whose full scan finds no
-> synced file in the Windows folder, nothing unreadable, while the agreed state holds
-> non-excluded files, is refused too (an emptied folder keeps its file id).
+> controller records the store-dir a pair uses in `<pair>.store` (`jumelle-store 1`, the
+> absolute store-dir, then the Windows folder), so that a run with another store-dir, or
+> none, while the old store exists is refused instead of starting a first sync. A first
+> sync that would create a store refuses while another store in the same store-dir is
+> bound to the root (a renamed folder's, or a second pair's of the same folder when that
+> store's record names this folder: `--reset-state` then creates a store of its own). A
+> round whose full scan finds no synced file in the Windows folder, nothing unreadable,
+> while the agreed state holds non-excluded files and WSL still holds at least one of
+> them, is refused too (an emptied folder keeps its file id); with WSL emptied as well,
+> the round records it.
 
 > Implemented (ADR 0016) in `jumelle::journal` (pure) and `jumelle::state` (files), as
 > `<pair>.state` (snapshot, format 3: the format of 0.3 plus the last journal sequence it
