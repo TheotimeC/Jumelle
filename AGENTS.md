@@ -11,7 +11,7 @@ Linux; they talk over one bidirectional byte stream (e.g. the stdio of `wsl.exe`
 The Linux side may be a sandbox where an untrusted AI agent writes files. **Treat everything
 coming from the Linux side (names, contents, metadata, peer messages) as hostile.**
 
-Current state (0.3, unreleased: ADRs 0011 to 0013): the `jumelle` library and CLI
+Current state (0.4: ADRs up to 0025): the `jumelle` library and CLI
 reconcile both sides against a persisted agreed state, so edits, deletions, renames and
 folders propagate; replaced and deleted files go to `.jumelle/trash` or
 `.jumelle/conflicts` in each root, and `jumelle restore` lists and restores them.

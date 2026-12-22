@@ -7,7 +7,7 @@
 > current command line; the "as built" notes say what exists.
 
 Status: **partially implemented** (Jumelle 0.3: the agreed state of ADR 0011, the move
-detection of ADR 0012 and the `restore` command of ADR 0013; 0.4, unreleased: the journal and
+detection of ADR 0012 and the `restore` command of ADR 0013; 0.4: the journal and
 intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` and
 `approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
 the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and

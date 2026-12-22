@@ -3,7 +3,7 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-22
 
 ### Upgrading from 0.3
 
