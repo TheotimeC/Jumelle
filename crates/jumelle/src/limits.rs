@@ -12,7 +12,8 @@
 //! aside, the journal) charges what it uses but never sleeps and keeps its priority, so
 //! that no crash window gets longer: the bytes of the urgent copies are paid before the
 //! round's intent ([`Pacer::prepay`]), and the CPU they use is paid by the next calm
-//! work. A stop lifts the pacing at once (sleeps end within [`SLICE`]); the priority
+//! work, at most [`PREPAY_MAX`] of it (past that, urgent work exceeds the average). A
+//! stop lifts the pacing at once (sleeps end within [`SLICE`]); the priority
 //! stays.
 //!
 //! On the WSL side the peer paces only its scan, with at most [`PEER_BUDGET`] of sleep per
@@ -71,7 +72,9 @@ pub const PEER_BUDGET: Duration = Duration::from_secs(30);
 /// The longest [`Pacer::prepay`] sleeps in one round. The urgent copies' sizes come from
 /// the scans, the WSL ones from an untrusted peer: what a claimed size makes this side
 /// sleep without the bytes ever arriving is bounded by this; bytes past it are charged
-/// as they arrive.
+/// as they arrive. It also bounds the debt urgent work leaves for calm work to pay: past
+/// it, urgent work exceeds the average (it cannot wait, and paying hours later would
+/// stall every later round).
 pub const PREPAY_MAX: Duration = Duration::from_secs(30);
 
 /// The longest one sleep lasts before the stop is looked at again.
@@ -253,6 +256,15 @@ impl Bucket {
         } else {
             Duration::from_secs_f64(-self.level / self.rate)
         }
+    }
+
+    /// Charges urgent work, which never waits: it takes the bucket at most [`PREPAY_MAX`]
+    /// of the rate into debt, and forgives the rest of what it used (never a debt it
+    /// found).
+    fn charge_urgent(&mut self, now: Duration, amount: f64) {
+        self.refill(now);
+        let floor = self.level.min(-self.rate * PREPAY_MAX.as_secs_f64());
+        self.level = (self.level - amount).max(floor);
     }
 
     /// Forgives any debt (the peer, when its budget could not pay it).
@@ -456,7 +468,7 @@ impl Pacer {
             if let Some(b) = bucket
                 && bytes > used
             {
-                lock(b).charge(now, (bytes - used) as f64);
+                lock(b).charge_urgent(now, (bytes - used) as f64);
             }
         }
     }
@@ -593,10 +605,12 @@ impl<'p> Worker<'p> {
 
     fn charge_cpu(&self, bucket: &Mutex<Bucket>, used: Duration) {
         let Some(p) = self.pacer else { return };
-        let wait = lock(bucket).charge(p.clock.now(), used.as_secs_f64());
-        if self.calm {
-            self.pause(p, wait);
+        if !self.calm {
+            lock(bucket).charge_urgent(p.clock.now(), used.as_secs_f64());
+            return;
         }
+        let wait = lock(bucket).charge(p.clock.now(), used.as_secs_f64());
+        self.pause(p, wait);
     }
 
     /// Charges `bytes` of content read or written on this side (hashing).
@@ -898,6 +912,39 @@ mod tests {
             "{:?}",
             clock.now() - before
         );
+    }
+
+    #[test]
+    fn urgent_work_leaves_at_most_the_prepay_bound_of_debt() {
+        // A 2 GiB replacement at 1 MiB/s: about 2 000 s owed, of which calm work pays 30 s.
+        let (clock, p) = pacer(rate(MIB), 1, None);
+        p.prepay(2 * MIB, 2 * MIB);
+        let mut urgent = p.worker(false);
+        urgent.transfer(2 << 30);
+        drop(urgent);
+        let before = clock.now();
+        p.worker(true).transfer(1);
+        let paid = clock.now() - before;
+        assert!(
+            paid >= PREPAY_MAX - Duration::from_secs(1)
+                && paid <= PREPAY_MAX + Duration::from_millis(10),
+            "paid {paid:?}"
+        );
+        // The same for the CPU urgent steps use.
+        let limits = Limits {
+            cpu: Some(0.5),
+            ..Limits::default()
+        };
+        let (clock, p) = pacer(limits, 2, None);
+        p.worker(false).used(Duration::from_secs(3600));
+        let before = clock.now();
+        p.worker(true).settle();
+        let paid = clock.now() - before;
+        assert!(
+            paid <= PREPAY_MAX + Duration::from_millis(10),
+            "paid {paid:?}"
+        );
+        assert!(paid >= PREPAY_MAX - Duration::from_secs(1), "paid {paid:?}");
     }
 
     #[test]

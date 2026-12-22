@@ -1030,7 +1030,9 @@ burst are charged by the worker loops (thread CPU time, content bytes hashed or 
 sleeps when a bucket is in debt and runs at background priority with `priority = "low"`;
 **urgent** work (displacements and the copies that replace a displaced file, the journal)
 never sleeps, so no crash window grows: its bytes are prepaid before the intent (at most
-30 s of the rate) and anything past that is charged as it arrives. The controller paces
+30 s of the rate) and anything past that is charged as it arrives, as a debt of at most
+30 s of each rate (urgent CPU too) that the next calm work repays; beyond, urgent work
+exceeds the average rather than stall later rounds. The controller paces
 every copy for both sides. The peer receives its limits in `JUMELLE_PEER_LIMITS` (through
 `WSLENV`, no protocol change), acknowledges them on stderr, and paces its scan and
 hashing within a sleep budget of 30 s per round (a 0.3.0 peer ignores them: one warning).

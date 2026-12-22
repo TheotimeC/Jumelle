@@ -405,7 +405,9 @@ max-rate = "100MiB/s"   # content hashed plus copied, per side
   `max-rate = "50MiB/s"` a first sync of 1 GiB takes about 40 s (read once to hash, once to
   copy).
 - Limits make rounds longer, never different. Steps that move a file aside and replace it
-  never wait, and a stop (`Ctrl+C`, `jumelle daemon stop`) lifts the limits for the final
+  never wait: the round pays for them beforehand (at most 30 s of each limit) and
+  afterwards (at most 30 s more), so replacing very large files, or much work of that
+  kind, goes over the average. A stop (`Ctrl+C`, `jumelle daemon stop`) lifts the limits for the final
   flush. Each daemon session has its own limits.
 - A sleeping round keeps no Windows folder locked that it is not using: after about a
   second of sleep it closes the folder handles it had open, so you can rename or delete a
