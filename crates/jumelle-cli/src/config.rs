@@ -280,6 +280,8 @@ struct Config {
     /// Where the Windows side keeps its `.jumelle` content instead of the Windows folder
     /// (ADR 0022): `~` is the user profile, a relative path is relative to this file.
     store_dir: Option<String>,
+    /// The same for the WSL side (ADR 0027): a Linux path, absolute or `~/...`.
+    wsl_store_dir: Option<String>,
     #[serde(default)]
     watch: WatchConfig,
     #[serde(default)]
@@ -402,6 +404,8 @@ pub struct Resolved {
     pub state_dir: Option<PathBuf>,
     /// `store-dir`, resolved and checked: the Windows store outside the folder (ADR 0022).
     pub store_dir: Option<PathBuf>,
+    /// `wsl-store-dir`, as written (ADR 0027).
+    pub wsl_store_dir: Option<String>,
     /// How `status.json` and `events.jsonl` are written.
     pub status: ReporterOptions,
     /// Nothing is changed, so nothing is reported in status.json either.
@@ -433,7 +437,7 @@ pub(crate) fn pasteable(value: &str) -> bool {
 
 /// What `jumelle up` takes over from a project's own config: how to sync, not where, with
 /// what, or with which safety nets. Not `store-dir` (where replaced files are written) nor
-/// `mass-delete` (the guard), nor a key added later, until it is listed here.
+/// `mass-delete` (the guard), nor `wsl-store-dir`, nor a key added later, until it is listed here.
 const TAKEN_OVER: [&str; 15] = [
     "ignore",
     "ignore-file",
@@ -458,6 +462,7 @@ pub(crate) fn text_for_copy(
     path: &Path,
     pair: &FolderPair,
     store: Option<&str>,
+    wsl_store: Option<&str>,
 ) -> io::Result<(String, Vec<String>)> {
     let text = std::fs::read_to_string(path)?;
     let mut table: toml::Table =
@@ -477,7 +482,8 @@ pub(crate) fn text_for_copy(
         keep
     });
     let store = store.map(|s| ("store-dir", s.to_owned()));
-    for (key, value) in pair_keys.into_iter().chain(store) {
+    let wsl_store = wsl_store.map(|s| ("wsl-store-dir", s.to_owned()));
+    for (key, value) in pair_keys.into_iter().chain(store).chain(wsl_store) {
         if !value.is_empty() {
             table.insert(key.into(), value.into());
         }
@@ -662,6 +668,11 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
         }
     }
     options = options.windows_store(store_dir.clone());
+    if let Some(dir) = &config.wsl_store_dir {
+        // Checked here for its form; the peer checks where it is.
+        pair.wsl_store_folder(dir)?;
+    }
+    options = options.wsl_store(config.wsl_store_dir.clone());
     let state_dir = local_dir("state");
     options = options
         .mass_delete(mass.count.unwrap_or(1000), fraction)
@@ -737,6 +748,7 @@ fn resolve_with(args: &SyncArgs, check_registry: bool) -> io::Result<Resolved> {
         watch,
         state_dir,
         store_dir,
+        wsl_store_dir: config.wsl_store_dir,
         status,
         dry_run: args.dry_run,
         json: args.json,
@@ -1103,8 +1115,9 @@ linux = {linux}
 # idle-timeout = "120s"                  # or "none"
 # hash-cache = true                      # keep Windows file hashes between runs
 # Each folder gets a .jumelle/ folder (tree identity, trash, conflicts): list it in
-# .gitignore, or set store-dir to keep the Windows one outside the folder (WSL keeps its own).
+# .gitignore, or set these two to keep them outside the folders.
 # store-dir = "~/.jumelle-stores"        # same drive as the folder, local NTFS or ReFS
+# wsl-store-dir = "~/.local/state/jumelle"  # same mount as the WSL folder
 # ignore-file = ".jumelleignore"         # more patterns, at the Windows root; "" disables
 
 # Excluded from both sides (gitignore syntax).

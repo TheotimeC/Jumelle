@@ -5,7 +5,7 @@
 # Jumelle
 
 [![CI](https://img.shields.io/github/actions/workflow/status/TheotimeC/Jumelle/ci.yml?branch=main&label=CI)](https://github.com/TheotimeC/Jumelle/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.4.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.2-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%E2%87%84%20WSL%202-0078D4)](#-quick-start)
@@ -148,9 +148,10 @@ That is all. The project is now also at `~/app` in WSL, and stays in sync both w
 background, also after a restart of Windows. Run your agent in `~/app`.
 
 `jumelle up` picks the WSL distribution (never Docker's), installs the Linux peer there,
-and keeps its settings and the replaced or deleted Windows files outside the project, so
-nothing of Jumelle shows up in it (the WSL copy has one `.jumelle` folder). It refuses a
-whole drive, your user profile, and a folder that overlaps one that is synced already.
+and keeps its settings and the replaced or deleted files outside the project, so nothing of
+Jumelle shows up in it, on Windows or in WSL. It refuses a whole drive, your user profile, a
+folder that overlaps one that is synced already, and a WSL folder that is a Windows folder
+mounted there (it has the same files already).
 Flags for the first time (later, [edit the settings](#change-the-settings)):
 
 ```powershell
@@ -158,6 +159,7 @@ jumelle up --wsl '~/code/app'          # another WSL folder, or one that exists 
 jumelle up --distro Debian             # another distribution
 jumelle up --ignore '.env'             # never sync these, besides the usual build outputs
 jumelle up --mode push-only            # one way only: WSL -> Windows
+jumelle up --wsl-store-dir '~/.x'      # where Jumelle keeps its files in WSL (--store-dir: on Windows)
 ```
 
 3. If you do not trust what runs in WSL, close its access to the rest of the PC:
@@ -343,6 +345,7 @@ hash-cache = true                     # keep Windows file hashes between runs (s
 conflicts = "alpha-wins"              # or "beta-wins", "freeze"; or the table below
 mass-delete = { count = 1000, fraction = 0.2 }   # deletions (and, on Windows, replaced files) per side held without approval
 # store-dir = "~/.jumelle-stores"     # keep the Windows side's .jumelle here, not in the folder (see below)
+# wsl-store-dir = "~/.local/state/jumelle"  # the same for the WSL side
 
 ignore = ["node_modules/", "target/", ".venv/", "*.tmp"]
 
@@ -378,9 +381,9 @@ heartbeat = "5s"                      # status.json rewritten at least this ofte
 
 Unknown keys are an error, so a typo does not go unnoticed. The values shown are the
 defaults, except `windows`, `linux`, `distro`, `ignore` and the commented `[limits]`
-example: by default nothing is limited. `store-dir` has no default:
-without it, the Windows side's `.jumelle` stays in the folder. The file `jumelle up` writes
-sets two of them: `store-dir` (outside the project) and `ignore` (`node_modules/`,
+example: by default nothing is limited. `store-dir` and `wsl-store-dir` have no default:
+without them, each side's `.jumelle` stays in its folder. The file `jumelle up` writes
+sets three of them: these two (outside the project) and `ignore` (`node_modules/`,
 `target/`, `dist/`, `build/`, `.next/`, `.venv/`, `venv/`, `__pycache__/`, `*.tmp`).
 
 ### When a change is copied (`[watch]`)
@@ -439,8 +442,8 @@ By default the Windows folder holds a hidden `.jumelle\` (tree identity, trash,
 conflicts). With `store-dir = "~/.jumelle-stores"` in `jumelle.toml` (config only, no
 flag), it lives in `<store-dir>\<pair>\` instead, `<pair>` being 32 hex digits, the same
 name as the pair's files in `%LOCALAPPDATA%\jumelle\state\`. A leading `~` is your
-profile; a relative path is relative to the config file. The WSL side keeps its own
-`.jumelle/`.
+profile; a relative path is relative to the config file. The WSL side has
+[its own setting](#wsl-store-outside-the-folder-wsl-store-dir).
 
 - The store must be on the **same drive** as the Windows folder, on a **local NTFS or
   ReFS** drive (not FAT32/exFAT, not a network share): a replaced file is moved there by
@@ -484,6 +487,47 @@ profile; a relative path is relative to the config file. The WSL side keeps its 
   (`C:\Users\me\.jumelle-stores\5924...\trash\20261222T103354Z-e88c\src\main.rs`);
   WSL ones, and every value without `store-dir`, stay `.jumelle/trash/...`.
 
+### WSL store outside the folder (`wsl-store-dir`)
+
+By default the WSL folder holds a `.jumelle/` too. With
+`wsl-store-dir = "~/.local/state/jumelle"` (config only; `jumelle up` sets it) it lives in
+`<wsl-store-dir>/<pair>/` instead, and programs that work in the folder see only its files.
+
+- It must be **on the same mount** as the WSL folder (a replaced file is moved there, never
+  copied) and outside it. For a folder on another disk, `jumelle up` uses
+  `.jumelle-stores` next to it. A folder that is a mount of its own has no such place: its
+  `.jumelle` stays inside, and `up` says so.
+- **Switching it on** moves the folder's `.jumelle` there at the next sync, with everything
+  it keeps. The peer must be 0.4.2 or later (`jumelle up` updates it). **Switching it off**,
+  or changing it, is refused as a missing tree identity: move the store folder back to
+  `.jumelle` in the WSL folder (or to its new place), or use `--reset-state`.
+- A WSL folder that was **deleted and created again**, or **emptied** (`rm -rf ~/Docs/*`), is
+  refused and nothing is deleted on Windows; `--reset-state` starts over and copies the
+  Windows files back. An emptied folder is accepted again as soon as one file is in it: the
+  other files then count as deleted, and are kept in the Windows trash as usual.
+- Reports and `restore` still name kept WSL versions `.jumelle/trash/...`: read `.jumelle`
+  as that folder.
+- The peer itself stays visible in WSL as a process and at `~/.local/bin/jumelle-peer`.
+
+### Choose where Jumelle keeps its files
+
+`jumelle up` takes both places the first time (later, edit the settings):
+
+```powershell
+jumelle up C:\Docs --store-dir C:\hidden\win --wsl-store-dir '~/.local/share/.hidden'
+```
+
+| What | Where | Chosen with |
+|---|---|---|
+| settings, state, logs | `%LOCALAPPDATA%\jumelle` on Windows; none in WSL | - |
+| replaced and deleted Windows files | `~/.jumelle-stores` | `--store-dir` (same drive as the folder) |
+| replaced and deleted WSL files | `~/.local/state/jumelle` | `--wsl-store-dir` (same mount as the folder) |
+| the program in WSL | `~/.local/bin/jumelle-peer` | `--peer` |
+
+In WSL the folder must be writable by the default user, which runs the peer. Jumelle closes
+it to other users, but a program that runs **as that same user** can open it wherever it is:
+to keep an agent out, run it in a sandbox or container that shows it only the synced folder.
+
 ### Many repositories in one folder
 
 To sync a folder such as `C:\Docs` that holds many git repositories, without a Jumelle
@@ -503,7 +547,8 @@ picked up as they appear.
 - **The repositories' `.gitignore` files are not used.** Exclusions come only from
   `ignore`, `--ignore` and `.jumelleignore` at the top of the synced folder (gitignore
   syntax): list build outputs and dependencies there, or they are synced.
-- Nothing of Jumelle is written in `C:\Docs` (`up` sets `store-dir`; a file being received
+- Nothing of Jumelle is written in `C:\Docs` or `~/Docs` (`up` sets `store-dir` and
+  `wsl-store-dir`; on Windows a file being received
   appears for a moment under a `.jumelle-tmp-` name next to its final place), so the
   repositories need no `.gitignore` entry.
 
@@ -616,6 +661,7 @@ Each root holds a `.jumelle/` folder, which is never synced (add it to your `.gi
 With [`store-dir`](#windows-store-outside-the-folder-store-dir), the Windows side's is
 `<store-dir>\<pair>\` instead, with the same content plus `root` (the folder's NTFS
 identity); a `.jumelle` in the Windows folder is then still never synced.
+[`wsl-store-dir`](#wsl-store-outside-the-folder-wsl-store-dir) does the same in WSL.
 
 - `.jumelle/id`: a random **tree identity**. If a root's identity does not match the
   saved state (the folder was replaced, restored from a backup, or the WSL distribution
@@ -906,8 +952,8 @@ figures, caveats and public sources:
 - **"changed since it was reported as a frozen conflict"** (`jumelle resolve`): a side
   edited the file after the sync that froze it. Run `jumelle sync` (or look at `jumelle
   conflicts`), then resolve again.
-- **Linux folder on `/mnt/c/...`**: that is the Windows disk seen through 9P; pick a
-  folder under `~` instead.
+- **Linux folder on `/mnt/c/...`**, or on any other mount of a Windows folder: that is the
+  Windows disk seen through 9P; pick a folder under `~` instead.
 - **TCP transport refused or slow to start**: it depends on WSL localhost forwarding,
   which can be disabled by policy and takes about a second to expose a port. Prefer the
   default `stdio` transport, which is also faster.

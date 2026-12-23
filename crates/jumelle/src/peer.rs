@@ -18,7 +18,10 @@ use crate::{
     reconcile::{Displace, Move, Store},
     scan::{HashCache, ScanConfig, matcher, scan},
     scope::{Dirty, Wake},
-    store::{self, Bin, Meta, RestoreError, Restored},
+    store::{
+        self, Bin, Meta, RestoreError, Restored,
+        placed::{Ask, Placed, hollow},
+    },
     tempo::Timing,
     transfer::{Outcome, Pacing, parse, receive_files, send_files},
     tree::Tree,
@@ -59,7 +62,19 @@ pub fn serve(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
-    serve_with(root, input, output, Duplex::Full, None, None)
+    serve_with(root, None, input, output, Duplex::Full, None, None)
+}
+
+/// [`serve`] with the root's metadata folder at `store` instead of `<root>/.jumelle`
+/// (`wsl-store-dir`, ADR 0027). Linux only.
+pub fn serve_with_store(
+    root: &Path,
+    store: &Path,
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+) -> io::Result<()> {
+    let store = Placed::new(store.to_path_buf())?;
+    serve_with(root, Some(store), input, output, Duplex::Full, None, None)
 }
 
 /// How the data phase of a round uses the stream.
@@ -150,6 +165,7 @@ fn open_tree<'a>(tree: &'a mut Option<Tree>, root: &Path) -> io::Result<&'a Tree
 
 pub(crate) fn serve_with(
     root: &Path,
+    store: Option<Placed>,
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     duplex: Duplex,
@@ -188,11 +204,11 @@ pub(crate) fn serve_with(
                 continue;
             }
             Request::Preserved(query) => {
-                preserved(root, &mut tree, &query, &out)?;
+                preserved(root, store.as_ref(), &mut tree, &query, &out)?;
                 continue;
             }
             Request::Restore(request) => {
-                let reply = restore(root, &mut tree, &request);
+                let reply = restore(root, store.as_ref(), &mut tree, &request);
                 if let Some(t) = &tree {
                     t.reset();
                 }
@@ -223,6 +239,7 @@ pub(crate) fn serve_with(
         }
         let result = round(
             tree,
+            (root, store.as_ref()),
             &cfg,
             ignore,
             &mut cache,
@@ -244,6 +261,7 @@ pub(crate) fn serve_with(
 #[allow(clippy::too_many_arguments)]
 fn round(
     tree: &Tree,
+    place: (&Path, Option<&Placed>),
     cfg: &RoundConfig,
     ignore: Option<ignore::gitignore::Gitignore>,
     cache: &mut HashCache,
@@ -284,7 +302,7 @@ fn round(
             }
         });
         let result = (|| {
-            let (identity, meta) = open_meta(tree, cfg);
+            let (identity, meta) = open_meta(tree, place, cfg, scan_cfg.ignore.as_ref());
             out.message(&identity)?;
             let scanned = match pacer {
                 // On a thread of its own, which ends with it: Linux does not let a thread
@@ -399,9 +417,7 @@ fn round(
                     Default::default()
                 }
                 None => {
-                    return Err(invalid(
-                        "asked to change a folder without a usable .jumelle",
-                    ));
+                    return Err(invalid("asked to change a folder without a usable store"));
                 }
             };
             // Copies resolve folders again: the steps above may have changed them.
@@ -469,7 +485,24 @@ fn round(
 
 /// Opens the metadata folder of the root and reads its tree identity, creating it when
 /// the controller asks. A dry run creates nothing and only reads the identity.
-fn open_meta(tree: &Tree, cfg: &RoundConfig) -> (Identity, Option<Meta>) {
+fn open_meta(
+    tree: &Tree,
+    (root, store): (&Path, Option<&Placed>),
+    cfg: &RoundConfig,
+    ignore: Option<&ignore::gitignore::Gitignore>,
+) -> (Identity, Option<Meta>) {
+    if let Some(store) = store {
+        let ask = Ask {
+            create: cfg.create_identity,
+            dry_run: cfg.dry_run,
+        };
+        return match store.open(tree, root, ask) {
+            Ok((meta, Some(id))) if hollow(tree, ignore) => (Identity::Hollow(id), meta),
+            Ok((meta, Some(id))) => (Identity::Present(id), meta),
+            Ok((meta, None)) => (Identity::Missing, meta),
+            Err(e) => (Identity::Broken(e.to_string()), None),
+        };
+    }
     let identity = |id: io::Result<Option<[u8; 16]>>| match id {
         Ok(Some(id)) => Identity::Present(id),
         Ok(None) => Identity::Missing,
@@ -497,13 +530,17 @@ fn open_meta(tree: &Tree, cfg: &RoundConfig) -> (Identity, Option<Meta>) {
 /// Lists the versions kept in this root's stores (ADR 0013).
 fn preserved(
     root: &Path,
+    store: Option<&Placed>,
     tree: &mut Option<Tree>,
     query: &PreservedQuery,
     out: &SharedWriter,
 ) -> io::Result<()> {
     let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
-    let listed =
-        open_tree(tree, root).and_then(|t| store::list_kept(t, query.prefix.as_deref(), limit));
+    let prefix = query.prefix.as_deref();
+    let listed = open_tree(tree, root).and_then(|t| match store {
+        Some(store) => store::list_kept_in(store.current(t)?, prefix, limit),
+        None => store::list_kept(t, prefix, limit),
+    });
     match listed {
         Ok(kept) => {
             out.message(&Reply::Ready)?;
@@ -518,7 +555,12 @@ fn preserved(
 }
 
 /// Copies one kept version back into this root (ADR 0013).
-fn restore(root: &Path, tree: &mut Option<Tree>, r: &RestoreRequest) -> RestoreReply {
+fn restore(
+    root: &Path,
+    store: Option<&Placed>,
+    tree: &mut Option<Tree>,
+    r: &RestoreRequest,
+) -> RestoreReply {
     let tree = match open_tree(tree, root) {
         Ok(t) => t,
         Err(e) => return RestoreReply::Failed(format!("Linux folder: {e}")),
@@ -527,7 +569,15 @@ fn restore(root: &Path, tree: &mut Option<Tree>, r: &RestoreRequest) -> RestoreR
         Store::Trash => Bin::Trash,
         Store::Conflicts => Bin::Conflicts,
     };
-    match store::restore_kept(tree, bin, &r.batch, &r.path, &r.to, r.durability) {
+    let (batch, path, to) = (&r.batch, &r.path, &r.to);
+    let done = match store {
+        Some(store) => match store.current(tree) {
+            Ok(meta) => store::restore_kept_from(meta, tree, bin, batch, path, to, r.durability),
+            Err(e) => Err(RestoreError::Io(e)),
+        },
+        None => store::restore_kept(tree, bin, batch, path, to, r.durability),
+    };
+    match done {
         Ok(Restored::Copied(bytes)) => RestoreReply::Restored(bytes),
         Ok(Restored::AlreadyThere) => RestoreReply::AlreadyThere,
         Err(RestoreError::NotFound) => RestoreReply::NotFound,
@@ -570,9 +620,13 @@ pub(crate) fn expand_home(root: &Path) -> io::Result<PathBuf> {
 }
 
 /// Runs the peer for `root` over the given transport, using this process's stdio.
-/// This is what the `jumelle-peer` binary does.
-pub fn serve_peer(root: &Path, transport: Transport) -> io::Result<()> {
+/// This is what the `jumelle-peer` binary does. `store`: the root's metadata folder, when
+/// it is not `<root>/.jumelle` (`wsl-store-dir`, ADR 0027).
+pub fn serve_peer(root: &Path, store: Option<&Path>, transport: Transport) -> io::Result<()> {
     let root = expand_home(root)?;
+    let store = store
+        .map(|s| expand_home(s).and_then(Placed::new))
+        .transpose()?;
     // Limits come only from the controller, in the environment of the `wsl.exe` it
     // started (ADR 0023). The line on stderr tells it they were understood.
     let pacer = match peer_limits_from_env() {
@@ -593,7 +647,7 @@ pub fn serve_peer(root: &Path, transport: Transport) -> io::Result<()> {
     let stdin = raw_stdin()?;
     let stdout = raw_stdout()?;
     match transport {
-        Transport::WslStdio => serve_with(&root, stdin, stdout, Duplex::Full, None, pacer),
+        Transport::WslStdio => serve_with(&root, store, stdin, stdout, Duplex::Full, None, pacer),
         Transport::LocalTcp => {
             let (mut stdin, mut stdout) = (stdin, stdout);
             let mut key = [0; 32];
@@ -607,6 +661,7 @@ pub fn serve_peer(root: &Path, transport: Transport) -> io::Result<()> {
             authenticate(&mut auth, &key, true)?;
             serve_with(
                 &root,
+                store,
                 stream.try_clone()?,
                 stream,
                 Duplex::Half,

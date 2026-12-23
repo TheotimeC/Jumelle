@@ -80,10 +80,14 @@ impl FolderPair {
         self.validate()?;
         let limits = crate::limits::peer_env(&options);
         let limits = limits.as_deref();
+        let store = (options.wsl_store.as_deref())
+            .map(|dir| self.wsl_store_folder(dir))
+            .transpose()?;
+        let store = store.as_deref();
         let (input, output, link): (Box<dyn Read + Send>, Box<dyn Write + Send>, Link) =
             match transport {
                 Transport::WslStdio => {
-                    let (link, stdin, stdout) = self.spawn("stdio", limits)?;
+                    let (link, stdin, stdout) = self.spawn("stdio", limits, store)?;
                     let activity = Activity::new();
                     link.watch(activity.clone(), options.idle_timeout);
                     (
@@ -94,7 +98,7 @@ impl FolderPair {
                 }
                 Transport::LocalTcp => {
                     let (link, stream, (input, output)) =
-                        self.spawn_tcp(options.idle_timeout, limits)?;
+                        self.spawn_tcp(options.idle_timeout, limits, store)?;
                     // The WSL relay does not always forward a dead peer's reset: close the
                     // socket ourselves when the process ends.
                     link.close_on_exit(stream);
@@ -149,6 +153,23 @@ impl FolderPair {
         Ok(crate::store::external::External::new(store_dir.to_path_buf(), &key).folder())
     }
 
+    /// The folder in `store_dir` (a Linux path, absolute or `~/...`) that holds this
+    /// pair's WSL store (ADR 0027).
+    pub fn wsl_store_folder(&self, store_dir: &str) -> io::Result<String> {
+        let dir = store_dir.trim_end_matches('/');
+        let below = dir.strip_prefix('~').unwrap_or(dir);
+        let plain = |c: &str| !matches!(c, "" | "." | "..") && !c.contains(['\0', '\n']);
+        if !below.starts_with('/') || !below.split('/').skip(1).all(plain) {
+            return Err(invalid(format!(
+                "wsl-store-dir must be a Linux folder, ~/name or /path/name, not {store_dir:?}"
+            )));
+        }
+        let root = std::path::absolute(&self.windows_root)?;
+        let key = crate::session::session_key(&root, Some((&self.linux_root, &self.distribution)));
+        let name = crate::store::external::External::new(PathBuf::new(), &key).name;
+        Ok(format!("{dir}/{name}"))
+    }
+
     /// What waits for the user on this pair (frozen conflicts, changes held back by the
     /// mass-change guard), as the last sync or watch round recorded it in
     /// [`SyncOptions::state_dir`]. Does not start the peer, takes no lock and writes
@@ -168,8 +189,9 @@ impl FolderPair {
         &self,
         mode: &str,
         limits: Option<&str>,
+        store: Option<&str>,
     ) -> io::Result<(Link, ChildStdin, ChildStdout)> {
-        let mut command = self.command(mode, limits);
+        let mut command = self.command(mode, limits, store);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -191,7 +213,7 @@ impl FolderPair {
     }
 
     /// The `wsl.exe` command line of [`spawn`](Self::spawn), without its pipes.
-    fn command(&self, mode: &str, limits: Option<&str>) -> Command {
+    fn command(&self, mode: &str, limits: Option<&str>, store: Option<&str>) -> Command {
         let mut command = Command::new("wsl.exe");
         if let Some(value) = limits {
             let name = crate::limits::PEER_ENV;
@@ -221,6 +243,9 @@ impl FolderPair {
             command.creation_flags(CREATE_NO_WINDOW);
         }
         command.arg(mode).arg(&self.linux_root);
+        if let Some(store) = store {
+            command.args(["--store", store]);
+        }
         command
     }
 
@@ -231,13 +256,14 @@ impl FolderPair {
         &self,
         idle: Option<Duration>,
         limits: Option<&str>,
+        store: Option<&str>,
     ) -> io::Result<(Link, TcpStream, Streams)> {
         // Measured: the port shows up after 0.6 or 1.1 s (the relay polls); the last
         // start gets a long budget in case the machine is just very slow.
         let budgets = [4, 4, 20].map(Duration::from_secs);
         let mut last = None;
         for budget in budgets {
-            let (link, stdin, stdout) = self.spawn("tcp", limits)?;
+            let (link, stdin, stdout) = self.spawn("tcp", limits, store)?;
             match tcp(stdin, stdout, budget, idle) {
                 Ok((stream, streams)) => return Ok((link, stream, streams)),
                 Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
@@ -632,6 +658,13 @@ impl Link {
         }
         std::thread::sleep(Duration::from_millis(20));
         let said = decode_stderr(&lock(&self.stderr));
+        if said.starts_with("usage: jumelle-peer") {
+            return io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the peer in WSL is older than this jumelle and does not know wsl-store-dir: \
+                 update it with `jumelle install-peer` (or `jumelle up` in the folder)",
+            );
+        }
         if said.is_empty() {
             return e;
         }
@@ -810,7 +843,7 @@ mod tests {
             "v1;cpu=0.25;rate=52428800;priority=low;budget-ms=30000"
         );
         for peer in ["~/.local/bin/jumelle-peer", "/opt/jumelle-peer"] {
-            let command = pair(peer).command("stdio", Some(&value));
+            let command = pair(peer).command("stdio", Some(&value), None);
             assert_eq!(
                 env_of(&command, crate::limits::PEER_ENV),
                 Some(Some(value.clone()))
@@ -826,7 +859,7 @@ mod tests {
                     .all(|a| !a.to_string_lossy().contains("rate=")),
                 "never an argument"
             );
-            let unlimited = pair(peer).command("stdio", None);
+            let unlimited = pair(peer).command("stdio", None, None);
             assert_eq!(env_of(&unlimited, crate::limits::PEER_ENV), Some(None));
             assert_eq!(env_of(&unlimited, "WSLENV"), None);
         }

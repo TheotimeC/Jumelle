@@ -47,6 +47,14 @@ pub struct UpArgs {
     /// Linux path of jumelle-peer [default: ~/.local/bin/jumelle-peer].
     #[arg(long)]
     peer: Option<String>,
+    /// Where Jumelle keeps its own files on Windows (replaced and deleted files), outside
+    /// the folder and on its drive [default: ~/.jumelle-stores].
+    #[arg(long, value_name = "FOLDER")]
+    store_dir: Option<String>,
+    /// The same in WSL, ~/... or absolute, on the mount of the WSL folder
+    /// [default: ~/.local/state/jumelle].
+    #[arg(long, value_name = "FOLDER")]
+    wsl_store_dir: Option<String>,
     /// Do not start the daemon at logon (an entry that exists stays).
     #[arg(long)]
     no_autostart: bool,
@@ -342,6 +350,18 @@ fn differs(args: &UpArgs, r: &Resolved) -> Option<&'static str> {
     if args.peer.as_deref().is_some_and(|p| p != r.pair.peer) {
         return Some("--peer");
     }
+    if let Some(dir) = &args.store_dir {
+        let asked = config::store_dir(dir, None, config::home_dir().as_deref()).ok();
+        let same = (asked.as_deref().zip(r.store_dir.as_deref()))
+            .is_some_and(|(a, b)| place(a, b) == Place::Same);
+        if !same {
+            return Some("--store-dir");
+        }
+    }
+    let wsl = |s: &Option<String>| s.as_deref().map(trimmed);
+    if args.wsl_store_dir.is_some() && wsl(&args.wsl_store_dir) != wsl(&r.wsl_store_dir) {
+        return Some("--wsl-store-dir");
+    }
     (!args.ignore.is_empty()).then_some("--ignore")
 }
 
@@ -485,11 +505,74 @@ struct Look {
     home: String,
     /// The WSL folders of the known sessions, in their order.
     others: Vec<String>,
+    /// The user can create folders next to the WSL folder.
+    beside: bool,
+    mounts: Vec<setup::Mount>,
 }
+
+impl Look {
+    /// The mount `path` is on: its index in the table.
+    fn mount_of(&self, path: &str) -> Option<usize> {
+        (self.mounts.iter().enumerate())
+            .filter(|(_, m)| below(path, &m.target))
+            .max_by_key(|(i, m)| (m.target.trim_end_matches('/').len(), *i))
+            .map(|(i, _)| i)
+    }
+
+    /// The mounts inside the WSL folder.
+    fn inside(&self) -> impl Iterator<Item = &setup::Mount> {
+        (self.mounts.iter()).filter(|m| m.target != self.real && below(&m.target, &self.real))
+    }
+
+    /// Refuses a `wsl-store-dir` the user chose that cannot work (the peer checks it again,
+    /// with links resolved).
+    fn check_store(&self, dir: &str) -> io::Result<()> {
+        let full = match dir.strip_prefix('~') {
+            Some(rest) => format!("{}{rest}", self.home.trim_end_matches('/')),
+            None => dir.to_owned(),
+        };
+        if (self.others.iter().chain([&self.real])).any(|o| below(&full, o)) {
+            return Err(invalid(format!(
+                "--wsl-store-dir {} is inside a synced folder: choose one outside",
+                printable(dir)
+            )));
+        }
+        if self.mount_of(&full) != self.mount_of(&self.real) {
+            return Err(invalid(format!(
+                "--wsl-store-dir {} is not on the same mount as {}: replaced and deleted files \
+                 are moved there. Choose a folder on that mount",
+                printable(dir),
+                printable(&self.real)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Where the WSL side keeps its identity, trash and conflicts (`wsl-store-dir`):
+    /// outside the folder, on its mount (a kept version is moved there), and in no other
+    /// synced folder. `None` if there is no such place.
+    fn store(&self) -> Option<String> {
+        let mount = self.mount_of(&self.real);
+        let fits = |dir: &str| {
+            mount.is_some()
+                && self.mount_of(dir) == mount
+                && !(self.others.iter().chain([&self.real])).any(|o| below(dir, o))
+        };
+        if fits(&format!("{}/{WSL_STORES}", self.home.trim_end_matches('/'))) {
+            return Some(format!("~/{WSL_STORES}"));
+        }
+        let (parent, _) = self.real.rsplit_once('/')?;
+        let beside = format!("{parent}/.jumelle-stores");
+        (self.beside && fits(&beside)).then_some(beside)
+    }
+}
+
+/// The usual `wsl-store-dir`, below the home folder: state of a program, as XDG names it.
+const WSL_STORES: &str = ".local/state/jumelle";
 
 fn look(distro: &str, linux: &str, known: &[Known]) -> io::Result<Look> {
     let script = format!(
-        r#"real() {{ {0}; readlink -m -- "$p" 2>/dev/null || echo "$p"; }}; {0}; echo "$WSL_DISTRO_NAME"; if [ -d "$p" ]; then if [ -n "$(ls -A "$p" 2>/dev/null | head -n 1)" ]; then echo used; else echo empty; fi; elif [ -e "$p" ]; then echo other; else echo missing; fi; real "$p"; real "$HOME"; shift; for k; do real "$k"; done"#,
+        r#"real() {{ {0}; readlink -m -- "$p" 2>/dev/null || echo "$p"; }}; {0}; echo "$WSL_DISTRO_NAME"; if [ -d "$p" ]; then if [ -n "$(ls -A "$p" 2>/dev/null | head -n 1)" ]; then echo used; else echo empty; fi; elif [ -e "$p" ]; then echo other; else echo missing; fi; real "$p"; real "$HOME"; dir=$1; shift; for k; do real "$k"; done; d=$(real "$dir"); while d=$(dirname -- "$d"); [ ! -e "$d" ]; do :; done; if [ -w "$d" ]; then echo beside; else echo closed; fi; cat /proc/mounts"#,
         setup::EXPAND
     );
     let out = setup::wsl(distro)
@@ -525,7 +608,13 @@ fn parse_look(said: &str, known: usize) -> Option<Look> {
         },
         real: lines.next().filter(|p| p.starts_with('/'))?.to_owned(),
         home: lines.next().filter(|p| p.starts_with('/'))?.to_owned(),
-        others: lines.map(str::to_owned).collect(),
+        others: lines.by_ref().take(known).map(str::to_owned).collect(),
+        beside: match lines.next()? {
+            "beside" => true,
+            "closed" => false,
+            _ => return None,
+        },
+        mounts: setup::mounts(&lines.collect::<Vec<_>>().join("\n")),
     };
     (look.others.len() == known).then_some(look)
 }
@@ -554,6 +643,26 @@ fn check_look(look: &Look, linux: &str, chosen: bool, known: &[Known]) -> io::Re
             "{} is the Windows drive itself ({}): choose a folder in WSL, such as ~/app",
             printable(linux),
             printable(&look.real)
+        )));
+    }
+    let on = look.mount_of(&look.real).map(|i| &look.mounts[i]);
+    if let Some((at, source)) = on.and_then(|m| Some((&m.target, m.windows.as_ref()?))) {
+        return Err(invalid(format!(
+            "{} is not a folder of WSL: it is on {}, the Windows folder {} seen from WSL, so it \
+             has the same files already, slowly. Choose a folder in WSL itself, such as ~/app, \
+             for programs to work in instead",
+            printable(linux),
+            printable(at),
+            printable(source)
+        )));
+    }
+    if let Some(m) = look.inside().find(|m| m.windows.is_some()) {
+        return Err(invalid(format!(
+            "{} holds a Windows folder: {} is mounted on {}. Its files would be copied from \
+             Windows to Windows. Unmount it, or choose another folder with --wsl",
+            printable(linux),
+            printable(m.windows.as_deref().unwrap_or_default()),
+            printable(&m.target)
         )));
     }
     if below(&look.home, &look.real) {
@@ -633,12 +742,44 @@ fn store_for(root: &Path, home: Option<&Path>) -> Option<String> {
     Some(format!(r"{wanted}\.jumelle-stores"))
 }
 
+/// The `--store-dir` the user chose, absolute, or why it cannot be used.
+fn checked_store(dir: &str, pair: &FolderPair) -> io::Result<String> {
+    let store = config::store_dir(dir, None, config::home_dir().as_deref())?;
+    config::check_store_dir(&store, &pair.windows_root)?;
+    pair.check_windows_store(&store)?;
+    store
+        .into_os_string()
+        .into_string()
+        .map_err(|_| invalid("--store-dir is not valid Unicode".into()))
+}
+
+/// Creates the folder the user chose for the WSL store, for its user only when it is new,
+/// so that one that cannot be written is refused before anything is set up.
+fn make_wsl_folder(distro: &str, dir: &str) -> io::Result<()> {
+    let script = format!(
+        r#"{}; umask 077; mkdir -p -- "$p" && [ -w "$p" ] && [ -x "$p" ]"#,
+        setup::EXPAND
+    );
+    let out = setup::wsl(distro)
+        .args(["/bin/sh", "-c", &script, "sh", dir])
+        .output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "--wsl-store-dir {} cannot be used by the default user of WSL: {}",
+        printable(dir),
+        printable(&setup::failure_text(&out))
+    )))
+}
+
 struct Settings<'a> {
     windows: &'a Path,
     linux: &'a str,
     distro: &'a str,
     peer: Option<&'a str>,
     store: Option<&'a str>,
+    wsl_store: Option<&'a str>,
     mode: Option<Mode>,
     ignore: &'a [String],
 }
@@ -665,8 +806,8 @@ fn config_text(s: &Settings<'_>) -> String {
          linux = {}\n\
          distro = {}\n\
          {}\
-         # Replaced and deleted Windows files are kept here, not in the project.\n\
-         {}\
+         # Replaced and deleted files are kept here on each side, not in the project.\n\
+         {}{}\
          mode = {}   # or \"push-only\" (WSL -> Windows), \"pull-only\", \"paused\"\n\
          \n\
          # Never synced (gitignore syntax). `.git` never is.\n\
@@ -684,6 +825,7 @@ fn config_text(s: &Settings<'_>) -> String {
         toml_string(s.distro),
         set("peer", s.peer),
         set("store-dir", s.store),
+        set("wsl-store-dir", s.wsl_store),
         toml_string(&s.mode.unwrap_or_default().to_string()),
     )
 }
@@ -833,6 +975,17 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
         ));
     }
 
+    if let Some(dir) = args.wsl_store_dir.as_deref().filter(|_| is_new) {
+        check_linux(dir).map_err(|_| {
+            invalid(format!(
+                "--wsl-store-dir must be ~/name or /path/name, not {:?}",
+                printable(dir)
+            ))
+        })?;
+        look.check_store(dir)?;
+        make_wsl_folder(&distro, dir)?;
+    }
+
     // From here on, things change.
     if let Some(done) = setup::ensure_peer(&distro, &peer)? {
         say(&done);
@@ -850,8 +1003,11 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
             linux_root: linux.clone(),
             peer: peer.clone(),
         };
-        let mut store = store_for(&root, config::home_dir().as_deref());
-        if let Some(text) = &store {
+        let mut store = match &args.store_dir {
+            Some(dir) => Some(checked_store(dir, &pair)?),
+            None => store_for(&root, config::home_dir().as_deref()),
+        };
+        if let Some(text) = store.as_ref().filter(|_| args.store_dir.is_none()) {
             let checked = config::store_dir(text, None, config::home_dir().as_deref())
                 .and_then(|dir| pair.check_windows_store(&dir));
             if let Err(e) = checked {
@@ -863,9 +1019,27 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
                 store = None;
             }
         }
+        let wsl_store = match &args.wsl_store_dir {
+            Some(dir) => Some(dir.trim_end_matches('/').to_owned()),
+            None => look.store(),
+        };
+        if wsl_store.is_none() {
+            say(&format!(
+                "note: in WSL, replaced and deleted files are kept in {linux}/.jumelle, inside \
+                 the project: there is no other place for them on the mount it is on"
+            ));
+        }
+        for m in look.inside() {
+            say(&format!(
+                "note: {} is a mount of its own inside the project: files there can be added \
+                 but not replaced or deleted by a sync",
+                m.target
+            ));
+        }
         std::fs::create_dir_all(&dir)?;
         let text = if let Source::Own(_, _, own) = &source {
-            let (text, left_out) = config::text_for_copy(own, &pair, store.as_deref())?;
+            let (text, left_out) =
+                config::text_for_copy(own, &pair, store.as_deref(), wsl_store.as_deref())?;
             if !left_out.is_empty() {
                 say(&format!(
                     "note: not taken over from the project's {}: {} (set them in the settings \
@@ -886,6 +1060,7 @@ pub fn up(args: &UpArgs) -> io::Result<u8> {
                 distro: &distro,
                 peer: args.peer.as_deref(),
                 store: store.as_deref(),
+                wsl_store: wsl_store.as_deref(),
                 mode: args.mode.map(Mode::from),
                 ignore: &args.ignore,
             })
@@ -1240,14 +1415,16 @@ mod tests {
         );
         let mut pair = resolve_file(&own).unwrap().pair;
         pair.windows_root = app.clone();
-        let (text, left_out) = config::text_for_copy(&own, &pair, Some("~/.kept")).unwrap();
+        let (text, left_out) =
+            config::text_for_copy(&own, &pair, Some("~/.kept"), Some("~/.kept-wsl")).unwrap();
         assert_eq!(left_out, ["mass-delete", "store-dir"]);
         assert!(!text.contains("mass-delete"), "{text}");
-        std::fs::write(&copy, text).unwrap();
+        std::fs::write(&copy, &text).unwrap();
         let c = resolve_file(&copy).unwrap();
         assert_eq!(c.pair.windows_root, app);
         assert_eq!(c.mode, Mode::PushOnly);
         assert!(c.store_dir.is_some_and(|s| s.ends_with(".kept")));
+        assert!(text.contains("wsl-store-dir = \"~/.kept-wsl\""), "{text}");
         assert_eq!(c.watch.debounce, Duration::from_secs(1));
         std::fs::write(&own, "windows = '.'\nlinux = '~/.ssh'\n").unwrap();
         assert_eq!(
@@ -1269,6 +1446,7 @@ mod tests {
             distro: "Ubuntu-24.04",
             peer: None,
             store: Some("~/.jumelle-stores"),
+            wsl_store: Some("~/.local/state/jumelle"),
             mode: Some(Mode::PushOnly),
             ignore: &ignore,
         };
@@ -1381,6 +1559,8 @@ mod tests {
             found,
             real: real.into(),
             others: vec!["/home/me/docs".into()],
+            beside: true,
+            mounts: setup::mounts(TABLE),
         };
         let docs = [known_at("docs", Path::new("/w/docs"), "~/docs")];
         let check = |real: &str, found, chosen| {
@@ -1416,16 +1596,122 @@ mod tests {
         assert!(check_look(&look, "~/docs", false, &[elsewhere]).is_ok());
     }
 
+    /// `C:` mounted as usual, `C:\Docs` alone somewhere else and inside a WSL folder, a
+    /// data disk, and a folder that is a mount of its own.
+    const TABLE: &str = "/dev/sdc / ext4 rw 0 0\n\
+        C:\\134 /mnt/c 9p rw,aname=drvfs;path=C:\\ 0 0\n\
+        C:\\134Docs /srv/docs 9p rw,aname=drvfs;path=C:\\Docs 0 0\n\
+        C:\\134My\\040Docs /home/me/mixed/win\\040docs drvfs rw 0 0\n\
+        /dev/sdd /data ext4 rw 0 0\n\
+        /dev/sdd /srv/own ext4 rw 0 0\n\
+        /dev/sdd /home/me/part/data ext4 rw 0 0\n";
+
+    /// A Windows folder can be mounted anywhere, not only under /mnt/<letter>.
+    #[test]
+    fn a_windows_folder_mounted_in_wsl_is_never_the_wsl_side() {
+        let look = |real: &str| Look {
+            distro: "Ubuntu".into(),
+            home: "/home/me".into(),
+            found: Found::Used,
+            real: real.into(),
+            others: Vec::new(),
+            beside: true,
+            mounts: setup::mounts(TABLE),
+        };
+        let check = |real: &str| check_look(&look(real), "~/x", true, &[]);
+        for (bad, why) in [
+            ("/srv/docs", r"C:\Docs"),
+            ("/srv/docs/app", r"C:\Docs"),
+            ("/home/me/mixed", r"C:\My Docs"),
+            ("/home/me/mixed/win docs/app", r"C:\My Docs"),
+        ] {
+            let e = check(bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        for good in [
+            "/srv/docs2",
+            "/home/me/mixed2",
+            "/data/docs",
+            "/home/me/part",
+        ] {
+            assert!(check(good).is_ok(), "{good}");
+        }
+        assert_eq!(look("/home/me/part").inside().count(), 1);
+        assert_eq!(look("/home/me/app").inside().count(), 0);
+    }
+
+    #[test]
+    fn the_wsl_store_is_outside_the_folder_on_its_mount() {
+        let store = |real: &str, beside: bool, other: &str| {
+            Look {
+                distro: "Ubuntu".into(),
+                home: "/home/me".into(),
+                found: Found::Empty,
+                real: real.into(),
+                others: vec![other.into()],
+                beside,
+                mounts: setup::mounts(TABLE),
+            }
+            .store()
+        };
+        let home = Some("~/.local/state/jumelle".to_owned());
+        assert_eq!(store("/home/me/Docs", false, "/x"), home);
+        assert_eq!(store("/srv/app", false, "/x"), home, "the same disk");
+        // Another disk: next to the folder, if the user may write there.
+        let beside = Some("/data/.jumelle-stores".to_owned());
+        assert_eq!(store("/data/docs", true, "/x"), beside);
+        assert_eq!(store("/data/docs", false, "/x"), None);
+        assert_eq!(
+            store("/data/docs", true, "/data"),
+            None,
+            "in another's folder"
+        );
+        // A mount of its own has nothing beside it on the same mount.
+        assert_eq!(store("/srv/own", true, "/x"), None);
+        let chosen = |dir: &str| {
+            Look {
+                distro: "Ubuntu".into(),
+                home: "/home/me".into(),
+                found: Found::Empty,
+                real: "/home/me/Docs".into(),
+                others: vec!["/home/me/other".into()],
+                beside: true,
+                mounts: setup::mounts(TABLE),
+            }
+            .check_store(dir)
+            .is_ok()
+        };
+        assert!(chosen("~/.x/y") && chosen("/var/lib/x") && chosen("/home/me/Docs2"));
+        for bad in [
+            "~/Docs/x",
+            "/home/me/Docs",
+            "~/other/x",
+            "/data/x",
+            "/mnt/c/x",
+        ] {
+            assert!(!chosen(bad), "{bad}");
+        }
+        // Never in the folder itself, nor in another session's.
+        let beside = Some("/home/me/.jumelle-stores".to_owned());
+        assert_eq!(store("/home/me/.local", true, "/x"), beside);
+        assert_eq!(store("/home/me/app", true, "/home/me/.local"), beside);
+    }
+
     #[test]
     fn the_look_into_wsl_is_parsed_strictly() {
         assert_eq!(
-            parse_look("Ubuntu\nused\n/home/me/app\n/home/me\n/data/docs\n", 1),
+            parse_look(
+                "Ubuntu\nused\n/home/me/app\n/home/me\n/data/docs\nbeside\n/dev/sdc / ext4 rw 0 0\n",
+                1
+            ),
             Some(Look {
                 distro: "Ubuntu".into(),
                 home: "/home/me".into(),
                 found: Found::Used,
                 real: "/home/me/app".into(),
                 others: vec!["/data/docs".into()],
+                beside: true,
+                mounts: setup::mounts("/dev/sdc / ext4 rw 0 0"),
             })
         );
         for bad in [
@@ -1435,6 +1721,8 @@ mod tests {
             "Ubuntu\nused\n/a",
             "Ubuntu\nused\n/a\n/home/me",
             "Ubuntu\nused\n/a\n/home/me\n/b\n/c",
+            "Ubuntu\nused\n/a\n/home/me\n/b\n/c\nbeside",
+            "Ubuntu\nused\n/a\n/home/me\n/b",
         ] {
             assert_eq!(parse_look(bad, 1), None, "{bad:?}");
         }

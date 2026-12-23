@@ -167,11 +167,13 @@ fn install(args: &InstallArgs) -> io::Result<(String, String)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child
+    let written = child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("no stdin"))?
-        .write_all(&bytes)?;
+        .write_all(&bytes);
+    // A script that stopped early (a folder it cannot create) also breaks the pipe: what
+    // it said comes first.
     let out = child.wait_with_output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
@@ -179,6 +181,7 @@ fn install(args: &InstallArgs) -> io::Result<(String, String)> {
             printable(&failure_text(&out))
         )));
     }
+    written?;
     let said = text(&out.stdout);
     let (name, version) = said.split_once('\n').unwrap_or(("", said.as_str()));
     Ok((version.trim().to_owned(), name.trim().to_owned()))
@@ -429,6 +432,26 @@ pub(crate) fn windows_mounts(table: &str) -> Vec<WindowsMount> {
         }
     }
     found
+}
+
+/// A mount point of the distribution.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Mount {
+    pub target: String,
+    /// What Windows folder or drive it shows, if it is one.
+    pub windows: Option<String>,
+}
+
+/// Every mount of `/proc/mounts`, in its order (a later one hides an earlier one).
+pub(crate) fn mounts(table: &str) -> Vec<Mount> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let target = unescape_mount_field(line.split_whitespace().nth(1)?);
+            let windows = windows_mounts(line).pop().map(|m| m.source);
+            Some(Mount { target, windows })
+        })
+        .collect()
 }
 
 /// Where Docker Desktop mounts, for every distribution at once, the Windows files and

@@ -90,6 +90,7 @@ fn connect(
     let thread = std::thread::spawn(move || {
         serve_with(
             &root,
+            None,
             from_controller,
             to_controller,
             Duplex::Full,

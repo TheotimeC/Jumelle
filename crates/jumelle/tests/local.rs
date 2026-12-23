@@ -3,7 +3,7 @@
 
 use jumelle::{
     ConflictPolicy, Direction, Durability, PreservedId, PreservedStore, Progress, RestoreOutcome,
-    Session, Side, SkipReason, SyncOptions, SyncReport, serve,
+    Session, Side, SkipReason, SyncOptions, SyncReport, serve, serve_with_store,
 };
 use std::{
     fs,
@@ -17,6 +17,8 @@ struct Pair {
     _tmp: tempfile::TempDir,
     local: PathBuf,
     remote: PathBuf,
+    /// The WSL side's store when it is not in `remote` (`wsl-store-dir`, ADR 0027).
+    store: Option<PathBuf>,
 }
 
 impl Pair {
@@ -30,6 +32,7 @@ impl Pair {
             _tmp: tmp,
             local,
             remote,
+            store: None,
         }
     }
 
@@ -37,7 +40,11 @@ impl Pair {
         let (from_peer, to_controller) = io::pipe()?;
         let (from_controller, to_peer) = io::pipe()?;
         let root = self.remote.clone();
-        let peer = std::thread::spawn(move || serve(&root, from_controller, to_controller));
+        let store = self.store.clone();
+        let peer = std::thread::spawn(move || match store {
+            Some(store) => serve_with_store(&root, &store, from_controller, to_controller),
+            None => serve(&root, from_controller, to_controller),
+        });
         let session = Session::from_streams(&self.local, from_peer, to_peer, options)?;
         Ok(Connected {
             session: Some(session),
@@ -2055,6 +2062,11 @@ fn crash_loop_options(state: &Path, store: Option<&Path>, limited: bool) -> Sync
     })
 }
 
+/// Where the crash loop's external store `store` (empty: none) is the WSL side's.
+fn wsl_store(store: &str) -> Option<PathBuf> {
+    (cfg!(not(windows)) && !store.is_empty()).then(|| Path::new(store).join("pair"))
+}
+
 /// The child of `a_sync_killed_at_random_points_loses_nothing_and_converges`: one sync,
 /// controller and peer in this process, killed by the parent at a random moment. Does
 /// nothing in a normal test run.
@@ -2071,8 +2083,9 @@ fn crash_loop_child() -> io::Result<()> {
         _tmp: tempfile::tempdir()?,
         local: local.into(),
         remote: remote.into(),
+        store: wsl_store(store),
     };
-    let store = (!store.is_empty()).then(|| Path::new(store));
+    let store = (cfg!(windows) && !store.is_empty()).then(|| Path::new(store));
     pair.sync(crash_loop_options(Path::new(state), store, limited == "1"))?;
     Ok(())
 }
@@ -2183,6 +2196,14 @@ fn a_sync_killed_at_random_points_loses_nothing_with_an_external_windows_store()
     crash_loop(true, false)
 }
 
+/// The crash loop with the WSL side's store outside its folder (`wsl-store-dir`,
+/// ADR 0027).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sync_killed_at_random_points_loses_nothing_with_an_external_wsl_store() -> io::Result<()> {
+    crash_loop(true, false)
+}
+
 /// The crash loop with an external Windows store and `[limits]` that make its rounds
 /// sleep (ADR 0023): kills land in paced copies, the pause before the intent and urgent
 /// replacements, and still no version is lost. Shorter by default (12 iterations).
@@ -2211,10 +2232,20 @@ fn crash_loop(external: bool, limited: bool) -> io::Result<()> {
     );
     let seed = env("JUMELLE_CRASH_LOOP_SEED", 1);
     let mut rng = Lcg(seed);
-    let p = Pair::new();
-    let base = p._tmp.path();
+    let mut p = Pair::new();
+    let base = p._tmp.path().to_path_buf();
     let (state, aside) = (base.join("state"), base.join("aside"));
     let store = external.then(|| base.join("stores"));
+    if let Some(store) = &store {
+        p.store = wsl_store(&store.display().to_string());
+    }
+    // The side whose store is outside its folder, and the options of that on Windows.
+    let external_side = if cfg!(windows) {
+        Side::Windows
+    } else {
+        Side::Wsl
+    };
+    let windows_store = store.as_deref().filter(|_| cfg!(windows));
     fs::create_dir(&aside)?;
     let written: std::cell::RefCell<BTreeSet<u64>> = Default::default();
     let write_new = |rng: &mut Lcg, path: &Path| -> io::Result<u64> {
@@ -2339,13 +2370,13 @@ fn crash_loop(external: bool, limited: bool) -> io::Result<()> {
                 }
             }
         }
-        // With `store-dir`, a Windows folder left without any file is refused on purpose
-        // (ADR 0022, tested on its own): leave one.
+        // With an external store, a folder left without any file is refused on purpose
+        // (ADR 0022 and 0027, tested on its own): leave one.
         let is_file = |f: &String| !f.contains(".jumelle-tmp-");
-        if external && !listing(&p.path(Side::Windows, "")).iter().any(is_file) {
+        if external && !listing(&p.path(external_side, "")).iter().any(is_file) {
             let path = random_path(&mut rng);
-            let id = write_new(&mut rng, &p.path(Side::Windows, &path))?;
-            changed[0].insert(path, Some(id));
+            let id = write_new(&mut rng, &p.path(external_side, &path))?;
+            changed[usize::from(external_side == Side::Wsl)].insert(path, Some(id));
         }
         if let Some((agreed, _)) = &baseline {
             for (s, side) in [Side::Windows, Side::Wsl].into_iter().enumerate() {
@@ -2522,7 +2553,7 @@ fn crash_loop(external: bool, limited: bool) -> io::Result<()> {
     );
 
     // No more kills: two syncs converge, a third does nothing.
-    let options = crash_loop_options(&state, store.as_deref(), limited);
+    let options = crash_loop_options(&state, windows_store, limited);
     p.sync(options.clone())?;
     let second = p.sync(options.clone())?;
     assert!(second.skipped.is_empty(), "{:?}", second.skipped);
@@ -2571,8 +2602,8 @@ fn crash_loop(external: bool, limited: bool) -> io::Result<()> {
     );
     if external {
         assert!(
-            !p.local.join(".jumelle").exists(),
-            "an external store leaves nothing in the Windows folder"
+            !p.path(external_side, ".jumelle").exists(),
+            "an external store leaves nothing in its folder"
         );
     }
     Ok(())
@@ -2844,6 +2875,210 @@ mod reported {
         let blocked = of_kind(&events, "blocked");
         assert_eq!(blocked.len(), 3);
         assert!(blocked.iter().all(|e| e["reason"] == "InvalidName"));
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The WSL store outside the folder (`wsl-store-dir`, ADR 0027). Linux only.
+// ---------------------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod external_wsl_store {
+    use super::*;
+
+    struct Ext {
+        p: Pair,
+        store: PathBuf,
+        state: PathBuf,
+    }
+
+    impl Ext {
+        /// Two folders in sync, `a.txt` and `dir/b.txt`, with a saved state.
+        fn new() -> io::Result<Self> {
+            let mut p = Pair::new();
+            let store = p._tmp.path().join("home/state/pair");
+            let state = p._tmp.path().join("state");
+            p.store = Some(store.clone());
+            p.write(Side::Windows, "a.txt", b"a1");
+            p.write(Side::Wsl, "dir/b.txt", b"b1");
+            let x = Self { p, store, state };
+            assert!(x.sync()?.is_converged());
+            Ok(x)
+        }
+
+        fn options(&self) -> SyncOptions {
+            SyncOptions::default().state_dir(Some(self.state.clone()))
+        }
+
+        fn sync(&self) -> io::Result<SyncReport> {
+            self.p.sync(self.options())
+        }
+
+        fn error(&self) -> String {
+            match self.sync() {
+                Ok(r) => panic!("the sync should have been refused: {r:?}"),
+                Err(e) => e.to_string(),
+            }
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn nothing_of_jumelle_is_in_the_wsl_folder_and_kept_versions_come_back() -> io::Result<()> {
+        let x = Ext::new()?;
+        let p = &x.p;
+        assert_eq!(names(&p.remote), ["a.txt", "dir"]);
+        assert_eq!(names(&x.store), ["conflicts", "id", "root", "trash"]);
+        // Closed to the other users of the distribution.
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&x.store)?.permissions().mode() & 0o777, 0o700);
+        p.write(Side::Windows, "a.txt", b"a2");
+        fs::remove_file(p.path(Side::Windows, "dir/b.txt"))?;
+        let mut c = p.connect(x.options())?;
+        assert!(c.sync()?.is_converged());
+        assert_eq!(p.read(Side::Wsl, "a.txt").unwrap(), b"a2");
+        assert!(!p.path(Side::Wsl, "dir/b.txt").exists());
+        assert_eq!(names(&p.remote), ["a.txt", "dir"]);
+        let session = c.session.as_mut().unwrap();
+        let kept = session.preserved(Some(Side::Wsl), None)?;
+        let paths: Vec<&str> = kept.iter().map(|k| k.id.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "dir/b.txt"]);
+        let done = session.restore(Side::Wsl, &kept[1].id, None)?;
+        assert_eq!(done, RestoreOutcome::Restored { bytes: 2 });
+        assert!(c.sync()?.is_converged());
+        assert_eq!(p.read(Side::Windows, "dir/b.txt").unwrap(), b"b1");
+        assert_eq!(names(&p.remote), ["a.txt", "dir"]);
+        Ok(())
+    }
+
+    /// A pair that was synced with its `.jumelle` in the folder goes on from its state.
+    #[test]
+    fn a_jumelle_folder_from_before_is_moved_with_what_it_keeps() -> io::Result<()> {
+        let mut x = Ext::new()?;
+        fs::rename(&x.store, x.p.path(Side::Wsl, ".jumelle"))?;
+        fs::remove_file(x.p.path(Side::Wsl, ".jumelle/root"))?;
+        x.p.store = None;
+        x.p.write(Side::Windows, "a.txt", b"a2");
+        assert!(x.sync()?.is_converged());
+        let id = fs::read(x.p.path(Side::Wsl, ".jumelle/id"))?;
+
+        x.p.store = Some(x.store.clone());
+        // A dry run moves nothing; listing finds the versions where they are.
+        x.p.sync(x.options().dry_run(true))?;
+        assert!(x.p.path(Side::Wsl, ".jumelle/id").exists());
+        let listed = |x: &Ext| -> io::Result<usize> {
+            let mut c = x.p.connect(x.options())?;
+            Ok(c.session
+                .as_mut()
+                .unwrap()
+                .preserved(Some(Side::Wsl), None)?
+                .len())
+        };
+        assert_eq!(listed(&x)?, 1);
+        fs::remove_file(x.p.path(Side::Windows, "dir/b.txt"))?;
+        let r = x.sync()?;
+        assert_eq!(r.deleted.len(), 1, "not a first sync: {r:?}");
+        assert_eq!(names(&x.p.remote), ["a.txt", "dir"]);
+        assert_eq!(fs::read(x.store.join("id"))?, id);
+        assert_eq!(listed(&x)?, 2);
+
+        // One that appears later (anything in WSL can create it) changes nothing.
+        x.p.write(
+            Side::Wsl,
+            ".jumelle/id",
+            b"00000000000000000000000000000000\n",
+        );
+        x.p.write(Side::Wsl, "new", b"n");
+        assert!(x.sync()?.is_converged());
+        assert_eq!(x.p.read(Side::Windows, "new").unwrap(), b"n");
+        let windows_id = x.p.read(Side::Windows, ".jumelle/id").unwrap();
+        assert!(!windows_id.starts_with(b"0000000000"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_deleted_and_created_again_is_not_read_as_deletions() -> io::Result<()> {
+        let x = Ext::new()?;
+        fs::rename(&x.p.remote, x.p._tmp.path().join("old"))?;
+        fs::create_dir(&x.p.remote)?;
+        x.p.write(Side::Wsl, "other", b"o");
+        let text = x.error();
+        assert!(text.contains("--reset-state"), "{text}");
+        assert_eq!(names(&x.p.remote), ["other"]);
+        assert_eq!(x.p.read(Side::Windows, "a.txt").unwrap(), b"a1");
+        x.p.sync(x.options().reset_state(true))?;
+        assert_eq!(listing(&x.p.remote), ["a.txt", "dir/b.txt", "other"]);
+        assert!(x.sync()?.is_converged());
+        Ok(())
+    }
+
+    #[test]
+    fn an_emptied_folder_is_not_read_as_deletions() -> io::Result<()> {
+        let x = Ext::new()?;
+        let empty = |side| -> io::Result<()> {
+            fs::remove_file(x.p.path(side, "a.txt"))?;
+            fs::remove_dir_all(x.p.path(side, "dir"))
+        };
+        empty(Side::Wsl)?;
+        fs::create_dir_all(x.p.path(Side::Wsl, "left/empty"))?;
+        let text = x.error();
+        assert!(text.contains("holds no synced file"), "{text}");
+        assert_eq!(listing(&x.p.local), ["a.txt", "dir/b.txt"]);
+        // The remedies the message names.
+        x.p.sync(x.options().reset_state(true))?;
+        assert_eq!(listing(&x.p.remote), ["a.txt", "dir/b.txt"]);
+        empty(Side::Wsl)?;
+        x.error();
+        empty(Side::Windows)?;
+        assert!(x.sync()?.is_converged());
+        // Any other file left: ordinary deletions.
+        x.p.write(Side::Windows, "c", b"c");
+        x.p.write(Side::Windows, "d", b"d");
+        x.sync()?;
+        fs::remove_file(x.p.path(Side::Wsl, "c"))?;
+        assert!(x.sync()?.is_converged());
+        assert_eq!(listing(&x.p.local), ["d"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_in_the_folder_or_on_another_mount_is_refused_before_anything_changes()
+    -> io::Result<()> {
+        let mut p = Pair::new();
+        p.write(Side::Windows, "a", b"a");
+        let elsewhere = tempfile::tempdir_in("/dev/shm")?;
+        for (store, why) in [
+            (p.remote.join("in/pair"), "outside the synced folder"),
+            (elsewhere.path().join("pair"), "same mount"),
+        ] {
+            use std::os::unix::fs::MetadataExt;
+            if why == "same mount"
+                && elsewhere.path().metadata()?.dev() == p.remote.metadata()?.dev()
+            {
+                continue;
+            }
+            p.store = Some(store.clone());
+            let text = p.sync(SyncOptions::default()).unwrap_err().to_string();
+            assert!(text.contains(why), "{text}");
+            assert!(!store.exists() && !p.path(Side::Wsl, "a").exists());
+        }
+        // The store itself may not be a link.
+        let real = p._tmp.path().join("real");
+        fs::create_dir(&real)?;
+        let link = p._tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        p.store = Some(link);
+        assert!(p.sync(SyncOptions::default()).is_err());
+        assert!(names(&real).is_empty());
         Ok(())
     }
 }
@@ -3460,6 +3695,7 @@ mod external_store {
             _tmp: tempfile::tempdir()?,
             local: renamed.clone(),
             remote: p.remote.clone(),
+            store: None,
         };
         let err = q
             .connect(x.options())

@@ -294,7 +294,7 @@ fn check_volume(binding: Binding, dir: &Dir, ext: &External, root_shown: &Path) 
 
 /// Reads the binding file of the store folder `dir`: `None` if it is missing or not a
 /// binding (either way, not this root's).
-fn read_binding(dir: &Dir) -> io::Result<Option<Binding>> {
+pub(super) fn read_binding(dir: &Dir) -> io::Result<Option<Binding>> {
     let file = match open_regular(dir, BINDING_FILE) {
         Ok(file) => file,
         Err(Unreadable::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -309,7 +309,7 @@ fn read_binding(dir: &Dir) -> io::Result<Option<Binding>> {
 /// Writes `binding` into the store folder `dir`, replacing a different one. Written
 /// completely and flushed before it is published under its name; a crash in between
 /// leaves no binding, which only a first sync accepts (it writes one again).
-fn write_binding(dir: &Arc<Dir>, binding: Binding) -> io::Result<()> {
+pub(super) fn write_binding(dir: &Arc<Dir>, binding: Binding) -> io::Result<()> {
     match read_binding(dir)? {
         Some(b) if b == binding => return Ok(()),
         _ => {}

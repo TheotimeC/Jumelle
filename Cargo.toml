@@ -5,7 +5,7 @@ resolver = "3"
 [workspace.package]
 # The version of the shipped crates (jumelle, jumelle-cli, jumelle-path): one number for
 # the release; jumelle::VERSION reports it (daemon compatibility, doctor, status.json).
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.88"
 publish = false

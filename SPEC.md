@@ -12,7 +12,8 @@ intent log of ADR 0016; per-path conflict rules and the `conflicts`, `resolve` a
 `approve` commands of ADR 0017; `status.json`, `events.jsonl` and `jumelle status` of ADR 0018;
 the daemon IPC of ADR 0019; `jumelle run`, the daemon, sessions, direction modes and
 `jumelle repair` of ADR 0020; the mass-change guard of ADR 0021; the Windows store outside
-the folder, `store-dir`, of ADR 0022; the resource limits of ADR 0023).
+the folder, `store-dir`, of ADR 0022; the resource limits of ADR 0023; the WSL store
+outside the folder, `wsl-store-dir`, of ADR 0027).
 Implemented: the `jumelle` CLI; one-shot and repeated sessions over both
 transports; three-way reconciliation against a persisted agreed state (§4.2), so creations,
 modifications, deletions, renames, empty folders and file/folder changes propagate both
@@ -610,6 +611,15 @@ conflicts (ADRs 0001 and 0002). Block the operation if these guarantees cannot b
 > `restore`, `doctor` and the daemon work on the store. Kept Windows versions are then
 > reported by absolute Windows path (§12.3). `.jumelle` stays excluded and protected at
 > the root in every mode.
+>
+> As built (ADR 0027): `wsl-store-dir` does the same on the WSL side, in
+> `<wsl-store-dir>/<pair>/`. The controller names that folder on the peer's command line
+> (`jumelle-peer stdio ROOT --store FOLDER`), never in the protocol, and nothing in the
+> tree can change it. The peer refuses a store inside the root or around it, one on
+> another device or mount (compared by `statx` mount id: a displacement stays one
+> `renameat2`), and one that is a link. An existing `<root>/.jumelle` becomes the store by
+> one rename; next to a store that exists it is ignored, since anything in WSL can create
+> it. Kept WSL versions are still reported as `.jumelle/<store>/<batch>/<path>`.
 
 - Per side, on the same volume/filesystem as the root, outside the root.
 - Retention: 7 days and 2 GiB per side by default (oldest first). The conflicts store is
@@ -820,6 +830,14 @@ The path guard, used for every write, rename, trash and conflict placement:
 - Versioned format with explicit migrations; unknown future versions are refused.
 - Tree identity: random 128-bit id written in each root's staging area and in the state.
 
+> As built (ADR 0027): with `wsl-store-dir`, the WSL identity is in
+> `<wsl-store-dir>/<pair>/id`, next to `root`, the binding to the root's inode and birth
+> time (the device number is left out: WSL can renumber its disks at each start). A
+> binding that differs is refused unless there is no agreed state (a first sync, which
+> writes it again). Emptied, a root keeps both, so the peer says at each round whether the
+> root holds any file that could be synced (`Identity::Hollow`), also in a round limited to
+> some folders; the controller then refuses the round while Windows holds an agreed file.
+>
 > As built (ADR 0022): with `store-dir`, the Windows identity is in `<store-dir>\<pair>\id`,
 > next to `root`, the binding to the root's NTFS identity (`"{volume:016x} {file:032x}\n"`:
 > volume serial and 128-bit `FILE_ID_INFO`). A binding that differs or cannot be read is
@@ -968,6 +986,8 @@ Exit codes: 0 converged, 1 pending/conflicts, 2 failure.
 > such a file (`jumelle session add`), not a `[session]` table. `store-dir` (ADR 0022,
 > config only) puts the Windows side's `.jumelle` content in `<store-dir>\<pair>\`; a
 > leading `~` is the user profile, a relative path is relative to the file (§8.5, §11).
+> `wsl-store-dir` (ADR 0027, config only), an absolute or `~/...` Linux path, does so for
+> the WSL side.
 
 ```toml
 [session]
