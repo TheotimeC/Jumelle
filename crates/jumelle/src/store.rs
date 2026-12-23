@@ -19,9 +19,11 @@
 //!
 //! Platform code (handle-relative opens, rename through a handle, conditional checks) is
 //! in `store/windows.rs` and `store/unix.rs`. With `store-dir` the Windows side keeps the
-//! same layout outside its root, in `<store-dir>\<pair>\` (`store/external.rs`, ADR 0022).
+//! same layout outside its root, in `<store-dir>\<pair>\` (`store/external.rs`, ADR 0022);
+//! with `wsl-store-dir` so does the WSL side (`store/placed.rs`, ADR 0027).
 
 pub(crate) mod external;
+pub(crate) mod placed;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

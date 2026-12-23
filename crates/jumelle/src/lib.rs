@@ -50,7 +50,8 @@
 //!   many Windows files, is held back ([`SkipReason::MassDeletion`],
 //!   [`SkipReason::MassOverwrite`]), and a root whose tree identity (`.jumelle/id`) does
 //!   not match the saved state stops the round with an error. On Windows,
-//!   [`SyncOptions::windows_store`] moves `.jumelle` out of the folder (ADR 0022).
+//!   [`SyncOptions::windows_store`] moves `.jumelle` out of the folder (ADR 0022),
+//!   [`SyncOptions::wsl_store`] does so on the WSL side (ADR 0027).
 //! * Without an agreed state (first sync), files present on one side are copied, different
 //!   contents are reported as conflicts and nothing is deleted.
 //! * Anything that cannot be synced (links, special files, names Windows forbids, files
@@ -107,7 +108,7 @@ pub use options::{
     ConflictPolicy, DEFAULT_IGNORE_FILE, Direction, Durability, Mode, Progress, ProgressFn, Side,
     SyncOptions,
 };
-pub use peer::{serve, serve_peer};
+pub use peer::{serve, serve_peer, serve_with_store};
 pub use report::{
     Copied, Deleted, Moved, Queued, Resolved, SkipReason, Skipped, SyncReport, human_bytes,
     printable,

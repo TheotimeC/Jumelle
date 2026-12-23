@@ -921,6 +921,7 @@ impl Session {
                     windows_id,
                     &self.windows_marker(),
                     &remote.identity,
+                    &self.wsl_marker(),
                     options.dry_run,
                 )
                 .map(|ids| (meta, ids))
@@ -931,6 +932,13 @@ impl Session {
                     &local.files,
                     &remote.files,
                     !local.skipped.is_empty(),
+                    scope,
+                    scan_cfg.ignore.as_ref(),
+                )?;
+                self.check_wsl_not_emptied(
+                    saved.as_ref(),
+                    &remote,
+                    &local.files,
                     scope,
                     scan_cfg.ignore.as_ref(),
                 )?;
@@ -1378,6 +1386,17 @@ impl Session {
         Ok((Some(meta), id))
     }
 
+    /// Where the WSL side's tree identity is, for messages.
+    fn wsl_marker(&self) -> String {
+        match &self.options.wsl_store {
+            None => format!("{META_DIR}/id"),
+            Some(dir) => {
+                let name = External::new(PathBuf::new(), &self.state_key).name;
+                format!("{}/{name}/id", dir.trim_end_matches('/'))
+            }
+        }
+    }
+
     /// Where the Windows side's tree identity is, for messages.
     fn windows_marker(&self) -> String {
         match &self.external {
@@ -1495,6 +1514,52 @@ impl Session {
                  copy the WSL files back (a first sync, which deletes nothing; for a session the daemon \
                  runs: `jumelle run <session> --take-over --reset-state`)",
                 self.root.display(),
+            ),
+        ))
+    }
+
+    /// The same refusal for a WSL folder whose store is outside it (`wsl-store-dir`,
+    /// ADR 0027): emptied, it keeps its identity, and only the peer can tell
+    /// ([`Identity::Hollow`], also in a round limited to a scope). A round where Windows
+    /// holds none of the agreed files either goes through and records it.
+    fn check_wsl_not_emptied(
+        &self,
+        saved: Option<&Saved>,
+        remote: &Remote,
+        windows: &Manifest,
+        scope: Option<&Scope>,
+        ignore: Option<&ignore::gitignore::Gitignore>,
+    ) -> io::Result<()> {
+        let (Some(saved), Identity::Hollow(_)) = (saved, &remote.identity) else {
+            return Ok(());
+        };
+        // Files that came back since the peer looked, or that it could not read.
+        if !remote.files.is_empty() || !remote.skipped.is_empty() {
+            return Ok(());
+        }
+        let synced: Vec<&String> = (saved.agreed.files.keys())
+            .filter(|p| !ignore.is_some_and(|gi| crate::scope::is_ignored(gi, p, false)))
+            .collect();
+        let outside = |path: &str| scope.is_some_and(|s| !s.covers(path));
+        let on_windows = synced
+            .iter()
+            .any(|p| windows.contains_key(*p) || (outside(p.as_str()) && self.still_on_windows(p)));
+        // Looking files up opened folders: none stays open (see the scan).
+        self.tree.reset();
+        if !on_windows {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the WSL folder holds no synced file, but {} file(s) were in sync at the last \
+                 sync: an emptied folder is not treated as deleting everything, and nothing was \
+                 changed. If you emptied it on purpose, delete the files on Windows instead (the \
+                 next round then records that both sides are empty), or run again with \
+                 --reset-state to copy the Windows files back (a first sync, which deletes \
+                 nothing; for a session the daemon runs: `jumelle run <session> --take-over \
+                 --reset-state`)",
+                synced.len(),
             ),
         ))
     }

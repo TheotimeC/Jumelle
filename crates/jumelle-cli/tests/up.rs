@@ -196,9 +196,8 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 
 /// The whole life of a folder, from a release-like install (`jumelle.exe`,
 /// `jumelle-background.exe` and the peer in one folder) and no setup at all.
-#[test]
-#[ignore = "requires WSL (JUMELLE_TEST_DISTRO, default Ubuntu) and a peer built with `cargo peer`"]
-fn up_edits_down_against_real_wsl() {
+/// An installation of its own, with the peer `cargo peer` built, and its folder.
+fn with_peer() -> (Env, PathBuf) {
     let mut env = Env::new();
     let bin = env.tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -211,7 +210,84 @@ fn up_edits_down_against_real_wsl() {
         .join("release");
     std::fs::copy(peer.join("jumelle-peer"), bin.join("jumelle-peer")).expect("run `cargo peer`");
     env.exe = bin.join("jumelle.exe");
+    (env, bin)
+}
 
+/// `--store-dir` and `--wsl-store-dir`: each side's files are where the user said, closed to
+/// other users in WSL, and what cannot work is refused before anything is set up.
+#[test]
+#[ignore = "requires WSL (JUMELLE_TEST_DISTRO, default Ubuntu) and a peer built with `cargo peer`"]
+fn up_keeps_its_files_where_it_is_told_in_real_wsl() {
+    let (env, _) = with_peer();
+    let base = format!("/tmp/jumelle-place-{}", std::process::id());
+    let (linux, peer) = (format!("{base}/app"), format!("{base}/bin/jumelle-peer"));
+    let app = env.app();
+    std::fs::write(app.join("a.txt"), "a1").unwrap();
+    let windows = env.tmp.path().join("work").join("chosen");
+    let windows = windows.to_str().unwrap();
+    let hidden = format!("{base}/deep/.hidden");
+    let distro = distro();
+    let up = |store: &str, wsl_store: &str| {
+        env.run(&[
+            "up",
+            "--wsl",
+            &linux,
+            "--distro",
+            &distro,
+            "--peer",
+            &peer,
+            "--store-dir",
+            store,
+            "--wsl-store-dir",
+            wsl_store,
+            "--no-autostart",
+        ])
+    };
+    let inside = app.join("kept");
+    for (store, wsl_store, why) in [
+        (windows, format!("{linux}/x"), "inside a synced folder"),
+        (windows, "/proc/x".to_owned(), "same mount"),
+        (windows, "x/y".to_owned(), "must be ~/name"),
+        (inside.to_str().unwrap(), hidden.clone(), "outside"),
+    ] {
+        let out = up(store, &wsl_store).expect(2);
+        assert!(out.stderr.contains(why), "{why}: {}", out.stderr);
+        assert!(!env.sessions().join("app.toml").exists(), "{why}");
+    }
+    up(windows, &hidden).expect(0);
+    std::fs::write(app.join("a.txt"), "a2").unwrap();
+    until("the edit in WSL", || {
+        wsl(&format!("cat '{linux}/a.txt'")) == "a2"
+    });
+    wsl(&format!("printf a3 > '{linux}/a.txt'"));
+    until("the edit on Windows", || {
+        std::fs::read(app.join("a.txt")).is_ok_and(|b| b == b"a3")
+    });
+    let kept = |dir: &str| wsl(&format!("find '{dir}' -name a.txt | wc -l"));
+    assert_eq!(kept(&hidden).trim(), "1");
+    assert_eq!(wsl(&format!("ls -A '{linux}'")), "a.txt\n");
+    assert_eq!(wsl(&format!("stat -c %a '{hidden}'")), "700\n");
+    assert_eq!(wsl(&format!("stat -c %a '{hidden}'/*")), "700\n");
+    assert!(std::fs::read_dir(windows).unwrap().next().is_some());
+    assert!(
+        !env.tmp
+            .path()
+            .join("profile")
+            .join(".jumelle-stores")
+            .exists()
+    );
+    // The same again is no change; another place is a change of the settings.
+    up(windows, &hidden).expect(0);
+    let out = up(windows, &format!("{base}/other")).expect(2);
+    assert!(out.stderr.contains("--wsl-store-dir"), "{}", out.stderr);
+    env.run(&["down"]).expect(0);
+    wsl(&format!("rm -rf '{base}'"));
+}
+
+#[test]
+#[ignore = "requires WSL (JUMELLE_TEST_DISTRO, default Ubuntu) and a peer built with `cargo peer`"]
+fn up_edits_down_against_real_wsl() {
+    let (env, bin) = with_peer();
     let base = format!("/tmp/jumelle-up-{}", std::process::id());
     let (linux, peer) = (format!("{base}/app"), format!("{base}/bin/jumelle-peer"));
     let app = env.app();
@@ -257,11 +333,14 @@ fn up_edits_down_against_real_wsl() {
     // Both ways, build outputs and ignored files excepted; nothing of Jumelle's in the
     // project.
     assert_eq!(std::fs::read(app.join("from-wsl.txt")).unwrap(), b"wsl");
-    let there = wsl(&format!(
-        "cd '{linux}' && find . -path ./.jumelle -prune -o -type f -print | sort"
-    ));
+    let there = wsl(&format!("cd '{linux}' && find . -type f -print | sort"));
     assert_eq!(there, "./from-wsl.txt\n./src/main.rs\n");
     assert!(!app.join(".jumelle").exists());
+    let hidden = wsl(&format!(
+        "ls -A '{linux}'; ls -A '{base}/.jumelle-stores'/*"
+    ));
+    assert!(!hidden.contains(".jumelle\n"), "{hidden}");
+    assert!(hidden.contains("trash"), "next to the folder: {hidden}");
     assert!(
         env.tmp
             .path()

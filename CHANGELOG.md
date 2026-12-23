@@ -3,6 +3,33 @@
 All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions follow [SemVer](https://semver.org/) for the CLI, `jumelle.toml` and `--json`.
 
+## [0.4.2] - 2026-12-23
+
+Upgrading: run the new `install.ps1`. Sessions, settings and the agreed state stay as they
+are. A project set up by an earlier version keeps its `.jumelle` in WSL until
+`wsl-store-dir` is in its settings (below).
+
+### Added
+
+- **Nothing of Jumelle in the WSL folder either** (`wsl-store-dir`, ADR 0027). The tree
+  identity, trash and conflicts of the WSL side can live outside the folder, as `store-dir`
+  does on Windows, so the programs that work there see only the project. `jumelle up` sets
+  it for new projects (`~/.local/state/jumelle`). For a project from an earlier version, add
+  `wsl-store-dir = "~/.local/state/jumelle"` to its settings and run `jumelle up` in it: its
+  `.jumelle` is moved there with what it keeps. A WSL folder that was emptied, or deleted
+  and created again, is still refused rather than read as deletions.
+
+- `jumelle up --store-dir FOLDER --wsl-store-dir FOLDER` choose where each side's files are
+  kept when a project is set up.
+
+### Fixed
+
+- `jumelle up` recognises a Windows folder mounted anywhere in WSL, not only under
+  `/mnt/<letter>`: it refuses to use one as the WSL side, or a WSL folder that has one
+  mounted inside, and names the mount.
+- A peer that cannot be installed (a folder that cannot be written) is reported with WSL's
+  own message instead of "the pipe has been ended".
+
 ## [0.4.1] - 2026-12-22
 
 Upgrading from 0.4.0: run the new `install.ps1`, which stops the daemon and starts it

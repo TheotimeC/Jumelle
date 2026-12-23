@@ -199,6 +199,7 @@ fn run(seed: u64) -> io::Result<()> {
     let peer = std::thread::spawn(move || {
         serve_with(
             &root,
+            None,
             from_controller,
             to_controller,
             Duplex::Full,

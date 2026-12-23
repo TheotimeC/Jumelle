@@ -142,6 +142,9 @@ pub(crate) enum Identity {
     Present([u8; 16]),
     /// The metadata folder or the identity file cannot be used (a link, garbage...).
     Broken(String),
+    /// Present, and no file that could be synced is in the root. Only from a peer whose
+    /// store is outside the root (ADR 0027): an emptied root keeps its identity there.
+    Hollow([u8; 16]),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

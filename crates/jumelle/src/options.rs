@@ -265,6 +265,7 @@ pub struct SyncOptions {
     pub(crate) hold_for_approval: bool,
     pub(crate) state_dir: Option<std::path::PathBuf>,
     pub(crate) windows_store: Option<std::path::PathBuf>,
+    pub(crate) wsl_store: Option<String>,
     pub(crate) reset_state: bool,
     pub(crate) conflicts: ConflictPolicy,
     pub(crate) conflict_rules: Vec<(String, ConflictPolicy)>,
@@ -333,6 +334,7 @@ impl Default for SyncOptions {
             hold_for_approval: false,
             state_dir: None,
             windows_store: None,
+            wsl_store: None,
             reset_state: false,
             conflicts: ConflictPolicy::AlphaWins,
             conflict_rules: Vec::new(),
@@ -516,6 +518,22 @@ impl SyncOptions {
         self
     }
 
+    /// Keeps the WSL folder's metadata (tree identity, trash and conflicts stores) in
+    /// `<dir>/<pair>/` instead of `<wsl folder>/.jumelle/` (ADR 0027): nothing of Jumelle
+    /// is in the folder programs work in. `dir` is a Linux path, absolute or `~/...`,
+    /// outside the WSL folder and on the same mount (a deleted or replaced file is moved
+    /// there by a rename); the peer checks this at every round and refuses otherwise. The
+    /// store is bound to the WSL folder, so one deleted and re-created is refused like a
+    /// missing tree identity, and one that holds no file while the agreed state lists some
+    /// is refused too. An existing `.jumelle` is moved there. Read by
+    /// [`FolderPair::connect`](crate::FolderPair::connect), when it starts the peer (it
+    /// must know the option: 0.4.2 or later). Kept WSL versions are still reported as
+    /// `.jumelle/<store>/...`, `.jumelle` standing for that folder. Default `None`.
+    pub fn wsl_store(mut self, dir: Option<String>) -> Self {
+        self.wsl_store = dir;
+        self
+    }
+
     /// Lets sessions opened from clones of these options hand the folder pair's lock to
     /// each other: when such a session is dropped, the pair stays locked for the next one,
     /// so another process cannot take the pair between two connections of a watch. The
@@ -676,6 +694,7 @@ impl fmt::Debug for SyncOptions {
             .field("hold_for_approval", &self.hold_for_approval)
             .field("state_dir", &self.state_dir)
             .field("windows_store", &self.windows_store)
+            .field("wsl_store", &self.wsl_store)
             .field("reset_state", &self.reset_state)
             .field("conflicts", &self.conflicts)
             .field("conflict_rules", &self.conflict_rules)

@@ -102,17 +102,18 @@ pub(crate) fn check_identity(
     windows: Option<TreeId>,
     windows_marker: &str,
     wsl: &Identity,
+    wsl_marker: &str,
     dry_run: bool,
 ) -> io::Result<Option<(TreeId, TreeId)>> {
     let wsl = match wsl {
         Identity::Broken(why) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("WSL folder: {META_DIR}: {}", crate::printable(why)),
+                format!("WSL folder: {}", crate::printable(why)),
             ));
         }
         Identity::Missing => None,
-        Identity::Present(id) => Some(*id),
+        Identity::Present(id) | Identity::Hollow(id) => Some(*id),
     };
     let Some(saved) = saved else {
         return match (windows, wsl) {
@@ -121,10 +122,9 @@ pub(crate) fn check_identity(
             _ => Err(io::Error::other("a tree identity could not be created")),
         };
     };
-    let wsl_marker = format!("{META_DIR}/id");
     for (side, now, recorded, marker) in [
         (Side::Windows, windows, saved.windows_id, windows_marker),
-        (Side::Wsl, wsl, saved.wsl_id, wsl_marker.as_str()),
+        (Side::Wsl, wsl, saved.wsl_id, wsl_marker),
     ] {
         let problem = match now {
             None => "is missing",
@@ -609,6 +609,7 @@ mod tests {
             Some([1; 16]),
             ".jumelle/id",
             &Identity::Present([2; 16]),
+            ".jumelle/id",
             false,
         );
         assert_eq!(ok.unwrap(), Some(([1; 16], [2; 16])));
@@ -618,13 +619,15 @@ mod tests {
             (None, Identity::Present([2; 16]), "Windows"),
             (Some([9; 16]), Identity::Present([2; 16]), "Windows"),
         ] {
-            let e = check_identity(Some(&saved), windows, ".jumelle/id", &wsl, false).unwrap_err();
+            let e = check_identity(Some(&saved), windows, ".jumelle/id", &wsl, "marker", false)
+                .unwrap_err();
             let text = e.to_string();
             assert!(text.contains(&format!("the {side} folder")), "{text}");
             assert!(text.contains("--reset-state"), "{text}");
         }
         let broken = Identity::Broken("a link\x1b[2J".into());
-        let e = check_identity(None, Some([1; 16]), ".jumelle/id", &broken, false).unwrap_err();
+        let e = check_identity(None, Some([1; 16]), ".jumelle/id", &broken, "marker", false)
+            .unwrap_err();
         assert!(!e.to_string().chars().any(char::is_control));
         assert_eq!(
             check_identity(
@@ -632,13 +635,22 @@ mod tests {
                 Some([1; 16]),
                 ".jumelle/id",
                 &Identity::Present([5; 16]),
+                ".jumelle/id",
                 false
             )
             .unwrap(),
             Some(([1; 16], [5; 16]))
         );
         assert_eq!(
-            check_identity(None, None, ".jumelle/id", &Identity::Missing, true).unwrap(),
+            check_identity(
+                None,
+                None,
+                ".jumelle/id",
+                &Identity::Missing,
+                "marker",
+                true
+            )
+            .unwrap(),
             None
         );
     }

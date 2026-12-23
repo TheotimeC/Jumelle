@@ -106,6 +106,7 @@ impl Harness {
                 peers.lock().unwrap().push(std::thread::spawn(move || {
                     serve_with(
                         &root,
+                        None,
                         from_controller,
                         to_controller,
                         Duplex::Full,
