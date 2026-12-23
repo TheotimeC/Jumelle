@@ -65,6 +65,29 @@ impl Env {
             .join("sessions")
     }
 
+    /// The WSL store of the session `name`, for a shell script: the `wsl-store-dir` of its
+    /// settings, and the pair's name, which its state files have too.
+    fn wsl_store(&self, name: &str) -> String {
+        let config = self.sessions().join(format!("{name}.toml"));
+        let text = std::fs::read_to_string(config).unwrap();
+        let dir = text
+            .lines()
+            .find_map(|l| l.strip_prefix("wsl-store-dir = \""))
+            .and_then(|l| l.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("no wsl-store-dir: {text}"));
+        let status = self.run(&["status", "--session", name]).stdout;
+        let file = status
+            .lines()
+            .find_map(|l| l.strip_prefix("status file: "))
+            .and_then(|l| l.rsplit(['/', '\\']).next())
+            .and_then(|l| l.strip_suffix(".status.json"))
+            .unwrap_or_else(|| panic!("no status file: {status}"));
+        match dir.strip_prefix("~/") {
+            Some(rest) => format!("$HOME/{rest}/{file}"),
+            None => format!("'{dir}/{file}'"),
+        }
+    }
+
     fn run_in(&self, dir: &Path, args: &[&str]) -> Out {
         let out = Command::new(&self.exe)
             .args(args)
@@ -336,11 +359,10 @@ fn up_edits_down_against_real_wsl() {
     let there = wsl(&format!("cd '{linux}' && find . -type f -print | sort"));
     assert_eq!(there, "./from-wsl.txt\n./src/main.rs\n");
     assert!(!app.join(".jumelle").exists());
-    let hidden = wsl(&format!(
-        "ls -A '{linux}'; ls -A '{base}/.jumelle-stores'/*"
-    ));
-    assert!(!hidden.contains(".jumelle\n"), "{hidden}");
-    assert!(hidden.contains("trash"), "next to the folder: {hidden}");
+    assert_eq!(wsl(&format!("ls -A '{linux}'")), "from-wsl.txt\nsrc\n");
+    // Where WSL keeps its own depends on whether /tmp and the home folder share a mount.
+    let wsl_store = env.wsl_store("app");
+    assert!(wsl(&format!("ls -A {wsl_store}")).contains("trash"));
     assert!(
         env.tmp
             .path()
@@ -431,6 +453,7 @@ fn up_edits_down_against_real_wsl() {
     std::fs::write(&own, text("~/.ssh")).unwrap();
     let v = env.run_in(&second, &["up", "--json"]).expect(0).json();
     assert_eq!(v["linux"].as_str(), Some(theirs.as_str()));
+    let second_store = env.wsl_store("second");
     env.run_in(&second, &["down"]).expect(0);
 
     // Edited settings apply with a second `up`, which is otherwise a no-op.
@@ -475,7 +498,7 @@ fn up_edits_down_against_real_wsl() {
     std::fs::remove_file(app.join("last.txt")).unwrap();
     let v = env.run(&up).expect(0).json();
     assert_eq!(v["new"], false);
-    assert_eq!(wsl(&format!("ls '{linux}'")), "after-logon.txt\nsrc\n");
+    assert_eq!(wsl(&format!("ls -A '{linux}'")), "after-logon.txt\nsrc\n");
     env.run(&["down"]).expect(0);
-    wsl(&format!("rm -rf '{base}'"));
+    wsl(&format!("rm -rf '{base}' {wsl_store} {second_store}"));
 }
